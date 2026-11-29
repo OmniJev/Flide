@@ -410,3 +410,5 @@ class AutoTrust(Format):
         usage = Usage(input_tokens=d["tokens"], output_tokens=len(request.questions))
         return SystemOneResponse(model="", answers=answers, usage=usage), {
             "format": "autotrust", "prefix_tokens": len(plan.prefix), "branches": d["branches"], "rounds": d["rounds"]}
+
+# SPDX-License-Identifier: Apache-2.0

@@ -512,3 +512,5 @@ def serve_replicas(build, gpus: list[str], fronts) -> None:
     finally:
         for p in workers + procs:
             p.terminate()
+
+# SPDX-License-Identifier: Apache-2.0

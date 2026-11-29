@@ -31,3 +31,5 @@ def softmax(logits: Sequence[float], temperature: float = 1.0) -> list[float]:
     w = [math.exp(x - m) for x in z]
     s = sum(w)
     return [x / s for x in w]
+
+# SPDX-License-Identifier: Apache-2.0

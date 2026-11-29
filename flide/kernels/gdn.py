@@ -292,3 +292,5 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         at += n
     fwd_xo(q, k, v, A, beta, g, o, cu[at:], K ** -0.5, h0=ht, h0_idx=h0_idx[at - P0:], chunk_size=chunk_size)
     return o, ht
+
+# SPDX-License-Identifier: Apache-2.0 AND MIT

@@ -2,7 +2,7 @@
 says, never generate."""
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 def __getattr__(name):
@@ -14,3 +14,5 @@ def __getattr__(name):
 
 
 __all__ = ["Engine", "__version__"]
+
+# SPDX-License-Identifier: Apache-2.0

@@ -218,3 +218,5 @@ class Turion(Format):
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "turion",
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes)}
+
+# SPDX-License-Identifier: Apache-2.0

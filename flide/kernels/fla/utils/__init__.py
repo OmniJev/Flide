@@ -14,3 +14,5 @@ from flide.kernels.fla.utils.hardware import (
 
 __all__ = ["IS_AMD", "IS_GATHER_SUPPORTED", "IS_INTEL", "IS_NVIDIA", "IS_NVIDIA_BLACKWELL", "IS_NVIDIA_HOPPER",
            "IS_TF32_SUPPORTED", "TRITON_ABOVE_3_8_0", "check_shared_mem", "input_guard", "tensor_cache"]
+
+# SPDX-License-Identifier: MIT

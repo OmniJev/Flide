@@ -215,3 +215,5 @@ class Karpo(Format):
                 answers[name] = make_score(list(q.criteria), probs)
         usage = Usage(input_tokens=plan.tokens, output_tokens=0)
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "karpo", "tokens": plan.tokens}
+
+# SPDX-License-Identifier: Apache-2.0

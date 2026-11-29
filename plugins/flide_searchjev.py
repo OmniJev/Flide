@@ -394,3 +394,5 @@ class SearchJev(Format):
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(plan.data))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "searchjev",
                                                                           "tokens": plan.tokens}
+
+# SPDX-License-Identifier: Apache-2.0

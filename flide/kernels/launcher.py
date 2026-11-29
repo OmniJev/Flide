@@ -66,3 +66,5 @@ def install() -> None:
         return
     if getattr(knobs.build, "impl", None) is None:
         knobs.build.impl = _build
+
+# SPDX-License-Identifier: Apache-2.0

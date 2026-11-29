@@ -101,3 +101,5 @@ def gdn_gate_chunk_cumsum(
         REVERSE=False,
     )
     return o
+
+# SPDX-License-Identifier: MIT

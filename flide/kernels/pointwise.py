@@ -266,3 +266,5 @@ def geglu(a, b):
         _geglu_kernel[(T, triton.cdiv(n, B))](a, b, out, n, a.stride(0), b.stride(0), out.stride(0), BLOCK=B,
                                               num_warps=4)
     return out
+
+# SPDX-License-Identifier: Apache-2.0

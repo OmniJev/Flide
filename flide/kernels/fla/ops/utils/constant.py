@@ -2,3 +2,5 @@
 Songlin Yang, Yu Zhang, Zhiyuan Li; MIT license (THIRD_PARTY_NOTICES)."""
 
 RCP_LN2 = 1.4426950216
+
+# SPDX-License-Identifier: MIT

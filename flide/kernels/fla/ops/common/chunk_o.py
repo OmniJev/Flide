@@ -194,3 +194,5 @@ def chunk_fwd_o(
         STATE_V_FIRST=state_v_first,
     )
     return o
+
+# SPDX-License-Identifier: MIT

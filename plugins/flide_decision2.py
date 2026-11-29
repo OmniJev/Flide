@@ -256,3 +256,5 @@ class Decision2(Format):
                 answers[name] = make_score(list(q.criteria), probs)
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(plan.data))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": self.name, "tokens": plan.tokens}
+
+# SPDX-License-Identifier: Apache-2.0

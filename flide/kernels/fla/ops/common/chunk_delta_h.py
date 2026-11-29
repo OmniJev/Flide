@@ -396,3 +396,5 @@ def chunk_gated_delta_rule_fwd_h(
         STATE_V_FIRST=state_v_first,
     )
     return h, v_new, final_state
+
+# SPDX-License-Identifier: MIT

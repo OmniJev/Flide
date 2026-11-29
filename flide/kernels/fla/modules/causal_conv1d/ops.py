@@ -347,3 +347,5 @@ def causal_conv1d(
         chunk_size=chunk_size,
         layout_fallback=_has_non_standard_layout(x=x),
     )
+
+# SPDX-License-Identifier: MIT

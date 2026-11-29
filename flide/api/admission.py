@@ -45,3 +45,5 @@ class Admission:
     def stats(self) -> dict:
         with self._lock:
             return {"running_requests": len(self._running), "queued_requests": len(self._queued)}
+
+# SPDX-License-Identifier: Apache-2.0

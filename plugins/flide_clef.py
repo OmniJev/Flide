@@ -321,3 +321,5 @@ class Clef(Format):
                 answers[name] = make_score(list(q.criteria), [by_id[str(i)] for i in range(len(q.criteria))])
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(answers))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": self.name, "tokens": plan.tokens}
+
+# SPDX-License-Identifier: Apache-2.0

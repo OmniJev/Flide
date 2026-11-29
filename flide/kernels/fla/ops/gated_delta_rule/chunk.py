@@ -153,3 +153,5 @@ def chunk_gated_delta_rule(
         chunk_size=chunk_size,
     )
     return o.to(q.dtype), final_state
+
+# SPDX-License-Identifier: MIT

@@ -280,3 +280,5 @@ class Wald(Format):
         usage = Usage(input_tokens=d["tokens"], output_tokens=len(answers))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "wald",
                                                                           "prefix_tokens": len(plan.prefix)}
+
+# SPDX-License-Identifier: Apache-2.0

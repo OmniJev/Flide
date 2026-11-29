@@ -183,3 +183,5 @@ class Pplx(Format):
                 answers[name] = make_score(list(q.criteria), probs)
         usage = Usage(input_tokens=len(plan.prefix), output_tokens=len(plan.data))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "pplx", "tokens": len(plan.prefix)}
+
+# SPDX-License-Identifier: Apache-2.0

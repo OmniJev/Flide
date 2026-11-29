@@ -226,3 +226,5 @@ class JDI(Template):
             raise ValueError("the state or question contains a literal image or video placeholder token")
         b64 = [base64.b64encode(x).decode() for x in raw]
         return super().plan(request.model_copy(update={"state": state, "images": b64}), **kw)
+
+# SPDX-License-Identifier: Apache-2.0

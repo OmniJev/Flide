@@ -402,3 +402,5 @@ def chunk_gated_delta_rule_fwd_intra(
         chunk_indices=chunk_indices,
     )
     return w, u, A
+
+# SPDX-License-Identifier: MIT

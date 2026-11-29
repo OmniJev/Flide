@@ -625,3 +625,5 @@ class KnowLine(Format):
                                                                           "branches": len(plan.suffixes),
                                                                           "read_twice": plan.data["twice"],
                                                                           "header": plan.data["header"]}
+
+# SPDX-License-Identifier: Apache-2.0

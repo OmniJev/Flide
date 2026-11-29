@@ -59,3 +59,5 @@ class GemmaVisionGraphs:
         qbuf.copy_(positions)
         g.replay()
         return feats[keep]
+
+# SPDX-License-Identifier: Apache-2.0

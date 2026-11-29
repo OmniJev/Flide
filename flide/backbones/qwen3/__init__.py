@@ -10,3 +10,5 @@ class Qwen3(Qwen2):
         from transformers import Qwen3ForCausalLM, Qwen3Model
 
         return Qwen3Model if "Qwen3Model" in (config.architectures or ()) else Qwen3ForCausalLM
+
+# SPDX-License-Identifier: Apache-2.0

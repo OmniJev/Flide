@@ -685,3 +685,5 @@ def test_frontend_inherits_upstream_auth_and_metadata(monkeypatch):
             proc.kill()
             proc.join(timeout=3)
         dispatcher.join(timeout=3)
+
+# SPDX-License-Identifier: Apache-2.0

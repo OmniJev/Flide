@@ -119,3 +119,5 @@ def experts_fp8(weights: dict, mlp) -> None:
         weights[key], weights[key + "_scale"] = quantize_experts(weights[key])
     for p in (mlp.experts.gate_up_proj, mlp.experts.down_proj):
         p.data = torch.empty(0, device=p.device, dtype=p.dtype)
+
+# SPDX-License-Identifier: Apache-2.0

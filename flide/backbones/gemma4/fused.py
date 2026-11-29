@@ -239,3 +239,5 @@ class FusedDecoder:
     def final(self, h: torch.Tensor) -> torch.Tensor:
         norm = self.lm.norm
         return pw.rms_norm(h, norm.weight, norm.eps, offset=False, dtype=self.dtype)
+
+# SPDX-License-Identifier: Apache-2.0

@@ -195,3 +195,5 @@ class Vision(nn.Module):
     def features(self, pixel_values: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
         """One language-sized row per merge block of every picture, pictures in order."""
         return self.multi_modal_projector(self.vision_tower(pixel_values, grid.tolist()))
+
+# SPDX-License-Identifier: Apache-2.0

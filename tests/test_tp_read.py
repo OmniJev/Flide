@@ -99,3 +99,5 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+# SPDX-License-Identifier: Apache-2.0

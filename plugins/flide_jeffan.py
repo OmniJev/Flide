@@ -234,3 +234,5 @@ class Jeffan(Format):
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes),
                                                                           "rereads": rereads}
+
+# SPDX-License-Identifier: Apache-2.0

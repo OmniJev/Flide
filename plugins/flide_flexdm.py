@@ -304,3 +304,5 @@ class FlexDM(Format):
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes),
                                                                           "reversed": reversed_}
+
+# SPDX-License-Identifier: Apache-2.0

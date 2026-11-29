@@ -57,3 +57,5 @@ def find_spec_cached(name):
         if error.name is not None and (name == error.name or name.startswith(f'{error.name}.')):
             return None
         raise
+
+# SPDX-License-Identifier: MIT

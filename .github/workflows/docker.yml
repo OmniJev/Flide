@@ -27,6 +27,11 @@ jobs:
             alias: cu126
             index: https://download.pytorch.org/whl/cu126
             platforms: linux/amd64
+          - suffix: "-rocm"   # AMD: PyTorch for ROCm on the full Python image, whose gcc Triton needs at the first start
+            alias: rocm
+            index: https://download.pytorch.org/whl/rocm7.2
+            base: bookworm
+            platforms: linux/amd64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -55,7 +60,9 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platforms }}
-          build-args: TORCH_INDEX=${{ matrix.index }}
+          build-args: |
+            TORCH_INDEX=${{ matrix.index }}
+            BASE=${{ matrix.base || 'slim-bookworm' }}
           push: true
           tags: |
             ${{ env.IMAGE }}:${{ steps.v.outputs.version }}${{ matrix.suffix }}
@@ -63,3 +70,19 @@ jobs:
       - name: Smoke
         if: matrix.suffix == ''
         run: docker run --rm ${{ env.IMAGE }}:${{ steps.v.outputs.version }} --help
+
+  overview:   # the repository's overview on Docker Hub, from .github/dockerhub.md of the code in the image
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: omnijev/flide
+          short-description: "Fast inference for decision models with exact state forking. Serves the /v1/systemone API."
+          readme-filepath: .github/dockerhub.md
+

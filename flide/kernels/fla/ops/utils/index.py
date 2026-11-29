@@ -54,3 +54,5 @@ def prepare_chunk_offsets(
     chunk_size: int,
 ) -> torch.LongTensor:
     return F.pad(triton.cdiv(prepare_lens(cu_seqlens), chunk_size), (1, 0), value=0).cumsum(-1)
+
+# SPDX-License-Identifier: MIT

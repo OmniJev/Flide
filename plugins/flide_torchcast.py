@@ -621,3 +621,5 @@ class StartLux(Torchcast):
                 answers[qid] = make_score(list(q.criteria), d["plain"][qid])
         usage = Usage(input_tokens=d["tokens"], output_tokens=len(answers))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "startlux"}
+
+# SPDX-License-Identifier: Apache-2.0

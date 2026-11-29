@@ -92,3 +92,5 @@ class Cerno(Template):
             if self.estimate(request.state, qs) <= self.read_twice_tokens:
                 request = request.model_copy(update={"state": read_twice(request.state, qs)})
         return super().plan(request, **kw)
+
+# SPDX-License-Identifier: Apache-2.0

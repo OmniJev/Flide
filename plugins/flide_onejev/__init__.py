@@ -2,3 +2,5 @@
 from .format import OneJev, SlotHead
 
 __all__ = ["OneJev", "SlotHead"]
+
+# SPDX-License-Identifier: Apache-2.0

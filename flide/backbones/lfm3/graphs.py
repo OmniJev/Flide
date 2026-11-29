@@ -123,3 +123,5 @@ class Lfm3Graphs(Lfm2Graphs):
             if int(mask.sum()) != feats.shape[0] * len(seqs):
                 raise ValueError(f"{int(mask.sum())} image tokens for {feats.shape[0]} image features x {len(seqs)}")
             self.emb[:L].masked_scatter_(mask[:, None], feats.to(self.emb.dtype).repeat(len(seqs), 1))
+
+# SPDX-License-Identifier: Apache-2.0

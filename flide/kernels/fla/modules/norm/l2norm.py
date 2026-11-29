@@ -85,3 +85,5 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
     else:
         l2norm_fwd_kernel_row[(T,)](x=x, y=y, rstd=rstd, eps=eps, D=D, BD=BD)
     return y.view(x_shape_og), rstd.view(x_shape_og[:-1])
+
+# SPDX-License-Identifier: MIT

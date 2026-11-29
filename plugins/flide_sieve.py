@@ -246,3 +246,5 @@ class Sieve(Format):
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes),
                                                                           "rotated": len(rot)}
+
+# SPDX-License-Identifier: Apache-2.0

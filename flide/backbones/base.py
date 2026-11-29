@@ -35,3 +35,5 @@ def capture_progress(i: int, n: int, t0: float, what: str, log_fn) -> None:
     step = max(1, n // 4)
     if i < n and i % step == 0:
         log_fn(f"captured {i} of {n} {what}, {time.perf_counter() - t0:.0f}s so far")
+
+# SPDX-License-Identifier: Apache-2.0

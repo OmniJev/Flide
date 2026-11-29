@@ -137,3 +137,5 @@ def mm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None, cfg: t
     _mm_kernel[grid](x, w, y, M, N, K, x.stride(0), w.stride(0), y.stride(0), BM=BM, BN=BN, BK=BK, GROUP=8,
                      IEEE=ieee, num_warps=warps, num_stages=stages)
     return y
+
+# SPDX-License-Identifier: Apache-2.0

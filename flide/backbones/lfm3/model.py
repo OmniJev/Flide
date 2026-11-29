@@ -108,3 +108,5 @@ class Lfm3ForCausalLM(nn.Module):
 
     def get_output_embeddings(self):
         return self.model.embed_tokens
+
+# SPDX-License-Identifier: Apache-2.0

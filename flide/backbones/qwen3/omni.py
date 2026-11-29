@@ -20,3 +20,5 @@ class Qwen3OmniMoe(Qwen3Moe):
                                                            "rope_theta": text.rope_parameters["rope_theta"]})
         config.architectures = ["Qwen3MoeForCausalLM"]
         return config
+
+# SPDX-License-Identifier: Apache-2.0

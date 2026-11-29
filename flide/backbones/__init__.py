@@ -65,3 +65,5 @@ def get(model_type: str) -> type[Backbone]:
 
 
 __all__ = ["Backbone", "get", "register"]
+
+# SPDX-License-Identifier: Apache-2.0

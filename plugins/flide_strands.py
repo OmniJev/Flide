@@ -294,3 +294,5 @@ class Strands(Format):
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(answers))
         return SystemOneResponse(model="", answers=answers, usage=usage), {
             "format": "strands", "prefix_tokens": len(plan.prefix), "branches": len(plan.suffixes)}
+
+# SPDX-License-Identifier: Apache-2.0

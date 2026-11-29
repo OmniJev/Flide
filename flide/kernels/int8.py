@@ -315,3 +315,5 @@ def smoothing(amax_x: torch.Tensor, w: torch.Tensor, alpha: float = 0.75) -> tor
     s = amax_x.clamp(min=1e-5).pow(alpha) / aw.pow(1 - alpha)
     s = torch.exp2(torch.log2(s.clamp(1e-4, 1e4)).round())
     return torch.where(amax_x > 0, s, torch.ones_like(s))
+
+# SPDX-License-Identifier: Apache-2.0

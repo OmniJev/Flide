@@ -183,3 +183,5 @@ class InternDecision(Format):
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(plan.data))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "intern_decision",
                                                                           "tokens": plan.tokens}
+
+# SPDX-License-Identifier: Apache-2.0

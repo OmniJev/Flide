@@ -314,3 +314,5 @@ def encode_offsets(tokenizer, pieces: Pieces, cache: TokenCache, text: str) -> t
         cache.saved_chars += b
     cache.add(text, ids, offs)
     return ids, offs
+
+# SPDX-License-Identifier: Apache-2.0

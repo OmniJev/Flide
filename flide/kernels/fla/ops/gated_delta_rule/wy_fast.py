@@ -131,3 +131,5 @@ def recompute_w_u_fwd(
         BV=BV,
     )
     return w, u
+
+# SPDX-License-Identifier: MIT

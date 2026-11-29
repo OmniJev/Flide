@@ -155,3 +155,5 @@ def build_messages(state: Any, suffix: str, style: PromptStyle = DEFAULT_STYLE) 
         {"role": "system", "content": style.system},
         {"role": "user", "content": state_block(state, style) + suffix},
     ]
+
+# SPDX-License-Identifier: Apache-2.0

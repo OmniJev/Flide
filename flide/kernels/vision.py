@@ -177,3 +177,5 @@ def resize_u8(img: torch.Tensor, height: int, width: int) -> torch.Tensor:
                                                        wt.shape[1], prec, 1 << (prec - 1), BLOCK=BLOCK)
         x = out
     return x
+
+# SPDX-License-Identifier: Apache-2.0

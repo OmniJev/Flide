@@ -127,3 +127,5 @@ def mm_scaled(xq: torch.Tensor, sx: torch.Tensor, q: torch.Tensor, sw: torch.Ten
     _mm_kernel[grid](xq, q, sx, sw, y, M, N, K, xq.stride(0), q.stride(0), y.stride(0), BM=BM, BN=BN, BK=bk, GROUP=8,
                      num_warps=warps, num_stages=stages)
     return y
+
+# SPDX-License-Identifier: Apache-2.0

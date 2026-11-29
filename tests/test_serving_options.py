@@ -95,3 +95,5 @@ def test_invalid_request_limits(option, value):
     with pytest.raises(SystemExit) as error:
         parse(option, value)
     assert error.value.code == 2
+
+# SPDX-License-Identifier: Apache-2.0

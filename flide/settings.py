@@ -10,3 +10,5 @@ import os
 
 batch_invariant = False
 max_media_bytes = int(float(os.environ.get("FLIDE_MAX_MEDIA_MB", "64")) * 2 ** 20)
+
+# SPDX-License-Identifier: Apache-2.0

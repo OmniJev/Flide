@@ -399,3 +399,5 @@ class JevAny(Kev):
                   "mm_token_type_ids": (out["input_ids"][:, :start] == p.image_token_id).long()}
         reads = [(Read(READ, positions=(-1, *(e - len(ids) for e in ends))),)]
         return Plan(ids[:start], [ids[start:]], reads, [(name, kind, len(texts))], vision=vision)
+
+# SPDX-License-Identifier: Apache-2.0

@@ -7,26 +7,28 @@ on:
 
 jobs:
   cpu:
+    name: CPU, Python ${{ matrix.python }}, torch ${{ matrix.torch }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:   # each torch with the Triton it ships for (the kernel bundle tests compile a kernel)
+          - {python: "3.10", torch: "2.13.0", triton: "3.7.1"}
+          - {python: "3.12", torch: "2.13.0", triton: "3.7.1"}
+          - {python: "3.12", torch: "2.14.1", triton: "3.8.0"}
+          - {python: "3.13", torch: "2.14.1", triton: "3.8.0"}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install "torch>=2.12,<2.15" --index-url https://download.pytorch.org/whl/cpu
-          pip install .
+          pip install "torch==${{ matrix.torch }}" --index-url https://download.pytorch.org/whl/cpu
+          pip install . "triton==${{ matrix.triton }}" pytest httpx coverage
       - name: Compile
         run: python -m compileall -q flide plugins examples tests
-      - name: Kernel bundle tests
-        run: |
-          # torch's CPU wheel does not depend on triton, and fla-core requires it only under extras,
-          # so the test that compiles kernels installs it here. 3.8.0 is the newest Triton that
-          # flide/kernels/prebuilt/cuda_utils ships driver modules for.
-          python -m pip install "triton==3.8.0"
-          python tests/test_kcache.py
       - name: Import and load every model family
         run: |
           python -c "import flide; print('flide', flide.__version__)"
@@ -39,6 +41,8 @@ jobs:
           assert plugins <= names, f"plugins that did not load: {sorted(plugins - names)}"
           PY
           flide --help
+      - name: Tests
+        run: python tests/run.py --coverage
       - name: Demo scripts
         run: |
           python examples/make_requests.py --help

@@ -141,3 +141,5 @@ def input_guard(
         return decorator(fn)
 
     return decorator
+
+# SPDX-License-Identifier: MIT

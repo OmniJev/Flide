@@ -27,3 +27,5 @@ class BearerKey:
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
                                 (b"www-authenticate", b"Bearer")]})
         await send({"type": "http.response.body", "body": body})
+
+# SPDX-License-Identifier: Apache-2.0

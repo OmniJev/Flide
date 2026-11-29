@@ -223,3 +223,5 @@ else:
             return torch.cuda.device(index)
         except (AttributeError, AssertionError, RuntimeError):
             return contextlib.nullcontext()
+
+# SPDX-License-Identifier: MIT

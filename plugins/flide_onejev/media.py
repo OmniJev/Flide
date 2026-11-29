@@ -165,3 +165,5 @@ def processor_kwargs(images, videos, metas) -> dict:
         kw["video_metadata"] = metas
         kw["videos_kwargs"] = dict(VIDEOS_KWARGS)
     return kw
+
+# SPDX-License-Identifier: Apache-2.0

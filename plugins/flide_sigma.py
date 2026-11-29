@@ -193,3 +193,5 @@ class Sigma(Format):
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "sigma",
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes)}
+
+# SPDX-License-Identifier: Apache-2.0

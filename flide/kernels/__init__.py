@@ -3,3 +3,5 @@
 from .launcher import install as _install
 
 _install()
+
+# SPDX-License-Identifier: Apache-2.0

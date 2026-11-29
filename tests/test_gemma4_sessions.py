@@ -204,3 +204,5 @@ if __name__ == "__main__":
     test_layout()
     print("ALL PASS" if not FAILS else f"{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
+
+# SPDX-License-Identifier: Apache-2.0

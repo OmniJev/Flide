@@ -127,3 +127,5 @@ class Glide(Template):
                        "image_grid_thw": torch.tensor([g for _, g, _ in px]),
                        "mm_token_type_ids": (torch.tensor(rows[0][:last]) == self.pad).long()[None]}
         return plan
+
+# SPDX-License-Identifier: Apache-2.0

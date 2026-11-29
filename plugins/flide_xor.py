@@ -349,3 +349,5 @@ class Xor(Format):
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "xor",
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes)}
+
+# SPDX-License-Identifier: Apache-2.0

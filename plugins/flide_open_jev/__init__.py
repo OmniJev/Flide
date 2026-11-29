@@ -183,3 +183,5 @@ class OpenJev(Format):
         if debug:
             meta["scores"] = scores
         return SystemOneResponse(model="", answers=answers, usage=usage), meta
+
+# SPDX-License-Identifier: Apache-2.0

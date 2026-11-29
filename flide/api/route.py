@@ -85,3 +85,5 @@ class Router:
 
     def done(self, r: int) -> None:
         self.loads[self.fid * self.n + r] -= 1
+
+# SPDX-License-Identifier: Apache-2.0

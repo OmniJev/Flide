@@ -21,6 +21,7 @@ A bug fix with a test can go straight to a pull request.
 - One change per pull request.
 - You can use AI help. But please leave its Co-Authored-By lines out of your commit messages.
 - A bug fix comes with a test, or the smallest command that shows the bug, and the GPU you ran it on.
+- To run every test before you push: `python tests/run.py` (the tests that need a GPU skip without one).
 - An engine change lists every engine file it touches and says why the change cannot live in a plugin. We check on our
   GPUs that every supported model keeps bit-identical answers and its speed within 2%. A change that moves another
   model's answers or speed does not land, unless it fixes them, in which case the new answers have to be closer to a

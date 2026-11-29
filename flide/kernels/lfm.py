@@ -66,3 +66,5 @@ def sigmoid_gate_(o: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
         _gate_kernel[(T, H)](o, g, o.stride(0), o.stride(1), g.stride(0), H, D,
                              BLOCK_D=triton.next_power_of_2(D), num_warps=1)
     return o
+
+# SPDX-License-Identifier: Apache-2.0

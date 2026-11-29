@@ -49,3 +49,5 @@ def fused_beta_sigmoid_fwd(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
 def fused_beta_sigmoid(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     """fla's fused_beta_sigmoid (BetaSigmoidFunction.forward) for inference."""
     return fused_beta_sigmoid_fwd(x, scale)
+
+# SPDX-License-Identifier: MIT

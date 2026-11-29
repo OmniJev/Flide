@@ -123,3 +123,5 @@ else:
     @triton.jit
     def softplus2(x):
         return softplus2_triton(x)
+
+# SPDX-License-Identifier: MIT

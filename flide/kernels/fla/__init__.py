@@ -2,3 +2,5 @@
 that Qwen3.5's linear-attention layers run: the chunked gated delta rule, its causal convolution, L2 norm, beta
 sigmoid and gate. The module layout is fla's, so autotuner picks recorded under fla's names still apply
 (runtime/kcache.py). Imported only when a model has such layers."""
+
+# SPDX-License-Identifier: MIT
