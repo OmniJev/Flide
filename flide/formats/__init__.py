@@ -21,37 +21,21 @@ from pathlib import Path
 from typing import Any
 
 from .base import FINAL, Format, Plan, Read
+from .registry import _FORMAT_IDS, _FORMATS, register
 
 log = logging.getLogger("flide.formats")
 
 GROUP = "flide.formats"
-_FORMATS: dict[str, type[Format]] = {}
-_FORMAT_IDS: dict[str, str] = {}
 _loaded = False
 
 
-def register(name: str, format_ids: tuple[str, ...] = ()):
-    """Class decorator: make a Format available under `name`, and under each decision_config format_id."""
-    def wrap(cls):
-        if not (isinstance(cls, type) and issubclass(cls, Format)):
-            raise TypeError(f"{cls!r} is not a Format subclass")
-        if name in _FORMATS and _FORMATS[name] is not cls:
-            log.warning("format %r registered twice; keeping %s", name, _FORMATS[name].__module__)
-            return cls
-        cls.name = name
-        _FORMATS[name] = cls
-        for fid in format_ids:
-            _FORMAT_IDS[fid] = name
-        return cls
-    return wrap
-
-
 def load_plugins() -> None:
+    """Import the installed plugin families (the `flide.formats` entry points), once."""
     global _loaded
     if _loaded:
         return
     _loaded = True
-    from . import next_token, template  # noqa: F401  built in
+    from . import next_token, template, decision  # noqa: F401  built in, in the order they claim checkpoints
     for ep in entry_points(group=GROUP):
         try:
             ep.load()
@@ -60,6 +44,7 @@ def load_plugins() -> None:
 
 
 def get(name: str) -> type[Format]:
+    """The family registered under `name`, plugins included."""
     load_plugins()
     try:
         return _FORMATS[name]
@@ -68,16 +53,21 @@ def get(name: str) -> type[Format]:
 
 
 def names() -> list[str]:
+    """The names of every installed family, plugins included."""
     load_plugins()
     return sorted(_FORMATS)
 
 
 def read_decision_config(model_dir: str) -> dict | None:
+    """The checkpoint's decision_config.json, or None."""
     path = Path(model_dir) / "decision_config.json"
     return json.loads(path.read_text()) if path.is_file() else None
 
 
 def detect(model_dir: str, config: Any, name: str | None = None) -> type[Format]:
+    """The family that serves a checkpoint: `name` when given, else the one its decision_config.json names by
+    format_id, else the first family whose `detect` claims it, else next_token (a chat model read at the first token
+    of its reply)."""
     if name:
         return get(name)
     load_plugins()
@@ -98,3 +88,5 @@ def detect(model_dir: str, config: Any, name: str | None = None) -> type[Format]
 
 __all__ = ["FINAL", "Format", "Plan", "Read", "detect", "get", "load_plugins", "names", "read_decision_config",
            "register"]
+
+# SPDX-License-Identifier: Apache-2.0
