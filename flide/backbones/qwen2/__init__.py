@@ -11,19 +11,36 @@ from ... import lora, settings
 from ...formats.base import FINAL
 from ...kernels import attention, gpu
 from ...kernels import pointwise as pw
-from ...kernels.fp8 import mm
-from ...runtime.pack import PackedBatch
+from ...kernels.fp8 import mm, swiglu_mm
+from ..pack import PackedBatch
 from ..base import Backbone
-from ..load import blank, build, load_into
+from ..load import blank, build, load_into, share_into
 from .ops import ArenaContext, rotary
 
 
 def _merge(linears):
-    """Combine projections that read the same input, keeping the modules' weights as views."""
+    """Combine projections that read the same input, keeping the modules' weights as views. Weights shared with a vLLM
+    process (load.share_into) are already adjacent rows of its merged projection, which is then taken as it is."""
+    ws = [linear.weight for linear in linears]
+    if all(getattr(w, "shared", False) for w in ws) and _adjacent(ws):
+        w = ws[0].detach()
+        return lora.attached(torch.as_strided(w, (sum(x.shape[0] for x in ws), w.shape[1]), w.stride(),
+                                              w.storage_offset()), linears)
     weight = torch.cat([linear.weight.detach() for linear in linears])
     for linear, rows in zip(linears, weight.split([linear.out_features for linear in linears])):
         linear.weight.data = rows
     return lora.attached(weight, linears)
+
+
+def _adjacent(ws) -> bool:
+    """Whether the weights are consecutive rows of one contiguous tensor."""
+    at = ws[0].storage_offset()
+    for w in ws:
+        if not w.is_contiguous() or w.untyped_storage().data_ptr() != ws[0].untyped_storage().data_ptr() \
+                or w.storage_offset() != at:
+            return False
+        at += w.numel()
+    return True
 
 
 def _norm(module, hidden, residual=None):
@@ -74,7 +91,7 @@ def _arena_context(batch):
     """Reuse the session graph's fused gather and save in packed forwards with arena-backed entries."""
     import numpy as np
 
-    from ...runtime.session import ArenaRows
+    from ...states import ArenaRows
 
     resumes = [(job, start, entry.kv) for job, entry, start in batch.resumes]
     saves = [(job, max(marks), batch.saved.get(job, {}).get("kv")) for job, marks in batch.marks.items()]
@@ -107,6 +124,7 @@ class Qwen2(Backbone):
     session_states = True
 
     key_map = None   # checkpoint names to module names (load.load_into)
+    vllm_weights = True   # load(vllm_weights=DIR) builds the model over a vLLM process's weights (serve --vllm-kv)
 
     @staticmethod
     def _config(model_dir: str):
@@ -122,7 +140,7 @@ class Qwen2(Backbone):
 
     @staticmethod
     def _mlp_weights(mlp, tensor_parallel):
-        from ...runtime.tp import RowParallel
+        from ..parallel import RowParallel
 
         down = lora.attached(mlp.down_proj.weight, [mlp.down_proj])
         return _merge((mlp.gate_proj, mlp.up_proj)), RowParallel(down) if tensor_parallel else down
@@ -131,14 +149,17 @@ class Qwen2(Backbone):
     def _ffn(x, weights):
         gate_up, down = weights
         gu = mm(x, gate_up)
-        return mm(pw.swiglu(gu, gu.shape[1] // 2), down)
+        return swiglu_mm(gu, gu.shape[1] // 2, down)
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", loader: str = "direct",
-             merge_lora: bool = False, cuda_graphs: bool = False, quantize: str | None = None, tp=None) -> "Qwen2":
+             merge_lora: bool = False, cuda_graphs: bool = False, quantize: str | None = None, tp=None,
+             vllm_weights: str | None = None) -> "Qwen2":
         """Load a text checkpoint, with CUDA graphs when requested by the engine. `quantize` "fp8": the products to
         float8 once read (backbones/quant.py); "int8": read in 16 bits, then the engine's `calibrate_int8` takes them
-        to int8 smoothed by its calibration requests."""
+        to int8 smoothed by its calibration requests. `vllm_weights`: the directory of a vLLM process's FlideConnector
+        on this GPU; its weights.pt, when it serves this checkpoint in this dtype, gives the weights in place of the
+        files (load.share_into), else they are read as without it."""
         from .. import quant
 
         config = cls._config(model_dir)
@@ -178,10 +199,12 @@ class Qwen2(Backbone):
             return cls(read_shard(arch, config, model_dir, device, dtype, tp, merge_lora),
                        cuda_graphs=cuda_graphs, tensor_parallel=True)
         model = None
-        if loader == "none":
+        if vllm_weights is not None:
+            model = cls._shared(arch, config, model_dir, device, dtype, vllm_weights, quantize, merge_lora, loader)
+        if model is None and loader == "none":
             model = build(arch, config, device, dtype)
             blank(model)
-        elif loader == "direct":
+        elif model is None and loader == "direct":
             try:
                 model = build(arch, config, device, dtype)
                 load_into(model, model_dir, device, cls.key_map, merge=merge_lora)
@@ -202,8 +225,33 @@ class Qwen2(Backbone):
             backbone.quantize_fp8()
         return backbone
 
+    @classmethod
+    def _shared(cls, arch, config, model_dir, device, dtype, where, quantize, merge_lora, loader):
+        """The model over the weights a vLLM process on this GPU exported to `where` (load.share_into), or None when
+        they cannot serve here, with the reason in the log."""
+        log = logging.getLogger("flide.load")
+        why = ("--quantize rounds the weights in place" if quantize else "the release merges a LoRA adapter" if merge_lora
+               else "a LoRA adapter sits beside the weights" if (Path(model_dir) / lora.SUB / lora.CONFIG).is_file()
+               else "the loader is not the direct one" if loader != "direct" else None)
+        if why is None:
+            from ...integrations import vllm_weights
+
+            try:
+                tensors, info = vllm_weights.open_weights(where)
+                model = build(arch, config, device, dtype, lean=lambda name: True)
+                n = share_into(model, tensors, model_dir, cls.key_map)
+                log.info("weights shared with vLLM (process %s, %s): %.2f GiB, none loaded", info.get("pid"),
+                         info.get("architecture"), n / 2 ** 30)
+                return model
+            except FileNotFoundError:
+                why = f"{where} holds no {vllm_weights.FILE} (a vLLM with the FlideConnector writes it at start)"
+            except (ValueError, RuntimeError) as exc:
+                why = str(exc)
+        log.warning("weights not shared with vLLM: %s; reading %s", why, model_dir)
+        return None
+
     def __init__(self, model, cuda_graphs: bool = False, tensor_parallel: bool = False):
-        from ...runtime.tp import RowParallel
+        from ..parallel import RowParallel
 
         self.model = model
         self.lm = getattr(model, "model", model)
@@ -318,7 +366,7 @@ class Qwen2(Backbone):
         return {"full": mark}
 
     def kv_arena(self, nbytes: int):
-        from ...runtime.session import KVArena
+        from ...states import KVArena
 
         row = (self.config.num_key_value_heads, self.head_dim)
         layers = {i: ("full", row, row) for i in range(self.num_layers)}
@@ -400,3 +448,5 @@ class Qwen2(Backbone):
         if FINAL in reads:
             outputs[FINAL] = _norm(self.lm.norm, hidden if final_rows is not None else hidden[reads[FINAL]])
         return outputs
+
+# SPDX-License-Identifier: Apache-2.0

@@ -449,3 +449,94 @@ class Reader:
                 src = self.adapter.apply(key, src)
             out.append(src.to(self.dtype))
         return out
+
+
+FUSED = {"qkv_proj": ("q_proj", "k_proj", "v_proj"), "gate_up_proj": ("gate_proj", "up_proj")}   # vLLM's merged
+# projections and the ones they hold, in their row order
+
+
+@torch.inference_mode()
+def share_into(model, tensors: dict, model_dir: str, key_map: list[tuple[str, str]] | None = None,
+               layers: int = 3) -> int:
+    """Every parameter of `model` (built with all of them on the meta device, `build(..., lean=lambda name: True)`) as
+    a view of a vLLM process's tensor on this GPU (integrations/vllm_weights.py), nothing copied: the tensor of the
+    same name, or its rows of the merged projection vLLM keeps in its place (FUSED); an embedding or output head as the
+    first rows of vLLM's, which pads the vocabulary. Tied parameters stay one tensor. The first and last rows of the
+    weights of `layers` layers, the embedding and the norms are then compared bit for bit with the checkpoint, so a
+    vLLM serving another model, revision or layout is refused. Each view is marked `shared` (qwen2._merge takes vLLM's
+    merged projection as it is). Returns the bytes shared; ValueError on any mismatch."""
+    done = {}
+    for mod_name, mod in model.named_modules():
+        for pn, p in list(mod._parameters.items()):
+            if p is None:
+                continue
+            if id(p) in done:   # tied to a parameter already shared
+                mod._parameters[pn] = done[id(p)]
+                continue
+            name = f"{mod_name}.{pn}" if mod_name else pn
+            t = _vllm_rows(model, tensors, mod_name, pn)
+            if t is None:
+                raise ValueError(f"{name}: vLLM has no tensor for it")
+            if t.shape[0] > p.shape[0] and t.shape[1:] == p.shape[1:] and pn == "weight" \
+                    and mod_name.rsplit(".", 1)[-1] in ("embed_tokens", "lm_head"):
+                t = t[: p.shape[0]]   # vLLM's padded vocabulary
+            if tuple(t.shape) != tuple(p.shape) or t.dtype != p.dtype:
+                raise ValueError(f"{name}: Flide {tuple(p.shape)} {p.dtype}, vLLM {tuple(t.shape)} {t.dtype}")
+            q = torch.nn.Parameter(t, requires_grad=False)
+            q.shared = True
+            done[id(p)] = mod._parameters[pn] = q
+    if hasattr(model, "tie_weights"):   # a tied head is the embedding again, as load_into leaves it
+        model.tie_weights()
+    _init_buffers(model)
+    _check_rows(model, model_dir, key_map, layers)
+    return sum(t.numel() * t.element_size() for t in {id(t): t for t in model.parameters()}.values())
+
+
+def _vllm_rows(model, tensors: dict, mod_name: str, pn: str):
+    """vLLM's tensor for parameter `pn` of module `mod_name`: of the same name, or its rows of a merged projection."""
+    name = f"{mod_name}.{pn}" if mod_name else pn
+    if name in tensors:
+        return tensors[name]
+    parent, _, leaf = mod_name.rpartition(".")
+    for merged, parts in FUSED.items():
+        if leaf in parts and f"{parent}.{merged}.{pn}" in tensors:
+            whole = tensors[f"{parent}.{merged}.{pn}"]
+            owner = model.get_submodule(parent)
+            sizes = [getattr(owner, x)._parameters[pn].shape[0] for x in parts]
+            if sum(sizes) != whole.shape[0]:
+                raise ValueError(f"{parent}.{merged}.{pn}: {whole.shape[0]} rows, Flide's {'+'.join(map(str, sizes))}")
+            return whole.split(sizes)[parts.index(leaf)]
+    return None
+
+
+def _check_rows(model, model_dir: str, key_map, layers: int) -> None:
+    """The first and last rows of some of `model`'s weights against the checkpoint's, bit for bit (share_into)."""
+    from safetensors import safe_open
+
+    rules = [(re.compile(a), b) for a, b in (key_map or [])]
+    where = {}
+    for path in checkpoint_files(model_dir):
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            for key in f.keys():
+                name = key
+                for rx, rep in rules:
+                    name = rx.sub(rep, name)
+                where[name] = (key, path)
+    params = dict(model.named_parameters())
+    n = sum(1 for k in params if re.fullmatch(r".*layers\.\d+\.input_layernorm\.weight", k))
+    picked = {0, n // 2, n - 1} if layers >= 3 else {0}
+    names = [k for k in params if k in where and (".layers." not in k or int(re.search(r"\.layers\.(\d+)\.", k)[1]) in picked)]
+    if not names:
+        raise ValueError(f"{model_dir}: none of the weights to compare are in the checkpoint")
+    for name in names:
+        key, path = where[name]
+        p = params[name]
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            sl = f.get_slice(key)
+            rows = p.shape[0]
+            disk = torch.cat([sl[0:1], sl[rows - 1: rows]]) if p.ndim > 1 else sl[:]
+        mine = torch.cat([p[0:1], p[rows - 1: rows]]) if p.ndim > 1 else p
+        if not torch.equal(disk.to(p.dtype), mine.cpu()):
+            raise ValueError(f"{name}: vLLM's rows differ from the checkpoint's in {model_dir}")
+
+# SPDX-License-Identifier: Apache-2.0

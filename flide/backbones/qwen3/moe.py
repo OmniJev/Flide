@@ -13,6 +13,7 @@ from . import Qwen3
 
 class Qwen3Moe(Qwen3):
     model_types = text_types = ("qwen3_moe",)
+    vllm_weights = False   # vLLM keeps each layer's experts in merged tensors of its own: read from the files
 
     @classmethod
     def load(cls, *args, tp=None, **kwargs):
@@ -44,3 +45,5 @@ class Qwen3Moe(Qwen3):
             top, ids = probabilities.topk(weights["topk"], dim=-1)
         y = experts(x, weights, top.to(x.dtype), ids, pw.swiglu)
         return y.reshape(x.shape[0], weights["topk"], x.shape[-1]).sum(dim=1).to(x.dtype)
+
+# SPDX-License-Identifier: Apache-2.0

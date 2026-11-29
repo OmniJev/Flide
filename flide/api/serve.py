@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 
+from ..runtime.env import default_device
 from ..runtime.session import cache_size as _cache_size
 
 log = logging.getLogger("flide.serve")
@@ -36,6 +37,37 @@ def default_name(model: str) -> str:
         return p.name
     parts = model.split("/")
     return "-".join(parts[1:]) if len(parts) > 1 else model
+
+
+def lora_dirs(specs: list[str], model_dir: str, taken: set[str]) -> dict[str, str]:
+    """`--lora NAME=PATH` as {name: the directory the adapter runs from}, each a peft adapter whose base checkpoint is
+    `model_dir`'s (the same files): the processes share those weights. `taken`: names already served."""
+    from .. import lora
+    from ..runtime.engine import resolve_model
+
+    if (Path(model_dir) / lora.SUB / lora.CONFIG).is_file():
+        raise SystemExit("--lora: --model is itself a LoRA adapter; give its base checkpoint as --model")
+    out = {}
+    for spec in specs:
+        name, sep, path = spec.partition("=")
+        if not sep or not name or not path:
+            raise SystemExit(f"--lora {spec!r}: give NAME=PATH")
+        if name in out or name in taken:
+            raise SystemExit(f"--lora {name}: the name is already served")
+        d = resolve_model(path)
+        if not (Path(d) / lora.SUB / lora.CONFIG).is_file():
+            raise SystemExit(f"--lora {name}: {path} holds no LoRA adapter ({lora.CONFIG})")
+        if not _same_checkpoint(d, model_dir):
+            raise SystemExit(f"--lora {name}: its base model is not the checkpoint of --model {model_dir} (give --model "
+                             "as the adapter's adapter_config.json names it)")
+        out[name] = d
+    return out
+
+
+def _same_checkpoint(adapter_dir: str, model_dir: str) -> bool:
+    """Whether an adapter's directory reads `model_dir`'s configuration and weight files (it links its base's)."""
+    files = [Path(model_dir) / "config.json", *Path(model_dir).glob("*.safetensors*")]
+    return all(os.path.realpath(Path(adapter_dir) / f.name) == os.path.realpath(f) for f in files)
 
 
 def freeze_heap() -> None:
@@ -80,6 +112,17 @@ def run(args) -> None:
             args.session_min_tokens = 256
     model_dir = resolve_model(args.model)
     family = formats.detect(model_dir, model_config(model_dir), args.format)
+    loras = {}
+    if args.lora:
+        refused = [flag for on, flag in ((args.frontends > 0, "--frontends"), (args.tp > 1, "--tp"),
+                                         (args.vllm_kv, "--vllm-kv"), (args.quantize == "int8", "--quantize int8"),
+                                         (args.session_cache_gb, "--session-cache-gb")) if on]
+        if refused:
+            raise SystemExit(f"--lora does not run with {', '.join(refused)} yet")
+        if family.merge_lora:
+            raise SystemExit(f"--lora: the {family.name} release serves adapters merged into its weights")
+        taken = {args.name or default_name(args.model), "jev-latest", *family.aliases}
+        loras = lora_dirs(args.lora, model_dir, taken)
     options = {"calibration": args.calibration, "max_branch_tokens": args.max_branch_tokens,
                "max_request_tokens": args.max_request_tokens, "media_root": args.media_root,
                "allow_media_urls": args.allow_media_urls or None,
@@ -92,17 +135,44 @@ def run(args) -> None:
 
         fronts = frontend.start(args.frontends, model_dir, family.name, _family_options(family, options), name,
                                 args.host, args.port, args.planners, args.access_log, admission=admission is not None)
+    union = None
+    if loras:   # the adapters' LoRA beside the base weights, read once, one adapter in their slots at a time
+        from .. import lora
+
+        union = lora.Union({n: lora.Adapter(d, args.device) for n, d in loras.items()})
+        log.info("serving %d LoRA adapters on %s: %s", len(loras), name, ", ".join(loras))
+    shared = {}
+    if args.vllm_kv:   # the vLLM process's weights too, where the backbone builds on them (backbones/load.share_into)
+        from .. import backbones
+
+        kind = model_config(model_dir).model_type
+        try:
+            takes = getattr(backbones.get(kind), "vllm_weights", False)
+        except ValueError:
+            takes = False
+        if takes:
+            shared = {"vllm_weights": os.path.abspath(args.vllm_kv)}
+        else:
+            log.info("--vllm-kv: %s reads its own copy of the weights; vLLM's are shared with dense Qwen2.5 and Qwen3", kind)
     engine = Engine(model_dir, format=family.name, device=args.device, dtype=args.dtype, budget=args.budget,
-                    backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize, "tp": args.tp},
+                    backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize, "tp": args.tp,
+                                      **shared},
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
-                    batch_invariant=args.batch_invariant, **_family_options(family, options))
+                    batch_invariant=args.batch_invariant, adapters=union, **_family_options(family, options))
     from ..runtime.online import Batcher
 
     batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+    others = {}
+    for n, d in loras.items():   # each with its own family, prompts and heads; the calibration file next to it
+        fam = formats.detect(d, model_config(d), None)
+        eng = Engine(d, format=fam.name, device=args.device, budget=args.budget, share=engine, adapter=n,
+                     **_family_options(fam, {**options, "calibration": None}))
+        others[n] = (eng, Batcher(eng, planners=args.planners, window_ms=args.batch_window_ms,
+                                  gather_ms=args.gather_ms))
     freeze_heap()
     if fronts is not None:
         return frontend.serve(batcher, fronts, admission)
-    app = create_app(engine, model_name=name, batcher=batcher, admission=admission)
+    app = create_app(engine, model_name=name, batcher=batcher, admission=admission, others=others or None)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", access_log=args.access_log)
 
 
@@ -126,9 +196,13 @@ def add_parser(sub) -> None:
     s.add_argument("--format", default=None, help="model family (default: detected from the checkpoint)")
     s.add_argument("--format-arg", action="append", metavar="KEY=VALUE", help="family option")
     s.add_argument("--name", default=None, help="model name reported by the API (default: from --model)")
+    s.add_argument("--lora", action="append", metavar="NAME=PATH",
+                   help="also serve this LoRA adapter (peft, on --model's checkpoint) as model NAME; repeat for several. "
+                        "The base weights are read once and the adapters take turns: a GPU round runs one of them")
     s.add_argument("--calibration", default=None, help="calibration.json (default: the one next to the weights)")
-    s.add_argument("--device", default="cuda:0")
-    s.add_argument("--dtype", default="bfloat16")
+    s.add_argument("--device", default=default_device(),
+                   help="cuda:N, or mlx: the GPU of a Mac with Apple silicon through MLX (the default there)")
+    s.add_argument("--dtype", default=None, help="default: bfloat16; float16 on a Mac with --quantize int8")
     s.add_argument("--media-root", default=None,
                    help="directory that local media paths in requests resolve against (without it, only base64)")
     s.add_argument("--allow-media-urls", action="store_true",
@@ -140,7 +214,8 @@ def add_parser(sub) -> None:
                    help="batch-invariant products: every request gets the same bits at any load (slower)")
     s.add_argument("--quantize", default=None, choices=["fp8", "int8"],
                    help="decoder weights in 8 bits with per-row scales, inputs scaled per token: fp8 (compute capability "
-                        "8.9+) or int8 (8.0+); changes the numbers a little")
+                        "8.9+) or int8 (8.0+); on a Mac, int8 is 8-bit weights in groups of 64; changes the numbers a "
+                        "little")
     s.add_argument("--tp", type=int, default=1,
                    help="tensor parallel over this many GPUs, --device and the ones after it (Qwen2, Qwen3 and Qwen3.5 dense models)")
     s.add_argument("--budget", type=_positive_int, default=None,
@@ -153,7 +228,8 @@ def add_parser(sub) -> None:
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
     s.add_argument("--vllm-kv", default=None, metavar="DIR",
                    help="the directory of a vLLM server's FlideConnector on this GPU: a request's vllm_ref asks its "
-                        "questions after that vLLM request's conversation, from vLLM's keys and values")
+                        "questions after that vLLM request's conversation, from vLLM's keys and values; Qwen2.5 and "
+                        "Qwen3 also run on vLLM's copy of the weights")
     s.add_argument("--planners", type=int, default=4, help="CPU threads that render and tokenize requests")
     s.add_argument("--frontends", type=int, default=0,
                    help="HTTP front-end processes (each plans and finishes requests with its own planners); 0 serves "
@@ -175,3 +251,5 @@ def add_parser(sub) -> None:
     s.add_argument("--access-log", action="store_true",
                    help="log every request (off by default: at hundreds of requests a second the lines cost CPU)")
     s.set_defaults(func=run)
+
+# SPDX-License-Identifier: Apache-2.0

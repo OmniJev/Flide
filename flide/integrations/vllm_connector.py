@@ -18,6 +18,7 @@ CUDA graphs and the scheduler run as they do without a connector.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pickle
 import tempfile
@@ -28,6 +29,8 @@ from typing import Any
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (KVConnectorBase_V1, KVConnectorMetadata,
                                                                KVConnectorRole)
+
+log = logging.getLogger("flide.vllm_connector")
 
 FLAG, REF = "flide", "flide_ref"
 
@@ -108,6 +111,18 @@ class FlideConnector(KVConnectorBase_V1):
             pickle.dump(info, f)
         tmp.replace(path)
         self._base = base   # held for the process's life, so the exported memory stays valid
+        try:   # the weights too, so a Flide on this GPU reads this one copy (vllm_weights.py); vLLM serves without
+            from . import vllm_weights
+
+            model = vllm_weights.find_model()
+            if model is None:
+                log.warning("FlideConnector: no model found to share its weights; Flide loads its own copy")
+            else:
+                n = vllm_weights.export(model, self.dir / vllm_weights.FILE)
+                log.info("FlideConnector: %s weights shared (%.2f GiB)", type(model).__name__, n / 2 ** 30)
+        except Exception as exc:
+            log.warning("FlideConnector: the weights were not shared (%s: %s); Flide loads its own copy",
+                        type(exc).__name__, exc)
 
     def start_load_kv(self, forward_context, **kwargs) -> None:
         """Nothing is loaded."""
@@ -135,3 +150,5 @@ class FlideConnector(KVConnectorBase_V1):
             for p in (self.dir / "done" / r, self.dir / "refs" / f"{r}.json"):
                 p.unlink(missing_ok=True)
         return (done or None), None
+
+# SPDX-License-Identifier: Apache-2.0
