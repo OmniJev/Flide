@@ -19,8 +19,8 @@ def _reads(plan) -> list:
 
 
 def _key(plan):
-    if plan.vision is not None or not plan.prefix or not plan.suffixes:
-        return None
+    if plan.vision is not None or not plan.prefix or not plan.suffixes or getattr(plan, "vllm_ref", None) is not None:
+        return None   # a vllm_ref plan lends and gives back its own vLLM request's blocks (integrations.vllm_kv)
     positions = None if plan.positions is None else tuple(int(v) for v in plan.positions.reshape(-1).tolist())
     return (tuple(plan.prefix), plan.attention, plan.offset, positions)
 
@@ -71,3 +71,5 @@ def split(outputs, groups, n=None):
             out[i] = merged[at: at + n]
             at += n
     return out
+
+# SPDX-License-Identifier: Apache-2.0
