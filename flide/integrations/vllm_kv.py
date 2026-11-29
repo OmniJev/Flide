@@ -15,10 +15,14 @@ vLLM's rounding of the conversation, not Flide's.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import pickle
+import queue
 import re
+import threading
+from collections import OrderedDict, deque
 from pathlib import Path
 
 ENV = "FLIDE_VLLM_KV"
@@ -33,14 +37,24 @@ def directory() -> Path:
     return Path(d)
 
 
+_records: OrderedDict = OrderedDict()   # (dir, ref) -> record, read once by the planner and the lend alike
+RECORDS = 256
+
+
 def _record(dir: Path, ref: str) -> dict:
-    """The connector's record of request `ref`, before or after it was lent."""
+    """The connector's record of request `ref`, before or after it was lent (it does not change once written)."""
     if not re.fullmatch(r"[A-Za-z0-9._:-]+", ref):
         raise ValueError(f"vllm_ref {ref!r}: not a request id")
+    key = (str(dir), ref)
+    if key in _records:
+        return _records[key]
     for sub in ("refs", "lent"):
         path = dir / sub / f"{ref}.json"
         if path.is_file():
-            return json.loads(path.read_text())
+            r = _records[key] = json.loads(path.read_text())
+            while len(_records) > RECORDS:
+                _records.popitem(last=False)
+            return r
     raise ValueError(f"vllm_ref {ref}: no such vLLM request (it needs \"kv_transfer_params\": {{\"flide\": true}})")
 
 
@@ -79,6 +93,9 @@ class VllmKV:
             if v.dim() != 4 or v.shape[2] != self.block_size or v.shape[3] % 2:
                 raise ValueError(f"{name}: layout {tuple(v.shape)} is not [blocks, heads, {self.block_size}, 2 * dim]")
             self.views[int(m[1])] = v
+        lent = sorted(self.dir.joinpath("lent").glob("*.json"), key=lambda p: p.stat().st_mtime)
+        self._lent = deque(p.name for p in lent)   # newest last, trimmed to KEEP_LENT as releases come
+        self._queue: queue.Queue | None = None
 
     def ref(self, ref: str) -> dict:
         """The request's tokens with keys (`tokens`), the tokens after them (`rest`) and its block ids."""
@@ -99,30 +116,63 @@ class VllmKV:
             return {}
         device = next(iter(self.views.values())).device
         pos = torch.arange(n)
-        block = torch.tensor(ref["blocks"], dtype=torch.long)[pos // self.block_size].to(device)
-        slot = (pos % self.block_size).to(device)
+        block = torch.tensor(ref["blocks"], dtype=torch.long)[pos // self.block_size]
+        slot = pos % self.block_size
+        row = (block * self.block_size + slot).to(device)   # each token's row of its layer's [blocks * slots, ...]
+        block, slot = block.to(device), slot.to(device)
         out = {}
         for layer, v in self.views.items():
-            x = v[block, :, slot]   # [tokens, key heads, 2 * head dim]
-            d = v.shape[3] // 2
+            B, H, S, D2 = v.shape
+            t = v.permute(0, 2, 1, 3)   # vLLM's memory order [blocks, slots, heads, K|V]: a token's heads in one run
+            if t.is_contiguous():
+                x = t.view(B * S, H * D2).index_select(0, row).view(n, H, D2)
+            else:
+                x = v[block, :, slot]   # [tokens, key heads, 2 * head dim]
+            d = D2 // 2
             out[layer] = (x[..., :d], x[..., d:])
         return out
 
     def release(self, ref: str) -> None:
-        """vLLM may free the request's blocks (at its next step); its record moves to lent/, the newest kept. The copies
-        out of the blocks queued on this thread's stream finish first."""
+        """vLLM may free the request's blocks (at its next step); its record moves to lent/, the newest kept. On a GPU
+        the copies out of the blocks queued on this thread's stream are marked by an event, and a thread of this source
+        waits for it and then writes the files, so the request goes on without waiting for either."""
         import torch
 
         view = next(iter(self.views.values()), None)
-        if view is not None and view.is_cuda:
-            torch.cuda.current_stream(view.device).synchronize()
+        if view is None or not view.is_cuda:
+            return self._give_back(ref)
+        done = torch.cuda.Event()
+        done.record(torch.cuda.current_stream(view.device))
+        if self._queue is None:
+            self._queue = queue.Queue()
+            threading.Thread(target=self._releaser, name="flide-vllm-release", daemon=True).start()
+            atexit.register(self.flush)
+        self._queue.put((ref, done))
+
+    def flush(self) -> None:
+        """Every release asked for so far done (its files written)."""
+        if self._queue is not None:
+            self._queue.join()
+
+    def _releaser(self) -> None:
+        while True:
+            ref, done = self._queue.get()
+            try:
+                done.synchronize()
+                self._give_back(ref)
+            except Exception:   # a file vLLM moved or removed meanwhile: the release is as good as done
+                pass
+            finally:
+                self._queue.task_done()
+
+    def _give_back(self, ref: str) -> None:
         held = self.dir / "refs" / f"{ref}.json"
         if held.is_file():
             held.replace(self.dir / "lent" / held.name)
+            self._lent.append(held.name)
         (self.dir / "done" / ref).touch()
-        lent = sorted(self.dir.joinpath("lent").glob("*.json"), key=lambda p: p.stat().st_mtime)
-        for p in lent[:-KEEP_LENT]:
-            p.unlink(missing_ok=True)
+        while len(self._lent) > KEEP_LENT:
+            (self.dir / "lent" / self._lent.popleft()).unlink(missing_ok=True)
 
 
 _source: VllmKV | None = None
@@ -140,7 +190,7 @@ def lend(engine, src: VllmKV, ref: str) -> list[int]:
     """The request `ref`'s keys and values as an entry of `engine`'s session cache (its rows in the cache's store when
     it has one), and its blocks given back to vLLM; nothing to do for a ref already lent. Returns the conversation's
     tokens, the last sampled one included."""
-    from ..runtime.session import Entry
+    from ..states import Entry
 
     sessions = getattr(engine, "sessions", None)
     r = src.ref(ref)
@@ -172,3 +222,5 @@ def decide(engine, src: VllmKV, ref: str, request, **options):
     keys and values lent to the session cache first (`lend`)."""
     request.context_tokens = lend(engine, src, ref)
     return engine.decide(request, **options)
+
+# SPDX-License-Identifier: Apache-2.0

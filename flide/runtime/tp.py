@@ -21,56 +21,12 @@ import traceback
 import torch
 
 from .. import settings
+from ..backbones.parallel import RowParallel, capture_mode, split, world  # noqa: F401
 
 log = logging.getLogger("flide.tp")
 
 MIRRORED_GRAPH_CALLS = {"run", "run_flat", "run_sflat", "run_media", "run_session", "capture", "capture_all",
                         "capture_flat", "capture_sessions", "capture_sflat", "reset", "restore", "extend"}
-
-
-def world() -> int:
-    import torch.distributed as dist
-
-    return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-
-
-def capture_mode() -> str:
-    """CUDA graph capture mode: NCCL's watchdog thread queries events while a graph with collectives is captured."""
-    return "thread_local" if world() > 1 else "global"
-
-
-class RowParallel:
-    """A product whose input columns are split across ranks: this rank's partial sum, added across ranks."""
-
-    def __init__(self, w):
-        self.w = w
-        self.shape = w.shape
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        import torch.distributed as dist
-
-        from ..kernels.fp8 import mm
-
-        y = mm(x, self.w)
-        dist.all_reduce(y)
-        return y
-
-    def into(self, x: torch.Tensor, out: torch.Tensor) -> None:
-        import torch.distributed as dist
-
-        from ..kernels.fp8 import mm_into
-
-        if not out.is_contiguous():
-            out.copy_(self(x))
-            return
-        mm_into(x, self.w, out)
-        dist.all_reduce(out)
-
-
-def split(n: int, rank: int, size: int) -> slice:
-    if n % size:
-        raise ValueError(f"{n} heads or columns do not split over {size} GPUs")
-    return slice(rank * n // size, (rank + 1) * n // size)
 
 
 class _Mirror:
@@ -159,7 +115,7 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
     from .. import backbones
     from ..kernels import launcher
     from .kcache import seed, tune
-    from .pack import pack
+    from ..backbones.pack import pack
 
     settings.batch_invariant = batch_invariant
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s tp{rank} %(name)s %(message)s")
@@ -221,3 +177,5 @@ def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, 
             raise RuntimeError(f"tensor parallel rank {r} did not start:\n{msg[1] if isinstance(msg, tuple) else msg}")
     log.info("tensor parallel over %d GPUs (cuda:%d to cuda:%d)", size, first, first + size - 1)
     return TPBackbone(local, _Link(conns, procs))
+
+# SPDX-License-Identifier: Apache-2.0

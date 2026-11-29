@@ -15,7 +15,7 @@ import torch
 from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
-from ...runtime.pack import PackedBatch
+from ..pack import PackedBatch
 from ..base import Backbone
 from ..gemma4 import _Meta, window_ranges
 
@@ -189,3 +189,5 @@ class Lfm3(Backbone):
         if FINAL in b.reads:
             res[FINAL] = dec.final(h[b.reads[FINAL]])
         return res
+
+# SPDX-License-Identifier: Apache-2.0

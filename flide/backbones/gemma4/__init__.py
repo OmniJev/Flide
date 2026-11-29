@@ -25,8 +25,9 @@ import numpy as np
 from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
-from ...runtime.pack import PackedBatch
+from ..pack import PackedBatch
 from ..base import Backbone
+from .meta import _Meta, vision_runs, window_ranges
 
 IMPL = "flide"
 # the decoder projections `--quantize fp8` reads straight into float8 (the towers' own layers are not under model.layers)
@@ -41,45 +42,6 @@ def _fp8_target(name: str) -> bool:
         _FP8_RE = re.compile(r"^model\.(language_model\.)?layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|"
                              r"mlp\.(gate_proj|up_proj|down_proj))\.weight$")
     return bool(_FP8_RE.match(name))
-
-
-class _Meta:
-    """Packed attention metadata standing in for transformers' mask; block ranges per query tile size. With sessions,
-    the first key source is the context buffer (`ctx`, metadata `k1`). The query tiles start at every request's
-    prefix and branches (`groups` bounds their runs; `tiles`, the unwindowed ranges of a sliding layer, decide them), so
-    a request's attention sums its keys the same way whatever else shares the round."""
-
-    def __init__(self, tok, ranges, k1=None, ctx=None, groups: int = 0, tiles=None):
-        self.tok = tok
-        self.ranges = ranges
-        self.k1 = tok if k1 is None else k1
-        self.ctx = ctx
-        self.groups = groups
-        self.tiles = tiles
-        self._R: dict[tuple, torch.Tensor] = {}
-
-    def R(self, cfg: dict) -> torch.Tensor:
-        key = (cfg["BLOCK_M"], cfg["BLOCK_N"])
-        R = self._R.get(key)
-        if R is None:
-            r, t = self.ranges, self.tiles
-            R = self._R[key] = attn_kernel.block_ranges(
-                r[:, 0], r[:, 1], r[:, 2], r[:, 3], *key, exact=True, groups=self.groups,
-                tiles_from=None if t is None else (t[:, 0], t[:, 1], t[:, 2], t[:, 3]))
-        return R
-
-
-def window_ranges(r: torch.Tensor, qpos: torch.Tensor, window: int) -> torch.Tensor:
-    """Key ranges of the sliding layers: each query's ranges cut to start no more than `window` positions back, so a
-    query tile visits about window + tile keys instead of its whole prefix. The first range starts at the key of
-    position 0 (a prefix); the second holds the query's own run of the stream (branch, or padding)."""
-    if not window:
-        return r
-    r = r.clone()
-    idx = torch.arange(r.shape[0], device=r.device, dtype=r.dtype)
-    r[:, 0] = torch.maximum(r[:, 0], torch.minimum(r[:, 0] + qpos.to(r.dtype) - (window - 1), r[:, 1]))
-    r[:, 2] = torch.maximum(r[:, 2], torch.minimum(idx - (window - 1), r[:, 3]))
-    return r
 
 
 class _Ctx:
@@ -115,7 +77,7 @@ class _Ctx:
             rec = b.saved.setdefault(j, {"states": {m: {}}, "kv": {}})
             if isinstance(rec["kv"], dict):
                 rec["kv"][i] = (Kc[c0 + lo: c0 + m].clone(), Vc[c0 + lo: c0 + m].clone())
-            else:   # rows of the session store, reserved before the forward (runtime.session.ArenaRows)
+            else:   # rows of the session store, reserved before the forward (states.ArenaRows)
                 rec["kv"].write(i, Kc[c0 + lo: c0 + m], Vc[c0 + lo: c0 + m])
         if module.store_full_length_kv:
             self.shared[module.layer_type] = (Kc, Vc)
@@ -135,15 +97,6 @@ def _attention(module, query, key, value, attention_mask, scaling=None, sliding_
     o = attn_kernel.attention(q.contiguous(), k1, v1, k, v, meta.tok, meta.k1, meta.tok, meta.R(cfg),
                               1.0 if scaling is None else scaling, int(sliding_window or 0), cfg)
     return o[None], None
-
-
-def vision_runs(ids: np.ndarray, placeholders) -> list[tuple[int, int]]:
-    """[start, end) of every run of placeholder tokens in `ids` (the tokens of one image or video frame)."""
-    mask = np.isin(ids, list(placeholders)).astype(np.int8)
-    if not mask.any():
-        return []
-    edge = np.diff(np.concatenate([[0], mask, [0]]))
-    return list(zip(np.flatnonzero(edge == 1).tolist(), np.flatnonzero(edge == -1).tolist()))
 
 
 def _register() -> None:
@@ -485,9 +438,9 @@ class Gemma4(Backbone):
         return {"full": mark, "sliding": mark - max(0, mark - w)}
 
     def kv_arena(self, nbytes: int):
-        """The session cache's store (runtime.session.KVArena) in `nbytes`: every layer that keeps keys and values of
+        """The session cache's store (states.KVArena) in `nbytes`: every layer that keeps keys and values of
         its own, as a row of its kind, the bytes split so a state saved at twice the window fills both pools alike."""
-        from ...runtime.session import KVArena
+        from ...states import KVArena
 
         layers = {}
         for i, layer in enumerate(self.lm.layers):
@@ -552,3 +505,5 @@ class Gemma4(Backbone):
         if FINAL in b.reads:
             res[FINAL] = out.last_hidden_state[0, b.reads[FINAL]]
         return res
+
+# SPDX-License-Identifier: Apache-2.0

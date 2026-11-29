@@ -48,7 +48,7 @@ import torch
 
 from ...kernels import attention as attn_kernel, gpu
 from ...kernels.fp8 import mm
-from ...runtime.tp import capture_mode
+from ..parallel import capture_mode
 from ... import settings
 from ..base import capture_progress
 from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, qk_norm_rope, rms, rows_ranges, swiglu
@@ -1567,3 +1567,5 @@ class RequestGraphs:
             return self.out[:1].clone()
         self.pos_start.fill_(P + offset)
         return self._run_branches(chunks, shapes)
+
+# SPDX-License-Identifier: Apache-2.0

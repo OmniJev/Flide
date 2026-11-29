@@ -8,7 +8,7 @@ import torch
 
 from ... import settings
 from ...formats.base import FINAL, Read
-from ...runtime.pack import Job, pack
+from ..pack import Job, pack
 from .ops import ArenaContext
 
 CONTEXT_LADDER = (512, 1024, 2048, 4096, 8192, 16384)
@@ -124,3 +124,5 @@ class SessionGraphs:
                         if rows is not None:
                             rows.free()
                 g.done.record()
+
+# SPDX-License-Identifier: Apache-2.0

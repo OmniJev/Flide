@@ -82,7 +82,7 @@ def _answers(eng, request, plan, outputs) -> dict:
 
 def run(args) -> None:
     from . import formats
-    from .api.schema import SystemOneRequest
+    from .formats.schema import SystemOneRequest
     from .api.serve import _family_options
     from .runtime.engine import Engine, model_config, resolve_model
     from .runtime.offline import parse_kv
@@ -203,3 +203,5 @@ def add_parser(sub) -> None:
     v.add_argument("--batch-invariant", action="store_true", help="check the batch-invariant mode, bit for bit")
     v.add_argument("--session-cache-gb", type=_cache_size, default=0.0, help="also check the session cache, this large (GiB or auto)")
     v.set_defaults(func=run)
+
+# SPDX-License-Identifier: Apache-2.0

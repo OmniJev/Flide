@@ -11,7 +11,7 @@ import torch
 
 from ... import settings
 from ...formats.base import FINAL
-from ...runtime.tp import capture_mode
+from ..parallel import capture_mode
 from ..base import capture_progress
 
 log = logging.getLogger("flide.graphs")
@@ -255,3 +255,5 @@ class Qwen2Graphs:
 
     def run_sflat(self, items):
         return self.sessions.run(items) if self.sessions is not None else None
+
+# SPDX-License-Identifier: Apache-2.0

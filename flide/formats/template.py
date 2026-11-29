@@ -63,9 +63,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..api.answers import make_choice, make_noul, make_score
-from ..api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
-from . import register
+from .answers import make_choice, make_noul, make_score
+from .schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
+from .registry import register
 from .base import Format, Plan, Read
 from .next_token import NextToken, TokenRows
 from .tokens import Pieces
@@ -517,3 +517,5 @@ class Template(Format):
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "template",
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes)}
+
+# SPDX-License-Identifier: Apache-2.0

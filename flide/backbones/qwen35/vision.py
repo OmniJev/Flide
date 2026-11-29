@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from ...kernels import attention as attn_kernel
 from ...kernels import vision as vk
-from ...runtime.tp import capture_mode
+from ..parallel import capture_mode
 
 
 def patchify(img: torch.Tensor, patch: int, merge: int, temporal: int) -> torch.Tensor:
@@ -231,3 +231,5 @@ class VisionGraphs:
         buf.copy_(pixels)
         g.replay()
         return out.clone()
+
+# SPDX-License-Identifier: Apache-2.0

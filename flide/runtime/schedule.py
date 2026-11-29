@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 from ..formats.base import Plan, Read
-from .pack import Job
+from ..backbones.pack import Job
 
 
 @dataclass
@@ -101,3 +101,5 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
     if cur.pieces:
         batches.append(cur)
     return batches
+
+# SPDX-License-Identifier: Apache-2.0

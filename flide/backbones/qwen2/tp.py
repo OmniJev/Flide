@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from ...runtime.tp import split
+from ..parallel import split
 from ..load import build, load_into, part
 
 
@@ -44,3 +44,5 @@ def read_shard(arch, config, model_dir, device, dtype, tp, merge_lora):
                 dim, rows = cuts[layer_path(name)]
                 module.lora = (a, part(b, rows)) if dim == 0 else (part(a, rows, dim=1), b)
     return model
+
+# SPDX-License-Identifier: Apache-2.0

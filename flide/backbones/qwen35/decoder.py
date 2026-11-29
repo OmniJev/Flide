@@ -27,7 +27,7 @@ import torch
 
 from ... import lora
 from ...formats.base import FINAL
-from ...runtime.pack import PackedBatch
+from ..pack import PackedBatch
 from ..base import Backbone
 from ...kernels import attention as attn_kernel
 from ...kernels.fp8 import mm, mm_into
@@ -72,7 +72,7 @@ def _tp_cuts(layers, layer_types, rank: int, size: int) -> list[dict]:
     that read the layer input, the matching input columns of the products that write the residual stream. Attention
     heads and their key and value heads split evenly; Gated DeltaNet keeps whole groups (a key head with its value
     heads)."""
-    from ...runtime.tp import split
+    from ..parallel import split
 
     out = []
     for i, layer in enumerate(layers):
@@ -346,7 +346,7 @@ class Qwen35(Backbone):
         elif quantize is not None:
             raise ValueError(f"quantize {quantize!r}: fp8 or int8")
         if self.tp is not None:
-            from ...runtime.tp import RowParallel
+            from ..parallel import RowParallel
 
             for w in self._w:
                 for key in ("down", "out", "o"):
@@ -920,3 +920,5 @@ class Qwen35(Backbone):
             c0, P = C["start"][j], C["P"][j]
             b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = (Kc[c0: c0 + P].clone(), Vc[c0: c0 + P].clone())
         return mm(gate_out(o, gate), w["o"])
+
+# SPDX-License-Identifier: Apache-2.0

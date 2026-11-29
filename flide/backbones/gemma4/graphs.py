@@ -12,7 +12,7 @@ branch's last token. Rounds of requests with block attention (formats.base.Plan)
 when first needed: the global layers read the staged block ranges with a block number per token, the sliding layers the
 same queries causally.
 
-Sessions (the session cache with its store, runtime.session.KVArena). A round of requests that resume nothing but save
+Sessions (the session cache with its store, states.KVArena). A round of requests that resume nothing but save
 a state replays a flat graph that also copies each save point's keys and values from the stream into the store's rows
 ("fs" shapes). A round where some request resumes replays a session graph ("s" shapes): the stream holds each
 request's tokens from its resume point and its branches, and every layer reads its keys from a context buffer laid out
@@ -30,7 +30,7 @@ import torch
 
 from ... import settings
 from ..base import capture_progress
-from . import _Meta, window_ranges
+from .meta import _Meta, window_ranges
 
 log = logging.getLogger("flide.graphs")
 
@@ -429,7 +429,7 @@ class GemmaGraphs:
         import numpy as np
 
         self.staged.synchronize()
-        from . import vision_runs
+        from .meta import vision_runs
 
         bb = self.bb
         h = self.host.numpy()[:, :L]
@@ -728,3 +728,5 @@ class GemmaGraphs:
             self._put("r_store_" + kind, idx[("r_store_", kind)], n, st.dump(kind))
             self._put("w_store_" + kind, idx[("w_store_", kind)], n, st.dump(kind))
         self.emb[:T] = self.bb.lm.embed_tokens(self.ids[:T])
+
+# SPDX-License-Identifier: Apache-2.0

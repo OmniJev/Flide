@@ -1,7 +1,7 @@
 """HTTP server for the TypeSafe-compatible System One API.
 
     POST /v1/systemone   answer typed questions about a state; {"requests": [...]} answers several in one body
-    GET  /v1/models      served model and its aliases
+    GET  /v1/models      served model, its aliases and the LoRA adapters served beside it
     GET  /health
     POST /flush_cache    empty the session cache
     GET  /               playground
@@ -26,7 +26,7 @@ from pydantic import ValidationError
 
 from .. import __version__
 from ..formats.base import check_limits
-from .schema import ModelMetadata, ModelMetadataList, SystemOneRequest
+from ..formats.schema import ModelMetadata, ModelMetadataList, SystemOneRequest
 
 log = logging.getLogger("flide.server")
 
@@ -134,17 +134,20 @@ def _query_options(params, debias: int) -> dict:
 
 
 def create_app(engine, model_name: str, description: str = "", release_date: str = "", batcher=None,
-               ready=None, api_key: str | None = None, with_meta: bool | None = None, admission=None) -> FastAPI:
+               ready=None, api_key: str | None = None, with_meta: bool | None = None, admission=None,
+               others: dict | None = None) -> FastAPI:
     """`ready`, when given, is asked by /health (503 "loading" until it says yes): front ends start before the model
     has loaded. `api_key`: every route but /health takes `Authorization: Bearer <key>` (auth.py). `with_meta` False:
     answers leave out the family's metadata and timings. Both default to the environment (FLIDE_API_KEY,
-    FLIDE_NO_META), which is how `serve` hands them to its front-end processes."""
+    FLIDE_NO_META), which is how `serve` hands them to its front-end processes. `others`: {name: (engine,
+    batcher)} served beside the model under their own names (serve --lora); a request's `model` picks one."""
     if api_key is None:
         api_key = os.environ.get("FLIDE_API_KEY") or None
     if with_meta is None:
         with_meta = os.environ.get("FLIDE_NO_META", "") not in ("1", "true", "yes", "on")
     family = engine.format
     aliases = set(family.aliases) | {"jev-latest"}   # the API's default model name, whatever the family
+    models_ = {model_name: (engine, batcher), **(others or {})}
     app = FastAPI(title="flide", version=__version__)
     app.state.engine = engine
     app.state.debias = 1
@@ -153,14 +156,23 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
     released = release_date
     t_start = time.perf_counter()
 
-    def decide(req, **options):
+    def decide(eng, req, **options):
         with lock:
-            return engine.decide(req, **options)
+            return eng.decide(req, **options)
 
-    async def answer(req, **options):
+    def pick(requested):
+        """(name, engine, batcher) of a request's `model`, the model itself for its aliases; None if not served."""
+        if not isinstance(requested, str):
+            return None
+        if requested in aliases:
+            requested = model_name
+        return (requested, *models_[requested]) if requested in models_ else None
+
+    async def answer(req, use, **options):
+        _, eng, batcher = use
         if batcher is None:
             # Cancelling to_thread does not stop its thread; keep the slot until it returns.
-            work = asyncio.create_task(asyncio.to_thread(decide, req, **options))
+            work = asyncio.create_task(asyncio.to_thread(decide, eng, req, **options))
             return await _stage(work, cancel=lambda future: None)
         t0 = time.perf_counter()
         plan = await _stage(batcher.plan(req, **options), discard=batcher.discard_plan)
@@ -183,37 +195,36 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         return response, meta
 
     async def answer_many(reqs, options):
+        """`reqs`: (request, (name, engine, batcher)) pairs."""
         if admission is None:
-            return await asyncio.gather(*(answer(req, **options) for req in reqs), return_exceptions=True)
+            return await asyncio.gather(*(answer(req, use, **options) for req, use in reqs), return_exceptions=True)
         tickets = admission.reserve(len(reqs))
 
-        async def answer_reserved(req, ticket):
+        async def answer_reserved(req, use, ticket):
             try:
                 if not await asyncio.shield(asyncio.wrap_future(ticket)):
                     raise _Overloaded
-                return await answer(req, **options)
+                return await answer(req, use, **options)
             finally:
                 admission.release(ticket)
 
         try:
-            return await asyncio.gather(*(answer_reserved(req, ticket) for req, ticket in zip(reqs, tickets)),
+            return await asyncio.gather(*(answer_reserved(req, use, ticket) for (req, use), ticket in zip(reqs, tickets)),
                                         return_exceptions=True)
         finally:
             for ticket in tickets:
                 admission.release(ticket)
 
-    def served(requested) -> bool:
-        return isinstance(requested, str) and (requested in aliases or requested == model_name)
-
     def not_served(requested) -> JSONResponse:
+        more = f", LoRA adapters {sorted(others)}" if others else ""
         return JSONResponse(status_code=404, content={
-            "detail": f"model {requested!r} is not served; available: {model_name} plus aliases {sorted(aliases)}"})
+            "detail": f"model {requested!r} is not served; available: {model_name} plus aliases {sorted(aliases)}{more}"})
 
-    def payload_of(response, info) -> dict:
-        response.model = model_name
+    def payload_of(response, info, use) -> dict:
+        response.model = use[0]
         payload = response.model_dump()
         if with_meta:
-            payload[family.meta_key] = info
+            payload[use[1].format.meta_key] = info
         return payload
 
     async def batch(request: Request, body: dict) -> JSONResponse:
@@ -229,7 +240,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         if len(items) > MAX_BATCH:
             return _value_error(["body", "requests"], f"requests exceeds {MAX_BATCH} items")
         requested = body.get("model") or "jev-latest"
-        if not served(requested):
+        use = pick(requested)
+        if use is None:
             return not_served(requested)
         try:
             options = _query_options(request.query_params, app.state.debias)
@@ -242,13 +254,14 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
                 req = SystemOneRequest.model_validate(item)
             except ValidationError as exc:
                 return _validation_error(exc, tuple(loc))
-            if "model" in item and not served(req.model):
+            mine = pick(req.model) if "model" in item else use
+            if mine is None:
                 return not_served(req.model)
             try:
-                check_limits(family, req)
+                check_limits(mine[1].format, req)
             except ValueError as exc:
                 return _value_error(loc, str(exc))
-            reqs.append(req)
+            reqs.append((req, mine))
         outs = await _until_disconnect(request, answer_many(reqs, options))
         if outs is None:
             return JSONResponse(status_code=499, content={"detail": "client disconnected"})
@@ -262,11 +275,12 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
             if isinstance(out, BaseException):
                 raise out
         results = []
-        for response, meta in outs:
-            item = payload_of(response, meta)
-            item.pop("model", None)
+        for (response, meta), (_, mine) in zip(outs, reqs):
+            item = payload_of(response, meta, mine)
+            if mine[0] == use[0]:
+                item.pop("model", None)
             results.append(item)
-        return JSONResponse(content={"model": model_name, "results": results})
+        return JSONResponse(content={"model": use[0], "results": results})
 
     if api_key:   # inside _Stamp, so a refused request still gets its request id
         from .auth import BearerKey
@@ -287,6 +301,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
                                release_date=released)]
         items += [ModelMetadata(name=a, description=f"alias for {model_name}", release_date=released)
                   for a in sorted(aliases)]
+        items += [ModelMetadata(name=n, description=f"{e.format.name} decision model, a LoRA adapter on {model_name}",
+                                release_date=released) for n, (e, _) in (others or {}).items()]
         return ModelMetadataList(models=items)
 
     @app.post("/v1/systemone")
@@ -305,17 +321,17 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         except ValidationError as exc:
             return _validation_error(exc)
         requested = req.model or "jev-latest"
-        if requested not in aliases and requested != model_name:
-            return JSONResponse(status_code=404, content={
-                "detail": f"model {requested!r} is not served; available: {model_name} plus aliases {sorted(aliases)}"})
+        use = pick(requested)
+        if use is None:
+            return not_served(requested)
         try:
             options = _query_options(request.query_params, app.state.debias)
         except ValueError as exc:
             return JSONResponse(status_code=422,
                                 content={"detail": [{"loc": ["query"], "msg": str(exc), "type": "value_error"}]})
         try:
-            check_limits(family, req)
-            outs = await _until_disconnect(request, answer_many([req], options))
+            check_limits(use[1].format, req)
+            outs = await _until_disconnect(request, answer_many([(req, use)], options))
             if outs is None:
                 return JSONResponse(status_code=499, content={"detail": "client disconnected"})
             if isinstance(outs[0], BaseException):
@@ -328,7 +344,7 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
                                 content={"detail": [{"loc": ["body"], "msg": str(exc), "type": "value_error"}]})
         except ImportError as exc:   # a package the request needs and the server lacks (torchvision for images)
             return JSONResponse(status_code=500, content={"detail": str(exc)})
-        return JSONResponse(content=payload_of(response, info))
+        return JSONResponse(content=payload_of(response, info, use))
 
     @app.api_route("/flush_cache", methods=["GET", "POST"])
     async def flush_cache():
@@ -338,8 +354,9 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         if remote is not None:
             return {"status": "ok", "sessions": await asyncio.wrap_future(remote())}
         sessions = getattr(engine, "sessions", None)
-        if sessions is not None:
-            sessions.clear()
+        for eng, _ in models_.values():
+            if getattr(eng, "sessions", None) is not None:
+                eng.sessions.clear()
         return {"status": "ok", "sessions": sessions.stats() if sessions is not None else None}
 
     @app.get("/stats")
@@ -358,6 +375,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
             payload["sessions"] = sessions.stats() if sessions is not None else None
         payload.update(model=model_name, format=family.name, engine="flide", version=__version__,
                        uptime_s=round(time.perf_counter() - t_start, 3))
+        if others:
+            payload["lora"] = {n: b.stats() if b is not None else None for n, (_, b) in others.items()}
         return JSONResponse(content=payload)
 
     @app.get("/", response_class=HTMLResponse)
@@ -367,3 +386,5 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         return "<h1>flide</h1><p>POST /v1/systemone</p>"
 
     return app
+
+# SPDX-License-Identifier: Apache-2.0

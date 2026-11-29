@@ -27,9 +27,9 @@ import logging
 import string
 from typing import Any
 
-from ..api.answers import make_choice, make_noul, make_score
-from ..api.schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneRequest, SystemOneResponse, Usage
-from . import register
+from .answers import make_choice, make_noul, make_score
+from .schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneRequest, SystemOneResponse, Usage
+from .registry import register
 from .base import Format, Plan, Read, media_bytes
 from .tokens import Pieces
 
@@ -489,3 +489,5 @@ class NextToken(Format):
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "next_token",
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes)}
+
+# SPDX-License-Identifier: Apache-2.0
