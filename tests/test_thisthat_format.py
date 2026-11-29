@@ -82,7 +82,7 @@ def main():
     fam = family.ThisThat.__new__(family.ThisThat)
     fam.temperature = family.DEFAULT_TEMPERATURE
     fam.layout = "state_first"
-    response, _ = fam.finish(req, plan, [[[rows[0]]], [[rows[1]]]])   # one branch per question
+    response, _ = fam.finish(req, plan, [[rows]])   # as the engine hands it: one branch, one read, a row per slot
     expected_yes = 1.0 / (1.0 + math.exp(-2.0 / family.DEFAULT_TEMPERATURE))   # the logits are divided by tau
     check("noul reads P(yes) at the second label", abs(response.answers["u"].noul - expected_yes) < 1e-5,
           response.answers["u"].noul)
@@ -122,3 +122,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# SPDX-License-Identifier: Apache-2.0

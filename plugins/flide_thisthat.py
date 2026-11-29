@@ -207,8 +207,7 @@ class ThisThat(Format):
         return Plan([], [ids], (Read(READ_HEAD, positions=offsets),), data)
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
-        rows = _slot_rows(outputs) if self.layout == "schema_first" \
-            else [out[0][0] for out in outputs]   # one row per answer slot, in question order
+        rows = _slot_rows(outputs)   # one row per answer slot, in question order
         answers = {}
         for (name, kind, labels, options), logits in zip(plan.data, rows):
             z = [logits[i] / self.temperature for i in range(len(labels))]
@@ -227,3 +226,5 @@ class ThisThat(Format):
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(plan.data))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "thisthat",
                                                                           "tokens": plan.tokens}
+
+# SPDX-License-Identifier: Apache-2.0
