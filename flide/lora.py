@@ -18,6 +18,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -289,10 +291,125 @@ def attached(base, mods):
             a, b = m.lora
             B[r0: r0 + n, c0: c0 + a.shape[0]] = b
             m.lora = (A[c0: c0 + a.shape[0]], B[r0: r0 + n, c0: c0 + a.shape[0]])
+            if hasattr(m, "lora_views"):   # serving several adapters: every stack the slot lives in (Slots.use)
+                m.lora_views.append(m.lora)
             c0 += a.shape[0]
         r0 += n
     return LowRank(base, A, B)
 
 
-def load(model_dir: str, device, merge: bool = False) -> Adapter | None:
+def load(model_dir: str, device, merge: bool = False) -> Adapter | Union | None:
+    if _serving is not None:   # several adapters on one base: their slots, whatever the directory holds
+        return _serving
     return Adapter(model_dir, device, merge) if (Path(model_dir) / SUB / CONFIG).is_file() else None
+
+
+class Union:
+    """The adapters one process serves on a shared base (`serve --lora`): every projection any of them changes gets a
+    zero LoRA of the largest rank they give it, attached before the model's modules are fused, so each such
+    projection runs its low-rank product and `Slots` copies one adapter's LoRA in at a time. Zero slots leave the
+    base model's own numbers (the product adds zeros). An adapter that replaces or merges tensors as they are read (a
+    module saved whole, an embedding's LoRA) would change the shared base and is refused."""
+
+    def __init__(self, adapters: dict[str, Adapter]):
+        for name, a in adapters.items():
+            whole = sorted(a.full)
+            table = sorted(k for k, p in a.pairs.items() if p[2])
+            if whole or table:
+                raise ValueError(f"LoRA adapter {name}: modules saved whole ({', '.join(whole[:3]) or 'none'}) or an "
+                                 f"embedding's LoRA ({', '.join(table[:3]) or 'none'}) change the base model itself; "
+                                 "serve it alone, without --lora")
+        self.adapters = adapters
+        self.shapes: dict[str, tuple[int, int, int]] = {}   # projection: (largest rank, out, in)
+        for name, a in adapters.items():
+            for k, (A, B, _) in a.pairs.items():
+                r, out, inp = self.shapes.get(k, (0, B.shape[0], A.shape[1]))
+                if (out, inp) != (B.shape[0], A.shape[1]):
+                    raise ValueError(f"LoRA adapter {name}: {k} is {B.shape[0]} x {A.shape[1]}, another adapter's "
+                                     f"{out} x {inp}")
+                self.shapes[k] = (max(r, A.shape[0]), out, inp)
+        self.modules: dict[str, torch.nn.Module] = {}
+        self.merge = False
+        self.embedding = None
+
+    def __len__(self) -> int:
+        return len(self.shapes)
+
+    def apply(self, key: str, t):
+        return t
+
+    def attach(self, model) -> None:
+        for mname, mod in model.named_modules():
+            name = canonical(mname + ".weight")
+            if name in self.shapes and isinstance(mod, torch.nn.Linear):
+                r, out, inp = self.shapes[name]
+                if (out, inp) != tuple(mod.weight.shape):
+                    raise ValueError(f"LoRA {name}: {out} x {inp}, model {tuple(mod.weight.shape)}")
+                w = mod.weight
+                mod.lora = (torch.zeros(r, inp, device=w.device, dtype=w.dtype),
+                            torch.zeros(out, r, device=w.device, dtype=w.dtype))
+                mod.lora_views = [mod.lora]   # with each stacked copy `attached` makes of it (a backbone may fuse twice)
+                mod.register_forward_hook(_hook)
+                self.modules[name] = mod
+
+    def check(self) -> None:
+        """Each `load_into` call reads part of a model; `Slots` checks the whole once it is built."""
+
+
+class Slots:
+    """One adapter at a time in the slots of a Union: `use(name)` copies its A and scaled B into each projection's
+    slot and every stacked copy of it the fused weights hold (in place: captured CUDA graphs read the same memory) and
+    zeroes the rest, `use(None)` zeroes them all (the base model). The engines that share the backbone hold `lock` while they queue work, so every round runs with the
+    adapter it was queued for (the GPU runs the copies and the rounds in the order they were queued)."""
+
+    def __init__(self, union: Union):
+        missing = sorted(set(union.shapes) - set(union.modules))
+        if missing:
+            raise ValueError(f"{len(missing)} LoRA projections found no linear module, e.g. {missing[:4]}")
+        self.modules = union.modules
+        self.tensors: dict[str, dict] = {}
+        dt = {k: m.lora[0].dtype for k, m in self.modules.items()}
+        for name, a in union.adapters.items():
+            self.tensors[name] = {k: (A.to(dt[k]), (B.float() * a._scaling(k, A.shape[0])).to(dt[k]))
+                                  for k, (A, B, _) in a.pairs.items()}
+        self.current: str | None = None   # the slots start zero
+        self.lock = threading.RLock()
+
+    def names(self) -> list[str]:
+        return list(self.tensors)
+
+    @torch.inference_mode()
+    def use(self, name: str | None) -> None:
+        if name == self.current:
+            return
+        loras = self.tensors[name] if name is not None else {}
+        for k, mod in self.modules.items():
+            lo = loras.get(k)
+            for A_slot, B_slot in mod.lora_views:
+                if lo is None:
+                    A_slot.zero_()
+                    B_slot.zero_()
+                    continue
+                A, B = lo
+                r = A.shape[0]
+                A_slot[:r].copy_(A)
+                A_slot[r:].zero_()
+                B_slot[:, :r].copy_(B)
+                B_slot[:, r:].zero_()
+        self.current = name
+
+
+_serving: Union | None = None
+
+
+@contextmanager
+def serving(union: Union):
+    """Models loaded inside get the union's zero slots in place of any adapter of their own (`load`)."""
+    global _serving
+    _serving = union
+    try:
+        yield union
+    finally:
+        _serving = None
+
+# SPDX-License-Identifier: Apache-2.0
