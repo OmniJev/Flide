@@ -116,4 +116,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if not torch.cuda.is_available():   # it runs the kernels on a GPU
+        print("SKIP: needs a GPU")
+        raise SystemExit(0)
     main()
+
+# SPDX-License-Identifier: Apache-2.0
