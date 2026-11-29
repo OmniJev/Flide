@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 from ..base import capture_progress
-from . import _Meta
+from .meta import _Meta
 
 log = logging.getLogger("flide.graphs")
 
@@ -247,3 +247,5 @@ class Lfm2Graphs:
             if media is not None:
                 s = slice(starts[j], starts[j] + len(seq))
                 self.emb[s] = self.bb.encode_vision(self.ids[s], self.emb[s], [media[0]])
+
+# SPDX-License-Identifier: Apache-2.0
