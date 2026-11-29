@@ -47,19 +47,18 @@ def lerp(x, y, g: float):
     return (xf + g * (y.float() - xf)).to(x.dtype)
 
 
-def swiglu(gu, n: int):
-    return pw.swiglu(gu, n)
+swiglu = pw.swiglu   # the very function, so the float8 experts know it and scale its rows as they compute them
 
 
 def ffn(w: dict, x):
     """A layer's feed-forward on rows x: its dense MLP, or its mixture of experts (kernels/moe.py)."""
-    from ...kernels.fp8 import mm
+    from ...kernels.fp8 import mm, swiglu_mm
 
     if "experts" in w:
         from ...kernels.moe import moe
 
         return moe(x, w, mm, swiglu)
-    return mm(swiglu(mm(x, w["gate_up"]), w["inter"]), w["down"])
+    return swiglu_mm(mm(x, w["gate_up"]), w["inter"], w["down"])
 
 
 def gated_rms(o, z, w, eps: float):
@@ -117,3 +116,5 @@ def rows_ranges(r, rows, cfg: dict, exact: bool = True):
     R = attn_kernel.block_ranges(rr[0], rr[1], rr[2], rr[3], cfg["BLOCK_M"], cfg["BLOCK_N"], exact=exact,
                                  groups=rows.shape[0])
     return R, (rr.int() if exact else None)
+
+# SPDX-License-Identifier: Apache-2.0

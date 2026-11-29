@@ -19,7 +19,7 @@ import torch
 from ... import lora
 from ...kernels import attention as attn_kernel
 from ...kernels import pointwise as pw
-from ...kernels.fp8 import mm
+from ...kernels.fp8 import mm, swiglu_mm
 
 
 def _merge(linears):
@@ -154,7 +154,7 @@ class FusedDecoder:
             h = h + d
             x = self.norm(h, layer.ffn_norm)
             n = w["inter"]
-            h = h + mm(pw.swiglu(mm(x, w["gate_up"]), n), w["down"])
+            h = h + swiglu_mm(mm(x, w["gate_up"]), n, w["down"])
             if reads and i + 1 in reads:
                 out[i + 1] = h[reads[i + 1]]
         return h, out
@@ -162,3 +162,5 @@ class FusedDecoder:
     def final(self, h: torch.Tensor) -> torch.Tensor:
         lm = self.lm
         return self.norm(h, lm.embedding_norm if hasattr(lm, "embedding_norm") else lm.norm)
+
+# SPDX-License-Identifier: Apache-2.0

@@ -43,7 +43,23 @@ def _quantize_tokens(X, Q, S, K, sx, sq, BLOCK: tl.constexpr):
         tl.store(Q + row * sq + cols, q.to(Q.dtype.element_ty), mask=cols < K)
 
 
+@triton.jit
+def _swiglu_quantize(GU, Q, S, N, sg, sq, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    m = cols < N
+    a = tl.load(GU + row * sg + cols, mask=m, other=0.0).to(tl.float32)
+    b = tl.load(GU + row * sg + N + cols, mask=m, other=0.0).to(tl.float32)
+    x = (a / (1.0 + tl.exp(-a)) * b).to(GU.dtype.element_ty).to(tl.float32)
+    s = tl.maximum(tl.max(tl.abs(x), 0), 1e-12) * (1.0 / 448.0)
+    tl.store(S + row, s)
+    q = tl.minimum(tl.maximum(tl.math.div_rn(x, s), -448.0), 448.0)
+    tl.store(Q + row * sq + cols, q.to(Q.dtype.element_ty), mask=m)
+
+
 from . import gpu   # below the kernels: Triton keys a compiled kernel by the line it starts on
+
+FUSE_MAX = 4096   # the widest activation the fused SwiGLU and scaling holds in one block
 
 
 def quantize_tokens(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -54,6 +70,28 @@ def quantize_tokens(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if M:
         _quantize_tokens[(M,)](x, q, s, K, x.stride(0), q.stride(0), BLOCK=1024, num_warps=4)
     return q, s
+
+
+def swiglu_quantize(gu: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """quantize_tokens(swiglu(gu, n)) in one pass over gu [M, 2n], n <= FUSE_MAX: the activation rounded to gu's dtype
+    as swiglu writes it, then scaled per token, so the float8 rows and scales are the same bits."""
+    M = gu.shape[0]
+    q = torch.empty(M, n, device=gu.device, dtype=FP8)
+    s = torch.empty(M, 1, device=gu.device, dtype=torch.float32)
+    if M:
+        b = max(16, triton.next_power_of_2(n))
+        _swiglu_quantize[(M,)](gu, q, s, n, gu.stride(0), q.stride(0), BLOCK=b, num_warps=4 if b <= 1024 else 8)
+    return q, s
+
+
+def swiglu_mm(gu: torch.Tensor, n: int, w) -> torch.Tensor:
+    """mm(swiglu(gu, n), w). For a float8 weight the activation is scaled to float8 as it is computed, so its 16-bit
+    rows are never written."""
+    if isinstance(w, Fp8Weight) and w.tail is None and n <= FUSE_MAX and gu.stride(-1) == 1:
+        return w.scaled(*swiglu_quantize(gu, n))
+    from .pointwise import swiglu
+
+    return mm(swiglu(gu, n), w)
 
 
 class Fp8Weight:
@@ -90,16 +128,18 @@ class Fp8Weight:
         return (Fp8Weight(self.q[:n], self.scale[0, :n], None, self.out_dtype),
                 Fp8Weight(self.q[n:], self.scale[0, n:], None, self.out_dtype))
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        if x.stride(-1) != 1:
-            x = x.contiguous()
-        xq, sx = quantize_tokens(x)
+    def scaled(self, xq: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
+        """The product of rows already in float8 (xq, per-token scales sx) with the float8 rows of this weight."""
         if settings.batch_invariant:   # one summation order at any batch (kernels/fp8_invariant.py)
             from .fp8_invariant import mm_scaled
 
-            y = mm_scaled(xq, sx, self.q, self.scale, self.out_dtype)
-        else:
-            y = torch._scaled_mm(xq, self.q.t(), scale_a=sx, scale_b=self.scale, out_dtype=self.out_dtype)
+            return mm_scaled(xq, sx, self.q, self.scale, self.out_dtype)
+        return torch._scaled_mm(xq, self.q.t(), scale_a=sx, scale_b=self.scale, out_dtype=self.out_dtype)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if x.stride(-1) != 1:
+            x = x.contiguous()
+        y = self.scaled(*quantize_tokens(x))
         if self.tail is not None:
             y = torch.cat([y, mm(x, self.tail)], 1)
         return y
@@ -126,3 +166,5 @@ def mm_into(x: torch.Tensor, w, out: torch.Tensor) -> None:
         w.into(x, out)
     else:
         out.copy_(w(x))
+
+# SPDX-License-Identifier: Apache-2.0

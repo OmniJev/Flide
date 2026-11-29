@@ -20,7 +20,7 @@ from ... import lora
 from ...kernels import attention as attn_kernel
 from ...kernels import lfm as lk
 from ...kernels import pointwise as pw
-from ...kernels.fp8 import mm
+from ...kernels.fp8 import mm, swiglu_mm
 from ..lfm2.fused import _merge
 
 
@@ -126,11 +126,11 @@ class FusedDecoder:
             nxt = layers[i + 1].operator_norm.weight if i + 1 < top else None
             if self.sandwich:   # h += post_norm(d), and the next pre-norm, in one pass each
                 h, x = pw.sandwich(d, h, layer.post_operator_norm.weight, self.eps, w2=layer.ffn_norm.weight)
-                f = mm(pw.swiglu(mm(x, w["gate_up"]), w["inter"]), w["down"])
+                f = swiglu_mm(mm(x, w["gate_up"]), w["inter"], w["down"])
                 h, x = pw.sandwich(f, h, layer.post_ffn_norm.weight, self.eps, w2=nxt)
             else:
                 h = h + d
-                f = mm(pw.swiglu(mm(self.norm(h, layer.ffn_norm), w["gate_up"]), w["inter"]), w["down"])
+                f = swiglu_mm(mm(self.norm(h, layer.ffn_norm), w["gate_up"]), w["inter"], w["down"])
                 h = h + f
                 x = self.norm(h, layers[i + 1].operator_norm) if nxt is not None else None
             if reads and i + 1 in reads:
@@ -139,3 +139,5 @@ class FusedDecoder:
 
     def final(self, h: torch.Tensor) -> torch.Tensor:
         return self.norm(h, self.lm.embedding_norm)
+
+# SPDX-License-Identifier: Apache-2.0

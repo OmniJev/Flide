@@ -302,11 +302,11 @@ def grouped(a: torch.Tensor, w: torch.Tensor, out: torch.Tensor, rows, blocks, u
 def grouped_fp8(a: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor, out: torch.Tensor, rows, blocks, used,
                 topk: int, by_token: bool, weights: torch.Tensor | None = None,
                 tile: tuple | None = None) -> torch.Tensor:
-    """`grouped` with float8 experts w [E, N, K] (scales [E, N]) and the rows going in scaled to float8 per row."""
+    """`grouped` with float8 experts w [E, N, K] (scales [E, N]), rows scaled to float8 per row or given so (aq, sa)."""
     from .fp8 import quantize_tokens
 
-    bm, bn, warps, stages, gm = _fit(_tile(tile), a.device)
-    aq, sa = quantize_tokens(a if a.stride(-1) == 1 else a.contiguous())
+    aq, sa = a if isinstance(a, tuple) else quantize_tokens(a if a.stride(-1) == 1 else a.contiguous())
+    bm, bn, warps, stages, gm = _fit(_tile(tile), aq.device)
     n_pairs = out.shape[0]
     N, KD = w.shape[1], w.shape[2]
     nbm = blocks.shape[0]
@@ -342,11 +342,11 @@ def experts(x: torch.Tensor, w: dict, top: torch.Tensor, ids: torch.Tensor, act)
     fp8 = "experts_scale" in w
     t = tile(T * K, fp8, x.device)
     rows, blocks, used = align(ids, w["experts"].shape[0], t[0])
-    if fp8:   # float8 experts
+    if fp8:   # float8 experts, a SwiGLU's rows scaled to float8 as they are computed (down_rows)
         gu = grouped_fp8(x, w["experts"], w["experts_scale"], x.new_empty(T * K, 2 * I), rows, blocks, used, K, True,
                          tile=t)
-        return grouped_fp8(act(gu, I), w["experts_down"], w["experts_down_scale"], x.new_empty(T * K, H), rows, blocks,
-                           used, K, False, top.reshape(-1), tile=t)
+        return grouped_fp8(down_rows(act, gu, I), w["experts_down"], w["experts_down_scale"], x.new_empty(T * K, H),
+                           rows, blocks, used, K, False, top.reshape(-1), tile=t)
     gu = grouped(x, w["experts"], x.new_empty(T * K, 2 * I), rows, blocks, used, K, True, tile=t)
     # each expert row kept in float32 to the sum: one rounding for the layer, as float32 has it
     return grouped(act(gu, I), w["experts_down"], x.new_empty(T * K, H, dtype=torch.float32), rows, blocks, used, K,
@@ -403,3 +403,14 @@ def combine_norm(y: torch.Tensor, dense: torch.Tensor, w1: torch.Tensor, w2: tor
         _combine_norm_kernel[(T,)](y, dense, w1, w2, out, H, dense.stride(0), out.stride(0), eps, K=k,
                                    BH=triton.next_power_of_2(H), num_warps=8 if H > 2048 else 4)
     return out
+
+
+def down_rows(act, gu: torch.Tensor, n: int):
+    """The rows going into the float8 down projection: act(gu, n), or for SwiGLU its float8 rows and scales from one
+    pass (kernels/fp8.py, the same bits)."""
+    from .fp8 import FUSE_MAX, swiglu_quantize
+    from .pointwise import swiglu
+
+    return swiglu_quantize(gu, n) if act is swiglu and n <= FUSE_MAX and gu.stride(-1) == 1 else act(gu, n)
+
+# SPDX-License-Identifier: Apache-2.0
