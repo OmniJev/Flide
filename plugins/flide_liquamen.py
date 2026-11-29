@@ -368,13 +368,14 @@ class Liquamen(Format):
         if getattr(request, "images", None):
             raise ValueError("images: the liquamen family reads text only")
         raw = {key: q.model_dump(exclude_unset=True) for key, q in request.questions.items()}
+        for key, q in raw.items():
+            if q.get("type") not in ("choice", "noul"):
+                raise ValueError(f"question type {q.get('type')!r}: the liquamen family answers choice and noul")
         try:
             l_raw, l_ren = _length(request.state, raw), _length(_state(request.state), raw)
         except (TypeError, AttributeError) as e:
             raise ValueError(f"request length: {e}") from None
         for key, q in raw.items():
-            if q.get("type") not in ("choice", "noul"):
-                raise ValueError(f"question type {q.get('type')!r}: the liquamen family answers choice and noul")
             if q["type"] == "choice" and len(q.get("criteria") or {}) < 2:
                 raise ValueError("a choice needs at least two options")
             if "|" in key:
@@ -529,3 +530,5 @@ class Liquamen(Format):
                                                                           "prompts": len(d["prompts"]),
                                                                           "averaged": d["averaged"],
                                                                           "rounds": d["round"]}
+
+# SPDX-License-Identifier: Apache-2.0
