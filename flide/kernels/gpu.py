@@ -63,6 +63,13 @@ def consumer_blackwell(device=None) -> bool:
     return not AMD and _cap(device) >= (12, 0)
 
 
+def mma_sync_small(device=None) -> bool:
+    """An NVIDIA part whose tensor cores take mma.sync and whose blocks get about 100 KB of shared memory: RTX 30 and
+    A40 (sm_86), RTX 40, L4 and L40S (sm_89), RTX 50 and RTX PRO 6000 (sm_120), DGX Spark (sm_121). Attention there
+    runs the Gluon kernel (kernels/attention_gl.py)."""
+    return not AMD and _cap(device) >= (8, 6) and not big_smem(device)
+
+
 def a100(device=None) -> bool:
     return not AMD and _cap(device) == (8, 0)
 
@@ -85,3 +92,5 @@ def choose_blas() -> None:
     rocBLAS, at the same speed). NVIDIA builds are left as they are."""
     if AMD:
         torch.backends.cuda.preferred_blas_library("cublas")   # the name stands for rocBLAS on ROCm
+
+# SPDX-License-Identifier: Apache-2.0

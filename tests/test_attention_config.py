@@ -31,7 +31,7 @@ def main():
 
     def check(name, got, want):
         nonlocal fails
-        ok = all(got[k] == v for k, v in want.items())
+        ok = all(got.get(k) == v for k, v in want.items())
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} {name}: {got}")
 
@@ -46,6 +46,15 @@ def main():
           {"BLOCK_M": 64, "BLOCK_N": 64, "num_warps": 8, "num_stages": 2})
     check("float32 keeps its own tile", config(99 * 1024, (12, 0), torch.float32, 256),
           {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 4, "num_stages": 1})
+    # the Gluon kernel on 99 KB parts; at 256-dim heads its fewer-register form (attention_gl120) on SM12x
+    check("SM120, 99 KB, bf16, 256-dim runs attention_gl120", config(99 * 1024, (12, 0), torch.bfloat16, 256),
+          {"GLUON": True, "GL120": True})
+    check("SM121 (DGX Spark), 256-dim runs attention_gl120", config(99 * 1024, (12, 1), torch.bfloat16, 256),
+          {"GLUON": True, "GL120": True})
+    check("SM120, 128-dim keeps attention_gl", config(99 * 1024, (12, 0), torch.bfloat16, 128),
+          {"GLUON": True, "GL120": None})
+    check("RTX 40, 256-dim keeps attention_gl", config(99 * 1024, (8, 9), torch.bfloat16, 256),
+          {"GLUON": True, "GL120": None})
     # AMD (MI210: 64 KB of LDS, reported as compute capability 9.0): the tiles that pass test_attention there
     mi210 = (64 * 1024, (9, 0))
     check("MI210, bf16, 128-dim", config(*mi210, torch.bfloat16, 128, amd=True),
@@ -63,3 +72,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# SPDX-License-Identifier: Apache-2.0

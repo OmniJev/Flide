@@ -175,7 +175,7 @@ def _attention_fwd(Q, K1, V1, K2, V2, O, QJ, QB, QP, QX, K1J, K1B, K1P, K1X, K2J
     tl.store(O + offs_m[:, None] * so_t + h * so_h + offs_v[None, :], out.to(O.dtype.element_ty), mask=mqv)
 
 
-def config(device, dtype, head_dim: int) -> dict:
+def _config(device, dtype, head_dim: int) -> dict:
     """Tile sizes that fit the part's shared memory: about 99 KB per block on consumer and workstation cards,
     227 KB on H100 / H200. On the large parts, 128-query tiles (H200, bfloat16: 349 TFLOP/s causal at 256-dim heads
     against 182 with 64-query tiles; 182 against 59 at 64-dim heads, where 4 warps beat 8)."""
@@ -435,6 +435,13 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
     cfg = cfg or config(q.device, q.dtype, D)
     if out is None:
         out = torch.empty(Tq, H, D, device=q.device, dtype=q.dtype)
+    if qranges is not None and tuple(qranges.shape) != (4, Tq):
+        raise ValueError(f"qranges {tuple(qranges.shape)}, expected (4, {Tq})")
+    if cfg.get("GLUON") and qranges is not None and not window and len(q_meta) == 3:   # exact ranges (attention_gl)
+        from . import attention_gl, attention_gl120
+
+        kernel = attention_gl120 if cfg.get("GL120") else attention_gl
+        return kernel.attention(q, k1, v1, k2, v2, ranges, qranges, scale, cfg, out)[1]
     split = cfg.get("SPLIT", 1)
     grid = (H * split, ranges.shape[0])
     blocks = len(q_meta) == 4
@@ -442,8 +449,6 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
         raise ValueError("block numbers on every metadata or on none")
     x = lambda m: m[3] if blocks else m[0]
     if qranges is not None:
-        if tuple(qranges.shape) != (4, Tq):
-            raise ValueError(f"qranges {tuple(qranges.shape)}, expected (4, {Tq})")
         sqr_t, sqr_c = qranges.stride(1), qranges.stride(0)
     else:
         sqr_t = sqr_c = 0
@@ -457,3 +462,25 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"], **gpu.SAME_BITS,
         **({"waves_per_eu": cfg["waves_per_eu"]} if "waves_per_eu" in cfg else {}))
     return out
+
+
+def config(device, dtype, head_dim: int) -> dict:
+    """The Triton kernel's tiles (_config), marked GLUON where the Gluon kernel (attention_gl.py) takes the calls with
+    exact ranges: their tile rows are its, and its 32-key blocks divide the tile's key blocks, so the ranges block_ranges
+    makes for the tile serve it; every other call runs the Triton kernel at the same tile as before. GL120 on top, at
+    head dim 256 on SM12x (RTX 50, RTX PRO 6000, DGX Spark): attention_gl120.py, the same bits in fewer registers."""
+    cfg = _config(device, dtype, head_dim)
+    if _gluon_ok(device, dtype, head_dim) and cfg["BLOCK_M"] == 64 and cfg["BLOCK_N"] % 32 == 0 and "SPLIT" not in cfg:
+        cfg = {**cfg, "GLUON": True}
+        if head_dim == 256 and torch.cuda.get_device_capability(device)[0] == 12:
+            cfg["GL120"] = True
+    return cfg
+
+
+def _gluon_ok(device, dtype, head_dim: int) -> bool:
+    import os
+
+    return (os.environ.get("FLIDE_ATTENTION", "") != "triton" and dtype in (torch.bfloat16, torch.float16)
+            and head_dim in (64, 128, 256) and gpu.mma_sync_small(device))
+
+# SPDX-License-Identifier: Apache-2.0

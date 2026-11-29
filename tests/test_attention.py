@@ -108,16 +108,18 @@ def tight(rq, qpos, window):
 
 
 def both(q, k1, v1, k2, v2, qm, k1m, k2m, rq, scale, window, cfg):
-    """The kernel with every block masked, with the unmasked runs (exact ranges), and with the partly seen blocks
-    masked by each query's range instead of the key metadata; the three must agree bit for bit. Also with tiles that
-    follow the query groups (no tile spans two jobs), which visits keys in other blocks."""
+    """The Triton kernel with every block masked, with the unmasked runs (exact ranges), and with the partly seen
+    blocks masked by each query's range instead of the key metadata; the three must agree bit for bit (one kernel: the
+    exact-range calls go to the Gluon kernel where it runs, so the triple runs the Triton tiles). Also, as callers
+    dispatch (Gluon where it runs), with tiles that follow the query groups (no tile spans two jobs)."""
     rq = tight(rq, qm[2], window)
-    plain = attention(q, k1, v1, k2, v2, qm, k1m, k2m, block_ranges(*rq, cfg["BLOCK_M"]), scale, window, cfg)
+    tri = {k: v for k, v in cfg.items() if k != "GLUON"}
+    plain = attention(q, k1, v1, k2, v2, qm, k1m, k2m, block_ranges(*rq, cfg["BLOCK_M"]), scale, window, tri)
     fast = attention(q, k1, v1, k2, v2, qm, k1m, k2m, block_ranges(*rq, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True),
-                     scale, window, cfg)
+                     scale, window, tri)
     qr = torch.stack(rq).int()
     by_range = attention(q, k1, v1, k2, v2, qm, k1m, k2m, block_ranges(*rq, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True),
-                         scale, window, cfg, qranges=qr)
+                         scale, window, tri, qranges=qr)
     n = runs(qr.cpu().numpy())
     split = attention(q, k1, v1, k2, v2, qm, k1m, k2m,
                       block_ranges(*rq, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True, groups=n), scale, window, cfg,
@@ -214,4 +216,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if not torch.cuda.is_available():   # it runs the kernels on a GPU
+        print("SKIP: needs a GPU")
+        raise SystemExit(0)
     main()
+
+# SPDX-License-Identifier: Apache-2.0
