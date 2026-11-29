@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flide"
-version = "0.2.0"
+version = "0.2.1"
 description = "Accelerating decision inference with exact state forking"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 requires-python = ">=3.10"
 dependencies = [
-    "torch>=2.12,<2.15",
+    "torch>=2.12.1,<2.15",
     "transformers>=5.0",
     "accelerate",
     "huggingface_hub",
@@ -19,6 +19,7 @@ dependencies = [
     "pillow",
     "fastapi",
     "uvicorn",
+    "mlx>=0.32; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [project.scripts]
