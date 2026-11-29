@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import formats
+from .env import default_device
 from .session import cache_size as _cache_size
 from ..formats.base import check_limits
 
@@ -69,7 +70,7 @@ _INPUTS = ("media", "images", "videos", "video", "assets")
 
 
 def _request(row):
-    from ..api.schema import SystemOneRequest
+    from ..formats.schema import SystemOneRequest
 
     req = {"model": "flide", "state": row.get("state"), "questions": row["questions"]}
     for key in _INPUTS:
@@ -378,8 +379,8 @@ def add_parser(sub) -> None:
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
     p.add_argument("--workers", type=int, default=None,
                    help="processes that render and tokenize (default: usable CPUs less two, within free memory)")
-    p.add_argument("--dtype", default="bfloat16")
-    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--dtype", default=None, help="default: bfloat16; float16 on a Mac with --quantize int8")
+    p.add_argument("--device", default=default_device(), help="cuda:N, or mlx on a Mac (the default there)")
     p.add_argument("--batch-invariant", action="store_true",
                    help="batch-invariant products: every request gets the same bits whatever it is batched with")
     p.add_argument("--quantize", default=None, choices=["fp8", "int8"],
@@ -389,3 +390,5 @@ def add_parser(sub) -> None:
     p.add_argument("--stream-block", type=int, default=20000,
                    help="rows per GPU block while planning continues (0: plan everything, then forward, then finish)")
     p.set_defaults(func=run)
+
+# SPDX-License-Identifier: Apache-2.0

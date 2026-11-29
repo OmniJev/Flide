@@ -277,7 +277,9 @@ class Batcher:
     def _loop(self):
         import torch
 
-        torch.cuda.set_device(self.engine.backbone.device)
+        device = self.engine.backbone.device
+        if getattr(device, "type", None) == "cuda":   # an engine on another device (mlx) runs its own way
+            torch.cuda.set_device(device)
         inflight = None   # (items, launched round, start): queued on the GPU, outputs not yet collected
         while True:
             wait = inflight is None
@@ -323,3 +325,5 @@ class Batcher:
         for it, out, path in zip(items, outs, paths):
             it.future.set_result((out, {"path": path, "round": len(items), "queue_s": t0 - it.t_in,
                                         "forward_s": dt}))
+
+# SPDX-License-Identifier: Apache-2.0

@@ -71,10 +71,38 @@ class Plan:
 
     @property
     def tokens(self) -> int:
+        """The tokens the plan computes: the prefix once and every suffix."""
         return len(self.prefix) + sum(len(s) for s in self.suffixes)
 
     def branch_reads(self, b: int) -> tuple[Read, ...]:
+        """The reads of branch b."""
         return self.reads if isinstance(self.reads, tuple) else self.reads[b]
+
+
+def rooted(plan: Plan) -> Plan:
+    """A causal text plan without a prefix as the same computation with one: the start its sequences share (each keeps
+    at least the tokens its reads look at, and one token) becomes the prefix, so the flat graphs and the session cache
+    take it (a family whose prompt is one stream read at several positions). Other plans as they are."""
+    if (plan is None or plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
+            or plan.offset or not plan.suffixes):
+        return plan
+    need = 1
+    for b in range(len(plan.suffixes)):
+        for r in plan.branch_reads(b):
+            for pos in r.positions:
+                if pos >= 0:   # counted from the branch's start: a cut would move it
+                    return plan
+                need = max(need, -pos)
+    s0 = plan.suffixes[0]
+    cut = min(len(s) for s in plan.suffixes) - need
+    n = 0
+    while n < cut and all(s[n] == s0[n] for s in plan.suffixes[1:]):
+        n += 1
+    if n < 1:
+        return plan
+    import dataclasses
+
+    return dataclasses.replace(plan, prefix=list(s0[:n]), suffixes=[s[n:] for s in plan.suffixes])
 
 
 class Format:
@@ -125,6 +153,9 @@ class Format:
         raise NotImplementedError
 
     def plan(self, request, **options) -> Plan:
+        """The request as a Plan: the state's tokens as the prefix, one suffix per question and the reads of each.
+        Runs on a CPU thread, often several at once (`for_thread`); raise ValueError to refuse the request (the
+        server answers 422 with the message)."""
         raise NotImplementedError
 
     def follow_up(self, request, plan: Plan, outputs: Sequence[Sequence[Any]], **options) -> Plan | None:
@@ -163,3 +194,5 @@ def check_limits(family: Format, request) -> None:
             raise ValueError(f"choice question has {len(q.criteria)} options, maximum is {family.max_choice_options}")
         if q.type == "score" and len(q.criteria) > family.max_score_levels:
             raise ValueError(f"score question has {len(q.criteria)} levels, maximum is {family.max_score_levels}")
+
+# SPDX-License-Identifier: Apache-2.0

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from importlib.metadata import PackageNotFoundError, requires
 from pathlib import Path
 
@@ -116,15 +117,85 @@ def torch_install(have: tuple[int, int] | None) -> str:
     """The command that installs a CUDA build of PyTorch the driver runs (cu132 or cu130 on a CUDA 13 driver, else
     cu126), within the torch range this package requires, so the index's newest torch cannot fall outside it."""
     tag = "cu132" if have is not None and have >= (13, 2) else "cu130" if have is not None and have >= (13, 0) else "cu126"
+    return f'pip install --force-reinstall "{torch_spec()}" --index-url {TORCH_INDEX}{tag}'
+
+
+def torch_spec() -> str:
+    """This package's PyTorch requirement ("torch>=2.12.1,<2.15"), or "torch" when the package is not installed."""
     try:
         deps = requires(__name__.split(".")[0]) or []
     except PackageNotFoundError:
         deps = []
-    spec = next((d.split(";")[0].replace(" ", "") for d in deps if re.match(r"torch(?![\w.-])", d)), "torch")
-    return f'pip install --force-reinstall "{spec}" --index-url {TORCH_INDEX}{tag}'
+    return next((d.split(";")[0].replace(" ", "") for d in deps if re.match(r"torch(?![\w.-])", d)), "torch")
+
+
+def torch_outside(version: str, spec: str) -> bool:
+    """Whether a PyTorch version falls outside a requirement such as "torch>=2.12.1,<2.15". A local tag (+cu126) and a
+    pre-release (2.15.0a0, as NGC containers carry) count by their release."""
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        return False
+    try:
+        return not Requirement(spec).specifier.contains(Version(version), prereleases=True)
+    except InvalidVersion:
+        return False
+
+
+def check_torch() -> str | None:
+    """One line when the installed PyTorch is outside the range this package requires, None inside it. pip and uv
+    install another torch over it without a word, and its kernels ship only for the Triton of the torches inside it."""
+    import torch
+
+    spec = torch_spec()
+    if spec == "torch" or not torch_outside(torch.__version__, spec):
+        return None
+    fix = (f'pip install --force-reinstall "{spec}" --index-url {TORCH_INDEX}rocm7.2' if torch.version.hip
+           else torch_install(driver_cuda()))
+    return (f"PyTorch {torch.__version__} is outside the range this release is built and tested for ({spec}): no "
+            f"kernels ship for it, so they compile on first use, and some may not run. Install a supported build: {fix}")
+
+
+def default_device() -> str:
+    """The device an engine runs on when none is named: the GPU through MLX on a Mac with Apple silicon, else the first
+    CUDA (or ROCm) GPU."""
+    import platform
+
+    return "mlx" if sys.platform == "darwin" and platform.machine() == "arm64" else "cuda:0"
+
+
+def default_dtype(device: str, quantize: str | None = None) -> str:
+    """The dtype a model runs in when none is named: bfloat16 on a GPU, on a Mac the MLX engine's (apple.default_dtype)."""
+    if device == "mlx":
+        from .. import apple
+
+        return apple.default_dtype(quantize)
+    return "bfloat16"
+
+
+def check_device(device: str) -> None:
+    """The startup check of the device named (CUDA, or MLX on a Mac), before anything is downloaded or loaded."""
+    if str(device).startswith("cuda"):
+        check_cuda()
+    elif device == "mlx":
+        from .. import apple
+
+        apple.check()
+
+
+def check_platform() -> None:
+    """Refuse a system the package has no GPU path on, before anything is downloaded or loaded."""
+    if sys.platform == "darwin":
+        raise RuntimeError("On a Mac, flide runs on Apple silicon (M1 or later) through MLX with --device mlx, the "
+                           "default there; macOS has no CUDA.")
+    if sys.platform == "win32":
+        raise RuntimeError("flide runs on Linux or WSL2 with an NVIDIA GPU. On Windows, install and run it "
+                           "inside WSL2: https://learn.microsoft.com/windows/wsl/install")
 
 
 def check_cuda() -> None:
+    check_platform()
     import torch
 
     from ..kernels import gpu
@@ -160,3 +231,5 @@ def check_cuda() -> None:
         reason = str(e).strip().splitlines()[0]
     runs = f" although the NVIDIA driver ({drv}) runs its CUDA {torch.version.cuda}" if have else ""
     raise RuntimeError(f"PyTorch {torch.__version__} cannot use the GPU{runs}: {reason}")
+
+# SPDX-License-Identifier: Apache-2.0

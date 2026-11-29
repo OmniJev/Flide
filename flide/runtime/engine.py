@@ -1,6 +1,8 @@
 """Engine: a checkpoint, its family and its backbone, and the packed forward between them."""
 from __future__ import annotations
 
+import contextlib
+import functools
 import gc
 import logging
 import time
@@ -8,48 +10,12 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .. import backbones, formats, settings
-from ..formats.base import FINAL, Plan, check_limits
-from .pack import pack
+from ..formats.base import FINAL, Plan, check_limits, rooted as _rooted
+from ..formats.checkpoint import FileConfig, model_config, resolve_model
+from ..backbones.pack import pack
 from .schedule import schedule
 
 log = logging.getLogger("flide.engine")
-
-
-def resolve_model(name: str) -> str:
-    """A local directory, or a Hub repository id downloaded (or found in the cache) as a snapshot; a LoRA adapter
-    becomes the directory it runs from, its base checkpoint with the adapter (lora.view)."""
-    from .. import lora
-
-    if Path(name).is_dir():
-        d = name
-    else:
-        from huggingface_hub import snapshot_download
-
-        d = snapshot_download(name)
-    return lora.view(d, resolve_model) if lora.is_adapter(d) else d
-
-
-class FileConfig:
-    """A config.json transformers has no class for (a model that ships its code, LFM3), its fields as attributes."""
-
-    def __init__(self, d: dict):
-        self.__dict__.update({k: FileConfig(v) if k.endswith("_config") and isinstance(v, dict) else v
-                              for k, v in d.items()})
-
-    def get_text_config(self):
-        return getattr(self, "text_config", self)
-
-
-def model_config(model_dir: str):
-    import json
-
-    import transformers
-
-    try:
-        # trust_remote_code=False refuses a checkpoint's own code at once instead of asking on the terminal
-        return transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
-    except ValueError:   # a model type of its own code (trust_remote_code), which flide does not run
-        return FileConfig(json.loads((Path(model_dir) / "config.json").read_text()))
 
 
 # rotary settings whose tables transformers recomputes from the largest position id of each forward
@@ -91,32 +57,6 @@ def _total_memory(device) -> int:
     if not str(device).startswith("cuda") or not torch.cuda.is_available():
         return 0
     return torch.cuda.get_device_properties(device).total_memory
-
-
-def _rooted(plan: Plan) -> Plan:
-    """A causal text plan without a prefix as the same computation with one: the start its sequences share (each keeps
-    at least the tokens its reads look at, and one token) becomes the prefix, so the flat graphs and the session cache
-    take it (a family whose prompt is one stream read at several positions). Other plans as they are."""
-    if (plan is None or plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
-            or plan.offset or not plan.suffixes):
-        return plan
-    need = 1
-    for b in range(len(plan.suffixes)):
-        for r in plan.branch_reads(b):
-            for pos in r.positions:
-                if pos >= 0:   # counted from the branch's start: a cut would move it
-                    return plan
-                need = max(need, -pos)
-    s0 = plan.suffixes[0]
-    cut = min(len(s) for s in plan.suffixes) - need
-    n = 0
-    while n < cut and all(s[n] == s0[n] for s in plan.suffixes[1:]):
-        n += 1
-    if n < 1:
-        return plan
-    import dataclasses
-
-    return dataclasses.replace(plan, prefix=list(s0[:n]), suffixes=[s[n:] for s in plan.suffixes])
 
 
 def _blocks(plan: Plan) -> bool:
@@ -231,21 +171,68 @@ def refuse_invariant_quantized(batch_invariant: bool, backbone_options: dict | N
             "round. Drop one of the two.")
 
 
+def _holding(switch: bool = True):
+    """With several LoRA adapters on one backbone (serve --lora), the engine's work is queued holding the slots' lock,
+    with this engine's adapter in the slots (`switch`), so no other adapter's copy lands between its kernels."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def run(self, *args, **kwargs):
+            slots = self._slots
+            if slots is None:
+                return fn(self, *args, **kwargs)
+            with slots.lock:
+                if switch:
+                    slots.use(self.adapter)
+                return fn(self, *args, **kwargs)
+        return run
+    return wrap
+
+
 class Engine:
-    def __init__(self, model: str, format: str | None = None, device: str = "cuda:0", dtype: str = "bfloat16",
+    """A checkpoint loaded on one GPU with its model family: requests in, answers out, in this process (what
+    `flide serve` and `flide run` run on). `decide` answers one request; `run_plans` answers many plans in
+    packed micro-batches; `forward` runs one round of plans as the server does."""
+
+    def __new__(cls, *args, **kwargs):
+        """On device "mlx" (the default on a Mac with Apple silicon) the engine is the MLX one, flide/apple: the
+        device is chosen here, once, and nothing past this point asks which it is."""
+        if cls is Engine:
+            from .env import default_device
+
+            device = kwargs.get("device", args[2] if len(args) > 2 else None) or default_device()
+            if device == "mlx":
+                from ..apple.engine import Engine as MlxEngine
+
+                return MlxEngine(*args, **kwargs)
+        return super().__new__(cls)
+
+    def __init__(self, model: str, format: str | None = None, device: str | None = None, dtype: str = "bfloat16",
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
-                 **format_options):
-        """`batch_invariant`: the batch-invariant products for every engine of the process (`settings`)."""
+                 adapters=None, share: "Engine | None" = None, adapter: str | None = None, **format_options):
+        """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`).
+        `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
+        a lora.Union of LoRA adapters to serve beside this checkpoint (serve --lora); this engine runs the base model.
+        `share`: run on that engine's backbone as its adapter named `adapter`."""
+        device = device or "cuda:0"
+        dtype = dtype or "bfloat16"   # None too, as env.default_dtype gives a GPU
         refuse_invariant_quantized(batch_invariant, backbone_options)
         if batch_invariant:
             settings.batch_invariant = True
+        self.adapter = adapter
+        self._slots = None   # the adapters' LoRA slots when several share the backbone
+        if share is not None:
+            self._join(share, model, format, budget, format_options)
+            return
         from ..kernels import gpu, launcher
-        from .env import check_cuda
+        from .env import check_cuda, check_torch
 
         if str(device).startswith("cuda"):
             check_cuda()
             gpu.choose_blas()
+        outside = check_torch()
+        if outside:
+            log.warning(outside)
         launcher.install()
         from .kcache import cache_dir, no_bundle, progress, seed, tune
 
@@ -276,13 +263,21 @@ class Engine:
                 raise ValueError(f"int8: {config.model_type}{' with tensor parallel' if tp_size > 1 else ''} is not "
                                  "supported yet")
         if tp_size > 1:   # rank 0 here, the other ranks in worker processes (runtime/tp.py)
+            if adapters is not None:
+                raise ValueError("several LoRA adapters do not run under tensor parallelism yet")
             if session_cache_gb == "auto" or session_cache_gb > 0:
                 raise ValueError("tensor parallel runs without the session cache")
             from . import tp
 
             self.backbone = tp.launch(config.model_type, self.model_dir, device, dtype, tp_size, options)
         else:
-            self.backbone = backbones.get(config.model_type).load(self.model_dir, device=device, dtype=dtype, **options)
+            from .. import lora
+
+            with lora.serving(adapters) if adapters is not None else contextlib.nullcontext():
+                self.backbone = backbones.get(config.model_type).load(self.model_dir, device=device, dtype=dtype,
+                                                                      **options)
+            if adapters is not None:   # the adapters' slots, zero for this engine: the base model
+                self._slots = lora.Slots(adapters)
         tune()   # autotuner picks from the kernel bundles, now that the kernels' modules are loaded
         needs = getattr(self.format, "attention", "causal")
         if needs != "causal" and not getattr(self.backbone, "prefix_attention" if needs == "prefix" else "block_attention",
@@ -354,6 +349,41 @@ class Engine:
                  "device used %.2f GiB",
                  mem[0], mem_graphs[1] - mem[1], n_graphs, end[1] - mem_graphs[1], end[1], end[2])
 
+    def _join(self, share: "Engine", model: str, format: str | None, budget: int | None, format_options: dict) -> None:
+        """This engine as another LoRA adapter on `share`'s backbone: its own family, prompts, heads and budget; the
+        weights, graphs and kernels are the backbone's. Its heads are read with its adapter in the slots."""
+        slots = share._slots
+        if slots is None or self.adapter not in slots.names():
+            raise ValueError(f"LoRA adapter {self.adapter!r}: {share.model_dir} was not loaded with it")
+        self._slots = slots
+        self.model_dir = resolve_model(model)
+        config = model_config(self.model_dir)
+        family = formats.detect(self.model_dir, config, format)
+        if family.merge_lora:
+            raise ValueError(f"{model}: the {family.name} release serves its adapter merged into the weights; serve it "
+                             "alone, without --lora")
+        if family.backbones and config.model_type not in family.backbones:
+            raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {config.model_type}")
+        self.format = family(self.model_dir, **format_options)
+        needs = getattr(self.format, "attention", "causal")
+        if needs != "causal" and not getattr(share.backbone, "prefix_attention" if needs == "prefix" else "block_attention",
+                                             False):
+            raise ValueError(f"{self.model_dir} reads with block attention, which the {config.model_type} backbone "
+                             "does not run")
+        if getattr(self.format, "midloop", None):
+            raise ValueError(f"{self.model_dir} runs layers again (midloop): serve it alone, without --lora")
+        self.backbone = share.backbone
+        with slots.lock:
+            slots.use(self.adapter)
+            self.heads = self.format.load_heads(self.backbone)
+        self.eager_tokens = share.eager_tokens
+        self.budget = budget or share.budget
+        self._budget_given = budget is not None or share._budget_given
+        self.sessions = None
+        self._capture_on = share._capture_on
+        log.info("loaded %s as %s, LoRA adapter %s on the backbone of %s", self.model_dir, family.name, self.adapter,
+                 share.model_dir)
+
     def _quantize_int8(self) -> None:
         """int8 weights smoothed (SmoothQuant) from the inputs every product sees while this model's own format reads
         the calibration requests that ship with flide (runtime/calibration.jsonl), all at once, in 16 bits: every
@@ -362,7 +392,7 @@ class Engine:
         import json
         from importlib.resources import files
 
-        from ..api.schema import SystemOneRequest
+        from ..formats.schema import SystemOneRequest
 
         t0 = time.perf_counter()
         plans = []
@@ -403,7 +433,7 @@ class Engine:
             if full:
                 self._warm_budget(tok)
             if saved is not None:   # the level-by-level path that saves and resumes session states
-                from .pack import Job
+                from ..backbones.pack import Job
                 from .session import Entry
 
                 p = plans[1]
@@ -441,10 +471,11 @@ class Engine:
             log.info("budget %d tokens per micro-batch: a larger one does not fit beside the model, its graphs and the "
                      "session cache (--budget sets it)", self.budget)
 
+    @_holding()
     def run_plans(self, plans: Sequence[Plan | None], budget: int | None = None,
                   log_fn: Callable[[str], None] | None = None, warmup: int = 0,
                   _merge: bool = True) -> tuple[list, dict]:
-        """Head outputs for every plan: out[plan][branch][read] is a list of rows, one per read position.
+        """Head outputs for every plan: `out[plan][branch][read]` is a list of rows, one per read position.
 
         Requests that share a prefix run as one multi-branch plan, which computes that prefix once -- 7x on eight
         requests over a 6k prefix. That changes the shape of the prefix's computation, so the answers are bit-for-bit
@@ -1087,6 +1118,7 @@ class Engine:
         numbers depend on which others share the round (bit for bit the same answers at any load)."""
         return self.forward_collect(self.forward_launch(plans, mode))
 
+    @_holding()
     def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
         """The first half of `forward`: the round's graphs are queued on the GPU and their head outputs start coming
         back to the host, without waiting (plans that do not fit the graphs are computed here, packed). The online
@@ -1133,8 +1165,8 @@ class Engine:
                 outs[i] = br
         return outs, paths, copies
 
-    @staticmethod
-    def forward_collect(launched) -> tuple[list, list[str]]:
+    @_holding(switch=False)
+    def forward_collect(self, launched) -> tuple[list, list[str]]:
         """The second half of `forward`: wait for the round's head outputs and lay them out per branch and read."""
         outs, paths, copies = launched
         if copies is not None:
@@ -1157,6 +1189,9 @@ class Engine:
         return branches, "graph"
 
     def decide(self, request, **options):
+        """Answer one request (a SystemOneRequest): (the response, the server's record of it). The record's `path` is
+        `graph` when the request ran in a CUDA graph, and `timing` splits its time into planning and the forward.
+        `options` go to the family's `plan` and `finish`."""
         t0 = time.perf_counter()
         # the vision tower is queued as soon as the format has the images (one request at a time: the online batcher's
         # planner threads do not touch the device), so it runs while the host tokenizes and stages the request
@@ -1175,3 +1210,5 @@ class Engine:
         meta["timing"] = {"plan_s": t1 - t0, "forward_s": t2 - t1, "total_s": time.perf_counter() - t0}
         meta["path"] = path
         return response, meta
+
+# SPDX-License-Identifier: Apache-2.0

@@ -1,0 +1,300 @@
+"""The MLX engine: the Engine of runtime/engine.py on a Mac's GPU, for the families and the server unchanged.
+
+A request's plan runs as on a GPU: its state (the prefix) once, in chunks, then its questions end to end in one stream
+from the prefix's keys, values and recurrent states (qwen35.Model). The hidden states its reads name come back to the
+host, and the family's heads (torch, on the CPU, in float32) turn them into outputs, so a family's code is the same
+on every device. Rounds take their plans one after another.
+
+Not on a Mac yet: images, attention other than causal, LoRA adapters, the session cache, CUDA graphs and the
+batch-invariant products; each is refused at load or per request with what to do instead."""
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+from .. import formats, lora
+from ..formats.base import FINAL, Plan, check_limits, rooted
+from ..formats.checkpoint import model_config, resolve_model
+
+log = logging.getLogger("flide.engine")
+
+DTYPES = ("bfloat16", "float16", "float32")   # float32: the referee
+BUDGET = 16384   # tokens a server round takes (the batcher's cap), the default without --budget
+MASK_CELLS = 2 ** 26   # attention mask cells (queries x keys) a question stream holds: bounds its tokens past a long prefix
+
+
+class HeadRows:
+    """The output head's weight as the families' heads read it (`index_select` of their label rows), the rows read
+    from the checkpoint's safetensors one by one instead of the whole vocabulary."""
+
+    def __init__(self, path: str, key: str):
+        import torch
+
+        self.path, self.key = path, key
+        self.device = torch.device("cpu")
+
+    def detach(self):
+        return self
+
+    def index_select(self, dim: int, idx):
+        import torch
+        from safetensors import safe_open
+
+        assert dim == 0
+        with safe_open(self.path, framework="pt") as f:
+            sl = f.get_slice(self.key)
+            return torch.cat([sl[i: i + 1] for i in idx.tolist()])
+
+
+class Backbone:
+    """What the families see of the model: the output head, the device their heads compute on (the CPU) and its dtype."""
+
+    logit_softcap = None
+
+    def __init__(self, model, model_dir: str, tied: bool):
+        import torch
+
+        self.model = model
+        self.num_layers = len(model.layers)
+        self.device = torch.device("cpu")
+        self.dtype = torch.float32
+        self._dir, self._tied = model_dir, tied
+
+    def output_head(self):
+        from ..backbones.load import checkpoint_files
+        from safetensors import safe_open
+
+        want = ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight") if self._tied \
+            else ("lm_head.weight",)
+        for f in checkpoint_files(self._dir):
+            with safe_open(str(f), framework="pt") as h:
+                keys = set(h.keys())
+            for k in want:
+                if k in keys:
+                    return HeadRows(str(f), k), None
+        raise ValueError(f"{self._dir}: no output head ({' or '.join(want)})")
+
+
+def _text_only(family):
+    """The family with requests that carry media refused before they are planned (a 422 that says why), since the
+    MLX engine has no vision tower yet."""
+    def plan(self, request, **options):
+        if any(getattr(request, k, None) for k in ("images", "media", "video", "videos")):
+            raise ValueError("images and video: flide reads text only on a Mac so far")
+        return family.plan(self, request, **options)
+
+    return type(family.__name__, (family,), {"plan": plan, "__module__": family.__module__,
+                                              "__doc__": family.__doc__})
+
+
+class Engine:
+    """A checkpoint loaded on a Mac's GPU with its model family (runtime/engine.Engine's interface)."""
+
+    def __init__(self, model: str, format: str | None = None, device: str = "mlx", dtype: str | None = None,
+                 budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
+                 session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
+                 adapters=None, share=None, adapter: str | None = None, **format_options):
+        import mlx.core as mx
+
+        from . import check, default_dtype, qwen35
+
+        check()
+        refused = [what for on, what in (
+            (batch_invariant, "--batch-invariant"), (adapters is not None or share is not None, "LoRA adapters"),
+            (session_cache_gb == "auto" or (session_cache_gb or 0) > 0, "the session cache"),
+            (int((backbone_options or {}).get("tp", 1) or 1) > 1, "tensor parallel")) if on]
+        if refused:
+            raise ValueError(f"on a Mac (device mlx), flide does not run {', '.join(refused)} yet")
+        quantize = (backbone_options or {}).get("quantize")
+        if quantize not in (None, "int8"):
+            raise ValueError(f"--quantize {quantize}: on a Mac, int8 (8-bit weights) only")
+        dtype = dtype or default_dtype(quantize)
+        if dtype not in DTYPES:
+            raise ValueError(f"--dtype {dtype}: on a Mac, bfloat16, float16 or float32")
+        t0 = time.perf_counter()
+        self.adapter, self._slots, self.sessions, self.eager_tokens = None, None, None, None
+        self.model_dir = resolve_model(model)
+        if (Path(self.model_dir) / lora.SUB / lora.CONFIG).is_file():   # an adapter runs from its view (lora.view)
+            raise ValueError(f"{model} is a LoRA adapter, which flide does not run on a Mac yet")
+        config = model_config(self.model_dir)
+        family = formats.detect(self.model_dir, config, format)
+        run_dir = family.run_dir(self.model_dir)
+        if run_dir != self.model_dir:
+            self.model_dir, config = run_dir, model_config(run_dir)
+        text = config.get_text_config() if hasattr(config, "get_text_config") else config
+        kind = getattr(config, "model_type", "")
+        if kind not in ("qwen3_5", "qwen3_5_text") or getattr(text, "num_experts", 0):
+            raise ValueError(f"{self.model_dir} is {kind}{' (MoE)' if getattr(text, 'num_experts', 0) else ''}; on a "
+                             "Mac flide runs Qwen3.5 dense models (0.8B to 27B) so far")
+        if family.backbones and kind not in family.backbones:
+            raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {kind}")
+        if family.merge_lora:
+            raise ValueError(f"the {family.name} release merges a LoRA adapter, which flide does not run on a Mac yet")
+        self.format = _text_only(family)(self.model_dir, **format_options)
+        if getattr(self.format, "attention", "causal") != "causal" or getattr(self.format, "midloop", None):
+            raise ValueError(f"{self.model_dir} reads with block attention or runs layers again, which flide does "
+                             "not run on a Mac yet")
+        bits = 8 if quantize == "int8" else None
+        need = qwen35.checkpoint_bytes(self.model_dir) * (0.53 if bits else 1.0)
+        if mx.metal.is_available():
+            room = mx.device_info()["max_recommended_working_set_size"]
+            if need + 1.5 * 2 ** 30 > 0.9 * room:
+                hint = "a smaller model" if bits else "--quantize int8 (8-bit weights) or a smaller model"
+                raise ValueError(f"{self.model_dir} needs about {need / 2 ** 30:.1f} GiB for its weights and this Mac's "
+                                 f"GPU can use {room / 2 ** 30:.1f} GiB: use {hint}")
+            # MLX's own limit is 1.5x the GPU's working set, past which a Mac swaps instead of failing
+            mx.set_memory_limit(int(room))
+            mx.set_cache_limit(int(room // 4))
+        self.dtype = dtype
+        model_mx = qwen35.load(self.model_dir, config, dtype=getattr(mx, dtype), bits=bits)
+        self.backbone = Backbone(model_mx, self.model_dir, qwen35.Config.of(config).tied)
+        self.heads = self.format.load_heads(self.backbone)
+        self.budget = budget or BUDGET
+        self._budget_given = budget is not None
+        self.warmup()
+        log.info("loaded %s as %s on %s in %.1fs (MLX %s, %s%s, %.1f GiB)", self.model_dir, family.name, kind,
+                 time.perf_counter() - t0, mx.__version__, dtype, ", 8-bit weights" if bits else "",
+                 mx.get_active_memory() / 2 ** 30)
+
+    # ---- the forward of one plan ------------------------------------------------------------------
+
+    @staticmethod
+    def _check(plan: Plan) -> None:
+        if plan.vision is not None:
+            raise ValueError("images: flide reads text only on a Mac so far")
+        if plan.attention != "causal" or plan.positions is not None or plan.offset:
+            raise ValueError(f"attention {plan.attention!r} is not run on a Mac yet")
+
+    def _chunks(self, plan: Plan) -> list[list[int]]:
+        """Branches of a plan cut into question streams of at most qwen35.CHUNK tokens, fewer past a long prefix so
+        the stream's attention mask stays within MASK_CELLS (a branch longer than that runs alone)."""
+        from .qwen35 import CHUNK
+
+        P = len(plan.prefix)
+        out, cur, n = [], [], 0
+        for b, s in enumerate(plan.suffixes):
+            m = n + len(s)
+            if cur and (m > CHUNK or m * (P + m) > MASK_CELLS):
+                out.append(cur)
+                cur, m = [], len(s)
+            cur.append(b)
+            n = m
+        if cur:
+            out.append(cur)
+        return out
+
+    def _run(self, plan: Plan) -> list:
+        """Head outputs of one plan: per branch, per read, a row per position (lists of floats)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from .qwen35 import Prefix
+
+        self._check(plan)
+        plan = rooted(plan)
+        model = self.backbone.model
+        P = len(plan.prefix)
+        # a read's positions index its branch, the prefix and then its suffix (backbones/pack.py), negative from the end
+        where: dict = {}
+        ptaps: dict = {}
+        for b, s in enumerate(plan.suffixes):
+            for r, read in enumerate(plan.branch_reads(b)):
+                pos = [P + len(s) + p if p < 0 else p for p in read.positions]
+                if not all(0 <= p < P + len(s) for p in pos):
+                    raise ValueError(f"a read at {read.positions} falls outside its branch of {P + len(s)} tokens")
+                key = FINAL if read.layer is FINAL else int(read.layer)
+                where[b, r] = (key, pos)
+                ptaps.setdefault(key, set()).update(p for p in pos if p < P)
+        ptaps = {k: sorted(v) for k, v in ptaps.items() if v}
+        prefix = model.prefix(plan.prefix, ptaps) if plan.prefix else Prefix(0, [None] * len(model.layers))
+        if prefix.rows:
+            mx.eval(list(prefix.rows.values()))
+        prows = {k: torch.from_numpy(np.array(v.astype(mx.float32))) for k, v in prefix.rows.items()}
+        pidx = {k: {p: i for i, p in enumerate(v)} for k, v in ptaps.items()}
+        out: list[Any] = [None] * len(plan.suffixes)
+        for chunk in self._chunks(plan):
+            taps: dict = {}
+            owners = []
+            at = 0
+            for b in chunk:
+                s = plan.suffixes[b]
+                reads = plan.branch_reads(b)
+                out[b] = [None] * len(reads)
+                for r in range(len(reads)):
+                    key, pos = where[b, r]
+                    lst = taps.setdefault(key, [])
+                    # per position: ("p", row of the prefix's rows) or ("s", row of the stream's)
+                    src = [("p", pidx[key][p]) if p < P else ("s", len(lst) + sum(q >= P for q in pos[:j]))
+                           for j, p in enumerate(pos)]
+                    owners.append((b, r, key, src))
+                    lst.extend(at + p - P for p in pos if p >= P)
+                at += len(s)
+            taps = {k: v for k, v in taps.items() if v}
+            hidden = model.stream(prefix, [plan.suffixes[b] for b in chunk], taps) if taps else {}
+            mx.eval(list(hidden.values()))
+            rows = {k: torch.from_numpy(np.array(v.astype(mx.float32))) for k, v in hidden.items()}
+            for b, r, key, src in owners:
+                if all(w == "s" for w, _ in src) and src:
+                    h = rows[key][src[0][1]: src[0][1] + len(src)]
+                else:
+                    h = torch.stack([(prows if w == "p" else rows)[key][i] for w, i in src])
+                head = plan.branch_reads(b)[r].head
+                y = self.heads[head](h) if head is not None else h
+                out[b][r] = y if getattr(self.heads.get(head), "on_device", False) else y.tolist()
+        return out
+
+    # ---- runtime/engine.Engine's interface --------------------------------------------------------
+
+    def run_plans(self, plans: Sequence[Plan | None], budget: int | None = None, log_fn=None, warmup: int = 0,
+                  _merge: bool = True) -> tuple[list, dict]:
+        """Head outputs for every plan, `out[plan][branch][read]`, one plan after another."""
+        t0 = time.perf_counter()
+        outs = [None if p is None else self._run(p) for p in plans]
+        tokens = sum(p.tokens for p in plans if p is not None)
+        return outs, {"tokens": tokens, "micro_batches": sum(p is not None for p in plans),
+                      "forward_s": time.perf_counter() - t0}
+
+    def forward(self, plans: Sequence[Plan], mode: str = "graphs") -> tuple[list, list[str]]:
+        return self.forward_collect(self.forward_launch(plans, mode))
+
+    def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
+        return self.run_plans(plans)[0], ["mlx"] * len(plans)
+
+    def forward_collect(self, launched) -> tuple[list, list[str]]:
+        return launched
+
+    def cost(self, plan: Plan) -> int:
+        return rooted(plan).tokens
+
+    def warmup(self) -> None:
+        """One small plan, so the kernels compile before the first request."""
+        import random
+
+        from ..formats.base import Read
+
+        t0 = time.perf_counter()
+        rng = random.Random(0)
+        tok = lambda n: [rng.randrange(100, 30000) for _ in range(n)]
+        self.run_plans([Plan(tok(300), [tok(40), tok(25), tok(60)], (Read(None),)), Plan([], [tok(20)], (Read(None),))])
+        log.info("warmed up in %.1fs", time.perf_counter() - t0)
+
+    def decide(self, request, **options):
+        """Answer one request: (the response, the server's record of it), as runtime/engine.Engine.decide."""
+        t0 = time.perf_counter()
+        check_limits(self.format, request)
+        plan = self.format.plan(request, **options)
+        t1 = time.perf_counter()
+        branches = self.run_plans([plan])[0][0]
+        while (nxt := self.format.follow_up(request, plan, branches, **options)) is not None:
+            plan = nxt
+            branches = self.run_plans([plan])[0][0]
+        t2 = time.perf_counter()
+        response, meta = self.format.finish(request, plan, branches, **options)
+        meta["timing"] = {"plan_s": t1 - t0, "forward_s": t2 - t1, "total_s": time.perf_counter() - t0}
+        meta["path"] = "mlx"
+        return response, meta
+
+# SPDX-License-Identifier: Apache-2.0
