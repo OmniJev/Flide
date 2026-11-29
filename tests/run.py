@@ -49,7 +49,9 @@ def main():
     ap.add_argument("--json", help="write each test's status and time here")
     a = ap.parse_args()
     data = Path(tempfile.mkdtemp(prefix="coverage-")) if a.coverage else None
-    env = {**os.environ, **({"COVERAGE_FILE": str(data / ".coverage")} if data else {})}
+    # tests import one another (test_qwen3 from test_qwen2), and coverage on Python 3.10 leaves a script's folder off sys.path
+    path = os.pathsep.join(filter(None, [str(HERE), os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "PYTHONPATH": path, **({"COVERAGE_FILE": str(data / ".coverage")} if data else {})}
     rcfile = None
     if data:   # quiet about the plugins a test never imports, so a test's own last line is what it printed
         rcfile = data / "coveragerc"
