@@ -87,6 +87,16 @@ garas_engine.py, garas_vbll_engine.py, vbll_core.py, oavg_engine.py, lenavg_engi
 lenavg_bayes_l6k_engine.py, lenavg_bayes_balanced_k5_engine.py). They are used under the Apache License, Version
 2.0, whose text is in LICENSE.
 
+plugins/jeff holds prompting.py, typesafe.py and longinput.py of the Jeff serving code (https://github.com/j-geuter/Jeff,
+release v1.3.0) as they are, and ports its decision head, its rounds for questions of many options and its serving
+rule (head.py, model.py). They are used under the Apache License, Version 2.0, whose text is in LICENSE:
+
+Copyright 2026 Jonathan Geuter, Andrew Cheng, David Alvarez-Melis
+
+Its prompting.py reimplements the prompt of SemIf (https://github.com/TheoLeeCJ/SemIf), Copyright (c) 2026 TheoLeeCJ,
+and its typesafe.py maps questions as JevBench's semif_direct adapter does (https://github.com/fstandhartinger/jevbench),
+Copyright (c) 2026 Florian Standhartinger and contributors. Both are used under the MIT License, whose text is above.
+
 
 flide/backbones/lfm3/vision.py ports the LFM3-VL vision encoder and multimodal projector of Hugging Face
 transformers (https://github.com/huggingface/transformers, commit 69da1b47, src/transformers/models/lfm3_vl/
