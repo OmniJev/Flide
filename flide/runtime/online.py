@@ -82,6 +82,20 @@ class PlannerPool:
             del future, work
 
 
+def _adds(plan, seen: set, keep: bool = True) -> int:
+    """Tokens a plan adds to a round: its branches alone when a plan of the round already has its prefix, as the
+    engine runs those as one plan, the prefix once (merge.py; without the session cache, whose rounds are `_take_ordered`
+    and share their prefixes through it); `keep` records its prefix in `seen`."""
+    from .merge import _key
+
+    key = _key(plan) if getattr(plan, "prefix", None) else None
+    if key is not None and key in seen:
+        return plan.tokens - len(plan.prefix)
+    if key is not None and keep:
+        seen.add(key)
+    return plan.tokens
+
+
 @dataclass
 class _Item:
     plan: Any
@@ -210,7 +224,8 @@ class Batcher:
                 items = [self.q.get(timeout=None if wait else 0)]
             except queue.Empty:
                 return []
-        tokens = items[0].plan.tokens
+        seen: set = set()
+        tokens = _adds(items[0].plan, seen)
         start = time.perf_counter()
         while tokens < self.max_round_tokens:
             try:
@@ -224,11 +239,12 @@ class Batcher:
                     item = self.q.get(timeout=min(limit - waited, 0.0005))
                 except queue.Empty:
                     continue
-            if tokens + item.plan.tokens > self.max_round_tokens:
+            add = _adds(item.plan, seen, keep=False)
+            if tokens + add > self.max_round_tokens:
                 self._carry = item
                 break
             items.append(item)
-            tokens += item.plan.tokens
+            tokens += _adds(item.plan, seen)
         return items
 
     def _pull(self, timeout: float | None = None) -> None:
