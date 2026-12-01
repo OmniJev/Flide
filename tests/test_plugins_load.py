@@ -18,4 +18,18 @@ def test_every_plugin_loads(group):
             failed.append(f"{ep.name} ({ep.value}): {type(exc).__name__}: {exc}")
     assert not failed, failed
 
+
+def test_families_keep_the_base_attributes():
+    """No family turns an attribute the server and the engine read off every family into a method (d1's `aliases`
+    once did, and `flide serve` stopped at its start)."""
+    from flide import formats
+    from flide.formats.base import Format
+
+    formats.load_plugins()
+    data = [n for n, v in vars(Format).items()
+            if not n.startswith("_") and not callable(v) and not isinstance(v, (classmethod, staticmethod, property))]
+    assert "aliases" in data
+    bad = [f"{name}.{n}" for name, cls in formats._FORMATS.items() for n in data if callable(getattr(cls, n))]
+    assert not bad, bad
+
 # SPDX-License-Identifier: Apache-2.0
