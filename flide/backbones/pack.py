@@ -120,7 +120,7 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
     import numpy as np
     import torch
 
-    from ..kernels.attention import runs
+    from ..runtime.ranges import runs
 
     bounds = []
     for j, job in enumerate(jobs):
