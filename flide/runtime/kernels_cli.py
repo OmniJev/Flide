@@ -70,7 +70,7 @@ def add_parser(sub) -> None:
     e.add_argument("--out", required=True)
     e.add_argument("--format", default=None)
     e.add_argument("--device", default="cuda:0")
-    e.add_argument("--dtype", default="bfloat16")
+    e.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16")
     e.add_argument("--sessions", action="store_true", help="also compile the session (save / resume) path")
     e.add_argument("--no-weights", action="store_true", help="build each model from its config, weights unread")
     e.add_argument("--quantize", default=None, choices=["fp8", "int8"], help="the kernels of 8-bit serving")

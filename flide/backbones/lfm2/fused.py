@@ -78,6 +78,10 @@ def short_conv(bx: torch.Tensor, weight: torch.Tensor, prev: torch.Tensor) -> to
 
 
 class FusedDecoder:
+    # True: the attention masks by each query's key ranges alone (a mask the ranges spell out whole, such as one read
+    # both ways); False: by job, branch and position, causal
+    exact_ranges = False
+
     def __init__(self, lm):
         self.lm = lm
         self.cfg = lm.config
@@ -118,6 +122,11 @@ class FusedDecoder:
     def norm(self, h: torch.Tensor, module) -> torch.Tensor:
         return pw.rms_norm(h, module.weight, module.variance_epsilon, offset=False)
 
+    def conv(self, bx: torch.Tensor, weight: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+        """A convolution layer's short convolution of bx [T, C] (causal: `short_conv`; a subclass may read both
+        ways)."""
+        return short_conv(bx, weight, prev)
+
     def __call__(self, emb, pos, meta, prev, top: int | None = None, reads: dict | None = None):
         """Hidden states after `top` layers (all by default) of the stream emb [T, hidden] (positions pos, the packed
         attention metadata `meta`, the convolution's gather indices `prev`), before the final norm; `reads`
@@ -143,13 +152,14 @@ class FusedDecoder:
                                        a.k_layernorm.weight, a.k_layernorm.variance_epsilon)
                 v = qkv[:, (nh + nkv) * hd:].reshape(T, nkv, hd).contiguous()
                 ac = attn_kernel.config(q.device, q.dtype, hd)
-                o = attn_kernel.attention(q, k, v, k, v, meta.tok, meta.k1, meta.tok, meta.R(ac), w["scale"], 0, ac)
+                o = attn_kernel.attention(q, k, v, k, v, meta.tok, meta.k1, meta.tok, meta.R(ac), w["scale"], 0, ac,
+                                          qranges=meta.ranges.T if self.exact_ranges else None)
                 d = mm(o.reshape(T, nh * hd), w["o"])
             else:
                 C = w["C"]
                 bcx = mm(x, w["in"])
                 bx = bcx[:, :C] * bcx[:, 2 * C:]
-                y = bcx[:, C: 2 * C] * short_conv(bx, w["conv"], prev)
+                y = bcx[:, C: 2 * C] * self.conv(bx, w["conv"], prev)
                 d = mm(y, w["out"])
             h = h + d
             x = self.norm(h, layer.ffn_norm)

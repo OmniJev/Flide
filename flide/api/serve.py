@@ -202,7 +202,7 @@ def add_parser(sub) -> None:
     s.add_argument("--calibration", default=None, help="calibration.json (default: the one next to the weights)")
     s.add_argument("--device", default=default_device(),
                    help="cuda:N, or mlx: the GPU of a Mac with Apple silicon through MLX (the default there)")
-    s.add_argument("--dtype", default=None, help="default: bfloat16; float16 on a Mac with --quantize int8")
+    s.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16; float16 on a Mac with --quantize int8")
     s.add_argument("--media-root", default=None,
                    help="directory that local media paths in requests resolve against (without it, only base64)")
     s.add_argument("--allow-media-urls", action="store_true",
