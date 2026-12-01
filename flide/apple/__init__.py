@@ -1,9 +1,11 @@
 """flide on Apple silicon: an engine in MLX on the Mac's GPU (Metal).
 
-The device is chosen once: an Engine on device "mlx" (the default on a Mac, runtime/env.py) is this package's Engine,
-from runtime/engine.py's constructor. Families, plans, heads and the server are the same as on a GPU; this package
-holds its own backbone (qwen35.py: Qwen3.5 dense text models) and kernel (gdn.py), and reads no CUDA graphs, session
-cache or LoRA yet. A request's state runs once and its questions end to end in one stream after it, as on a GPU."""
+The device is chosen once: an Engine on device "mlx" (the default on a Mac, runtime/env.py) is this package's
+Engine, from runtime/engine.py's constructor. Families, plans, heads and the server are the same as on a GPU; this
+package holds its own backbones (qwen35.py: Qwen3.5 dense text models; lfm2.py and lfm3.py: LFM2 and LFM3 text
+decoders) and kernel (gdn.py), and reads no CUDA graphs, session cache or LoRA yet. Each module uses only those
+before it: gdn, stream (what the decoders share), qwen35, lfm2, lfm3, engine. A request's state runs once and its
+questions end to end in one stream after it, as on a GPU."""
 from __future__ import annotations
 
 

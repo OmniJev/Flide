@@ -68,17 +68,17 @@ def test_question_stream_matches_each_question_alone(checkpoint):
 def test_prefix_in_chunks_and_no_prefix(checkpoint, monkeypatch):
     import numpy as np
 
-    from flide.apple import qwen35
+    from flide.apple import stream
 
     d, ref = checkpoint
     m = _load(d)
     rng = np.random.default_rng(2)
     prefix = rng.integers(5, 500, 50).tolist()
     s = rng.integers(5, 500, 6).tolist()
-    monkeypatch.setattr(qwen35, "CHUNK", 16)   # the prefix in four chunks
+    monkeypatch.setattr(stream, "CHUNK", 16)   # the prefix in four chunks
     got = m.stream(m.prefix(prefix), [s], {None: [len(s) - 1]})
     np.testing.assert_allclose(np.array(got[None][0]), _reference(ref, prefix + s)[-1], rtol=2e-4, atol=2e-4)
-    alone = m.stream(qwen35.Prefix(0, [None] * len(m.layers)), [s, s[:3]], {None: [len(s) - 1, len(s) + 2]})
+    alone = m.stream(stream.Prefix(0, [None] * len(m.layers)), [s, s[:3]], {None: [len(s) - 1, len(s) + 2]})
     np.testing.assert_allclose(np.array(alone[None][0]), _reference(ref, s)[-1], rtol=2e-4, atol=2e-4)
     np.testing.assert_allclose(np.array(alone[None][1]), _reference(ref, s[:3])[-1], rtol=2e-4, atol=2e-4)
 
@@ -92,12 +92,12 @@ def test_prefix_keeps_only_its_state(checkpoint, monkeypatch):
 
     import numpy as np
 
-    from flide.apple import qwen35
+    from flide.apple import stream
 
     d, _ = checkpoint
     m = _load(d)
     mx.eval(m.parameters())
-    monkeypatch.setattr(qwen35, "CHUNK", 400)
+    monkeypatch.setattr(stream, "CHUNK", 400)
     p = m.prefix(np.random.default_rng(3).integers(5, 500, 800).tolist())
     mx.eval([x for st in p.layers for x in st])
     held = sum(x.nbytes for st in p.layers for x in st)
@@ -276,13 +276,13 @@ def test_reads_index_the_whole_branch(chat_checkpoint, monkeypatch):
     (across its chunks), inside the suffix, from the end, at the final norm and after a layer, as transformers has them."""
     import numpy as np
 
-    from flide.apple import qwen35
+    from flide.apple import stream
     from flide.formats.base import Plan, Read
     from flide.runtime.engine import Engine
 
     d, ref = chat_checkpoint
     eng = Engine(d, device="mlx", dtype="float32")
-    monkeypatch.setattr(qwen35, "CHUNK", 256)
+    monkeypatch.setattr(stream, "CHUNK", 256)
     rng = np.random.default_rng(5)
     P = 700
     prefix = rng.integers(5, 400, P).tolist()
