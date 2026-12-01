@@ -17,14 +17,14 @@ def test_launch_dispatches_to_matching_flide_tp_entrypoint(monkeypatch):
     fake_ep = types.SimpleNamespace(name="cpu", load=lambda: _fake_launcher)
     monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [fake_ep] if group == "flide.tp" else [])
 
-    out = tp.launch("qwen3_5", "/tmp/model", "cpu", "bfloat16", 2, {"opt": 1})
+    out = tp.launch("qwen3_5", "model", "cpu", "bfloat16", 2, {"opt": 1})
     assert out == "fake-tp-backbone"
-    assert captured["args"] == ("qwen3_5", "/tmp/model", "cpu", "bfloat16", 2, {"opt": 1})
+    assert captured["args"] == ("qwen3_5", "model", "cpu", "bfloat16", 2, {"opt": 1})
 
 
 def test_launch_raises_when_non_cuda_entrypoint_missing(monkeypatch):
     monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [])
     with pytest.raises(ValueError, match="flide.tp"):
-        tp.launch("qwen3_5", "/tmp/model", "cpu", "bfloat16", 2, {})
+        tp.launch("qwen3_5", "model", "cpu", "bfloat16", 2, {})
 
 # SPDX-License-Identifier: Apache-2.0

@@ -24,6 +24,7 @@ from .. import settings
 from ..backbones.parallel import RowParallel, capture_mode, split, world  # noqa: F401
 
 log = logging.getLogger("flide.tp")
+GROUP = "flide.tp"   # entry points: a device type's tensor-parallel launcher, from its backbone plugin
 
 MIRRORED_GRAPH_CALLS = {"run", "run_flat", "run_sflat", "run_media", "run_session", "capture", "capture_all",
                         "capture_flat", "capture_sessions", "capture_sflat", "reset", "restore", "extend"}
@@ -149,25 +150,27 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
                 raise
 
 
-def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
-    """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard.
-
-    For non-CUDA devices, dispatches to a `[project.entry-points."flide.tp"]` entry point matching `dev0.type`
-    with signature `(model_type, model_dir, device, dtype, size, options) -> TPBackbone`-compatible wrapper.
-    """
+def plugin_launcher(kind: str):
+    """The tensor-parallel launcher a package registers for a device type other than CUDA: the entry point of `GROUP`
+    named after the type, called as `launch` is."""
     from importlib.metadata import entry_points
+
+    for ep in entry_points(group=GROUP):
+        if ep.name == kind:
+            return ep.load()
+    raise ValueError(f"tensor parallel on {kind}: no package registers a {GROUP} entry point named {kind!r}")
+
+
+def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
+    """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard. On
+    another accelerator, the launcher its plugin registers (`plugin_launcher`)."""
     import torch.multiprocessing as mp
 
     from .. import backbones
 
     dev0 = torch.device(device)
     if dev0.type != "cuda":
-        for ep in entry_points(group="flide.tp"):
-            if ep.name == dev0.type:
-                return ep.load()(model_type, model_dir, device, dtype, size, options)
-        raise ValueError(
-            f"tensor parallel on device {device!r} requires a 'flide.tp' entry point named {dev0.type!r}"
-        )
+        return plugin_launcher(dev0.type)(model_type, model_dir, device, dtype, size, options)
     first = dev0.index or 0
     if first + size > torch.cuda.device_count():
         raise ValueError(f"tensor parallel over {size} GPUs from cuda:{first}: only {torch.cuda.device_count()} visible")
