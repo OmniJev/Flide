@@ -150,12 +150,24 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
 
 
 def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
-    """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard."""
+    """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard.
+
+    For non-CUDA devices, dispatches to a `[project.entry-points."flide.tp"]` entry point matching `dev0.type`
+    with signature `(model_type, model_dir, device, dtype, size, options) -> TPBackbone`-compatible wrapper.
+    """
+    from importlib.metadata import entry_points
     import torch.multiprocessing as mp
 
     from .. import backbones
 
     dev0 = torch.device(device)
+    if dev0.type != "cuda":
+        for ep in entry_points(group="flide.tp"):
+            if ep.name == dev0.type:
+                return ep.load()(model_type, model_dir, device, dtype, size, options)
+        raise ValueError(
+            f"tensor parallel on device {device!r} requires a 'flide.tp' entry point named {dev0.type!r}"
+        )
     first = dev0.index or 0
     if first + size > torch.cuda.device_count():
         raise ValueError(f"tensor parallel over {size} GPUs from cuda:{first}: only {torch.cuda.device_count()} visible")
