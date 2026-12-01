@@ -86,6 +86,7 @@ class Karpo(Format):
     """karpo-decision-31B on Gemma 4 (the module docstring gives the prompt, the attention and the readout)."""
 
     backbones = ("gemma4", "gemma4_text")
+    attention = "blocks"
     max_choice_options = MAX_OPTIONS
     backbone_options = {"vision": False, "float32_residual": True, "graph_step": 8}
 
