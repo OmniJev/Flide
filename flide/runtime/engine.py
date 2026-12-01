@@ -466,7 +466,8 @@ class Engine:
                 if self._budget_given or self.budget <= 4096:
                     raise
             gc.collect()
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             self.budget //= 2
             log.info("budget %d tokens per micro-batch: a larger one does not fit beside the model, its graphs and the "
                      "session cache (--budget sets it)", self.budget)
@@ -574,7 +575,8 @@ class Engine:
             t0 = time.perf_counter()
             for mb in batches[len(batches) // 2: len(batches) // 2 + warmup]:
                 collect(launch(mb))
-            torch.cuda.synchronize()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             if log_fn:
                 log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
         t_start = time.perf_counter()
@@ -604,7 +606,7 @@ class Engine:
 
     def _host(self, y, head):
         """Head outputs copied to the host without waiting, or left on the device for a head with `on_device`."""
-        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=True)
+        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=self.backbone.device.type == "cuda")
 
     @staticmethod
     def _spots(plan: Plan):
