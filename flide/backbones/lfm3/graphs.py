@@ -2,7 +2,8 @@
 with what LFM3 adds: the sliding layers read the causal ranges cut to their window, and the full-attention layers a
 second set of ranges, staged with the tokens, so the same graphs run causal rounds (those ranges are the causal ones)
 and attention "set" (`run_set`: a plan's sequences, each a state and its questions, read at every answer slot). A set
-plan's pictures go through the vision tower outside the graphs, once a plan, into the embeddings the graphs read.
+plan's pictures and clips go through the vision tower and the audio encoder outside the graphs, once a plan, into the
+embeddings the graphs read.
 """
 from __future__ import annotations
 
@@ -45,14 +46,15 @@ class Lfm3Graphs(Lfm2Graphs):
 
     @property
     def set_media(self) -> bool:
-        """Set plans with pictures at the head of every sequence: the tower runs outside the graphs, once a plan."""
-        return getattr(self.bb, "vision", None) is not None
+        """Set plans with media: the encoders run outside the graphs, once a plan."""
+        return getattr(self.bb, "vision", None) is not None or getattr(self.bb, "audio", None) is not None
 
     @torch.inference_mode()
     def run_set(self, seqs, segments, positions, lazy: bool = True, media=None):
         """Final-norm hidden states at every slot of a "set" plan's sequences (`positions` per sequence, from its start
         or negative from its end), in sequence and slot order, one replay; None when they do not fit the graphs.
-        `media`: the plan's pictures (vision inputs), the same at the head of every sequence."""
+        `media`: the plan's media inputs, one dict the same at the head of every sequence, or a list of each
+        sequence's (None for a sequence without any)."""
         T = sum(len(s) for s in seqs)
         nreads = sum(len(p) for p in positions)
         L = self._rung(T, nreads, len(seqs))
@@ -117,11 +119,21 @@ class Lfm3Graphs(Lfm2Graphs):
         self.reads.copy_(self.host_reads, non_blocking=True)
         self.staged.record()
         self.emb[:L] = self.bb.lm.embed_tokens(self.ids[:L])
-        if media is not None:   # the pictures' features into their placeholders, the same rows in every sequence
-            feats = self.bb.vision.features(media["pixel_values"].to(self.bb.device), media["image_grid_thw"])
-            mask = self.ids[:L] == self.bb.image_token
-            if int(mask.sum()) != feats.shape[0] * len(seqs):
-                raise ValueError(f"{int(mask.sum())} image tokens for {feats.shape[0]} image features x {len(seqs)}")
-            self.emb[:L].masked_scatter_(mask[:, None], feats.to(self.emb.dtype).repeat(len(seqs), 1))
+        if isinstance(media, list):   # each sequence's own media, in sequence order
+            self.emb[:L] = self.bb.encode_vision(self.ids[:L], self.emb[:L], [m for m in media if m is not None])
+        elif media is not None:   # the features into their placeholders, the same rows in every sequence
+            for key, token, what in (("pixel_values", self.bb.image_token, "image"),
+                                     ("input_features", self.bb.audio_token, "audio")):
+                if key not in media:
+                    continue
+                if key == "pixel_values":
+                    feats = self.bb.vision.features(media["pixel_values"].to(self.bb.device), media["image_grid_thw"])
+                else:
+                    feats = self.bb.audio.features(self.bb.audio.split(media))
+                mask = self.ids[:L] == token
+                if int(mask.sum()) != feats.shape[0] * len(seqs):
+                    raise ValueError(f"{int(mask.sum())} {what} tokens for {feats.shape[0]} {what} features x "
+                                     f"{len(seqs)}")
+                self.emb[:L].masked_scatter_(mask[:, None], feats.to(self.emb.dtype).repeat(len(seqs), 1))
 
 # SPDX-License-Identifier: Apache-2.0

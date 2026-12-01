@@ -1,4 +1,5 @@
-"""Packed forward for LFM3 decoders (lfm3, and lfm3_vl: LiquidAI's d1-2B, whose pictures go through vision.py).
+"""Packed forward for LFM3 decoders (lfm3; lfm3_vl: LiquidAI's d1-2B, whose pictures go through vision.py; lfm3_omni:
+d1-Omni-2B, whose clips go through audio.py as well).
 
 An LFM3 layer is a gated short convolution, full attention or sliding-window attention (fused.py). None keeps a
 recurrent state: the attention is flide's Triton kernel over the packed metadata, the convolution gathers each
@@ -21,48 +22,55 @@ from ..gemma4 import _Meta, window_ranges
 
 
 class Lfm3(Backbone):
-    model_types = ("lfm3", "lfm3_vl")
+    model_types = ("lfm3", "lfm3_vl", "lfm3_omni")   # lfm3_omni: its speech decoders go unread
     session_states = False   # a resumed prefix would need its saved convolution inputs
     set_attention = True
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
              loader: str = "direct", merge_lora: bool = False, **options) -> "Lfm3":
-        """The language model, and an lfm3_vl checkpoint's vision tower and projector (vision.py) unless `vision` is
-        False. `loader` "direct" reads the safetensors straight onto the device (flide.backbones.load), "none"
-        reads no weights (zeros)."""
+        """The language model, and an lfm3_vl checkpoint's vision tower and projector (vision.py) and an lfm3_omni
+        one's audio encoder and projector (audio.py) unless `vision` is False. `loader` "direct" reads the safetensors
+        straight onto the device (flide.backbones.load), "none" reads no weights (zeros)."""
         import json
         from pathlib import Path
 
         from ..load import blank, build, load_into
         from .model import Lfm3ForCausalLM, text_config
 
+        raw = json.loads((Path(model_dir) / "config.json").read_text())
         if vision is None:
-            vision = "vision_config" in json.loads((Path(model_dir) / "config.json").read_text())
+            vision = "vision_config" in raw
         cfg = text_config(model_dir)
         model = build(Lfm3ForCausalLM, cfg, torch.device(device), getattr(torch, dtype))
-        parts = None
+        parts = sound = None
         if vision:
             from .vision import Vision, vision_config
 
             parts = build(Vision, vision_config(model_dir), torch.device(device), getattr(torch, dtype))
+            if "audio_encoder_config" in raw:
+                from .audio import Audio, audio_config
+
+                sound = build(Audio, audio_config(model_dir), torch.device(device), getattr(torch, dtype))
+        media = [m for m in (parts, sound) if m is not None]
         if loader == "none":
             blank(model)
-            if parts is not None:
-                blank(parts)
+            for m in media:
+                blank(m)
         elif loader == "direct":
             load_into(model, model_dir, device, key_map=[(r"^model\.language_model\.", "model.")],
                       skip=("model.vision_tower", "model.multi_modal_projector"), merge=merge_lora)
-            if parts is not None:
-                load_into(parts, model_dir, device, key_map=[(r"^model\.", "")], skip=("model.language_model",))
+            for m in media:
+                load_into(m, model_dir, device, key_map=[(r"^model\.", "")], skip=("model.language_model",))
         else:
             raise ValueError(f"lfm3: loader {loader!r}; it reads checkpoints with the direct loader only")
         model.eval()
-        if parts is not None:
-            parts.eval()
-        return cls(model, vision=parts, **options)
+        for m in media:
+            m.eval()
+        return cls(model, vision=parts, audio=sound, **options)
 
-    def __init__(self, model, cuda_graphs: bool = False, quantize: str | None = None, tp=None, vision=None, **_):
+    def __init__(self, model, cuda_graphs: bool = False, quantize: str | None = None, tp=None, vision=None, audio=None,
+                 **_):
         """`quantize` "fp8": the decoder's products to float8 once read (backbones/quant.py); "int8": kept in 16 bits
         until the engine's `calibrate_int8` takes them to int8 smoothed by its calibration requests."""
         from .. import quant
@@ -79,6 +87,10 @@ class Lfm3(Backbone):
         self.vision = vision   # vision.Vision, or None for text alone
         self.vlm = None   # the graphs take no pictures: plans with pictures run packed
         self.image_token = vision.config.image_token_id if vision is not None else None
+        self.audio = audio   # audio.Audio, or None
+        if audio is not None:
+            audio.graphs = cuda_graphs   # its encoder replayed from graphs, a rung of lengths each
+        self.audio_token = audio.config.audio_token_id if audio is not None else None
         self._fused = None
         self.decoder()
         quant.check(quantize, self.device, "lfm3")
@@ -125,14 +137,25 @@ class Lfm3(Backbone):
         return None, 0
 
     def encode_vision(self, ids: torch.Tensor, h: torch.Tensor, visions: list) -> torch.Tensor:
-        """Embeddings with the pictures' features in their placeholders; `visions` are the jobs' processor outputs
-        (pixel_values, image_grid_thw), in the order their tokens appear."""
-        feats = [self.vision.features(v["pixel_values"].to(self.device), v["image_grid_thw"]) for v in visions]
-        feats = torch.cat(feats).to(h.dtype)
-        mask = ids == self.image_token
+        """Embeddings with the pictures' and the clips' features in their placeholders; `visions` are the jobs'
+        processor outputs (pixel_values, image_grid_thw; input_features, feature_attention_mask), in the order their
+        tokens appear."""
+        pics = [v for v in visions if "pixel_values" in v]
+        if pics:
+            feats = [self.vision.features(v["pixel_values"].to(self.device), v["image_grid_thw"]) for v in pics]
+            h = self.scatter(ids, h, self.image_token, torch.cat(feats), "image")
+        clips = [c for v in visions if "input_features" in v for c in self.audio.split(v)]
+        if clips:   # every job's clips at once
+            h = self.scatter(ids, h, self.audio_token, self.audio.features(clips), "audio")
+        return h
+
+    @staticmethod
+    def scatter(ids: torch.Tensor, h: torch.Tensor, token: int, feats: torch.Tensor, what: str) -> torch.Tensor:
+        """`feats` into the rows of `h` whose token is `token`, in order."""
+        mask = ids == token
         if int(mask.sum()) != feats.shape[0]:
-            raise ValueError(f"{int(mask.sum())} image tokens for {feats.shape[0]} image features")
-        return h.masked_scatter(mask[:, None], feats)
+            raise ValueError(f"{int(mask.sum())} {what} tokens for {feats.shape[0]} {what} features")
+        return h.masked_scatter(mask[:, None], feats.to(h.dtype))
 
     def decoder(self):
         from .fused import FusedDecoder
@@ -163,8 +186,10 @@ class Lfm3(Backbone):
             raise NotImplementedError("lfm3: the session cache is not supported yet")
         if any(j.blocks or j.prefix_two_way for j in b.jobs):
             raise NotImplementedError("lfm3: causal and set attention only")
-        if b.vision and self.vision is None:
+        if any("pixel_values" in v for v in b.vision) and self.vision is None:
             raise ValueError("this checkpoint was loaded without its vision tower")
+        if any("input_features" in v for v in b.vision) and self.audio is None:
+            raise ValueError("this checkpoint was loaded without its audio encoder")
         ints = [k for k in b.reads if k is not FINAL]
         tok = (b.job.int(), b.branch.int(), b.positions.int())
         groups = b.attn_runs or attn_kernel.runs(b.key_ranges.cpu().numpy(), by_row=True)

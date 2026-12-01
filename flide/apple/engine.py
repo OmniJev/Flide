@@ -1,11 +1,12 @@
 """The MLX engine: the Engine of runtime/engine.py on a Mac's GPU, for the families and the server unchanged.
 
 A request's plan runs as on a GPU: its state (the prefix) once, in chunks, then its questions end to end in one stream
-from the prefix's keys, values and recurrent states (qwen35.Model). The hidden states its reads name come back to the
+from the prefix's keys, values and recurrent states (stream.Stack, which qwen35 and lfm2 build on). The hidden states its reads name come back to the
 host, and the family's heads (torch, on the CPU, in float32) turn them into outputs, so a family's code is the same
 on every device. Rounds take their plans one after another.
 
-Not on a Mac yet: images, attention other than causal, LoRA adapters, the session cache, CUDA graphs and the
+LFM3 (d1-2B) runs its plans under attention "set" instead: each sequence, a state and its questions, whole
+(lfm3.Model.whole). Not on a Mac yet: images, other attention, LoRA adapters, the session cache, CUDA graphs and the
 batch-invariant products; each is refused at load or per request with what to do instead."""
 from __future__ import annotations
 
@@ -98,7 +99,7 @@ class Engine:
                  adapters=None, share=None, adapter: str | None = None, **format_options):
         import mlx.core as mx
 
-        from . import check, default_dtype, qwen35
+        from . import check, default_dtype, lfm2, lfm3, qwen35
 
         check()
         refused = [what for on, what in (
@@ -125,9 +126,15 @@ class Engine:
             self.model_dir, config = run_dir, model_config(run_dir)
         text = config.get_text_config() if hasattr(config, "get_text_config") else config
         kind = getattr(config, "model_type", "")
-        if kind not in ("qwen3_5", "qwen3_5_text") or getattr(text, "num_experts", 0):
+        if kind in ("qwen3_5", "qwen3_5_text") and not getattr(text, "num_experts", 0):
+            arch = qwen35
+        elif kind in ("lfm2", "lfm2_vl"):
+            arch = lfm2
+        elif kind in ("lfm3", "lfm3_vl", "lfm3_omni"):
+            arch = lfm3
+        else:
             raise ValueError(f"{self.model_dir} is {kind}{' (MoE)' if getattr(text, 'num_experts', 0) else ''}; on a "
-                             "Mac flide runs Qwen3.5 dense models (0.8B to 27B) so far")
+                             "Mac flide runs Qwen3.5 dense models (0.8B to 27B), LFM2 and LFM3 (d1) so far")
         if family.backbones and kind not in family.backbones:
             raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {kind}")
         if family.merge_lora:
@@ -137,7 +144,7 @@ class Engine:
             raise ValueError(f"{self.model_dir} reads with block attention or runs layers again, which flide does "
                              "not run on a Mac yet")
         bits = 8 if quantize == "int8" else None
-        need = qwen35.checkpoint_bytes(self.model_dir) * (0.53 if bits else 1.0)
+        need = arch.checkpoint_bytes(self.model_dir) * (0.53 if bits else 1.0)
         if mx.metal.is_available():
             room = mx.device_info()["max_recommended_working_set_size"]
             if need + 1.5 * 2 ** 30 > 0.9 * room:
@@ -148,8 +155,8 @@ class Engine:
             mx.set_memory_limit(int(room))
             mx.set_cache_limit(int(room // 4))
         self.dtype = dtype
-        model_mx = qwen35.load(self.model_dir, config, dtype=getattr(mx, dtype), bits=bits)
-        self.backbone = Backbone(model_mx, self.model_dir, qwen35.Config.of(config).tied)
+        model_mx = arch.load(self.model_dir, config, dtype=getattr(mx, dtype), bits=bits)
+        self.backbone = Backbone(model_mx, self.model_dir, arch.Config.of(config).tied)
         self.heads = self.format.load_heads(self.backbone)
         self.budget = budget or BUDGET
         self._budget_given = budget is not None
@@ -160,17 +167,17 @@ class Engine:
 
     # ---- the forward of one plan ------------------------------------------------------------------
 
-    @staticmethod
-    def _check(plan: Plan) -> None:
+    def _check(self, plan: Plan) -> None:
         if plan.vision is not None:
             raise ValueError("images: flide reads text only on a Mac so far")
-        if plan.attention != "causal" or plan.positions is not None or plan.offset:
-            raise ValueError(f"attention {plan.attention!r} is not run on a Mac yet")
+        whole = hasattr(self.backbone.model, "whole")   # a backbone that runs "set" sequences whole (lfm3)
+        if plan.attention != ("set" if whole else "causal") or plan.positions is not None or plan.offset:
+            raise ValueError(f"attention {plan.attention!r} is not run on a Mac yet for this model")
 
     def _chunks(self, plan: Plan) -> list[list[int]]:
-        """Branches of a plan cut into question streams of at most qwen35.CHUNK tokens, fewer past a long prefix so
+        """Branches of a plan cut into question streams of at most stream.CHUNK tokens, fewer past a long prefix so
         the stream's attention mask stays within MASK_CELLS (a branch longer than that runs alone)."""
-        from .qwen35 import CHUNK
+        from .stream import CHUNK
 
         P = len(plan.prefix)
         out, cur, n = [], [], 0
@@ -191,9 +198,11 @@ class Engine:
         import numpy as np
         import torch
 
-        from .qwen35 import Prefix
+        from .stream import Prefix
 
         self._check(plan)
+        if plan.attention == "set":
+            return self._run_set(plan)
         plan = rooted(plan)
         model = self.backbone.model
         P = len(plan.prefix)
@@ -246,6 +255,38 @@ class Engine:
                 out[b][r] = y if getattr(self.heads.get(head), "on_device", False) else y.tolist()
         return out
 
+    def _run_set(self, plan: Plan) -> list:
+        """Head outputs of a plan under attention "set": each sequence, a state and its questions, run whole."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        out: list[Any] = []
+        for b, s in enumerate(plan.suffixes):
+            if len(s) ** 2 > MASK_CELLS:
+                raise ValueError(f"a sequence of {len(s)} tokens is longer than a Mac runs under set attention")
+            reads = plan.branch_reads(b)
+            taps: dict = {}
+            owners = []
+            for r, read in enumerate(reads):
+                pos = [len(s) + p if p < 0 else p for p in read.positions]
+                if not all(0 <= p < len(s) for p in pos):
+                    raise ValueError(f"a read at {read.positions} falls outside its sequence of {len(s)} tokens")
+                key = FINAL if read.layer is FINAL else int(read.layer)
+                lst = taps.setdefault(key, [])
+                owners.append((r, key, len(lst), len(pos)))
+                lst.extend(pos)
+            hidden = self.backbone.model.whole(s, plan.segments[b], taps)
+            mx.eval(list(hidden.values()))
+            rows = {k: torch.from_numpy(np.array(v.astype(mx.float32))) for k, v in hidden.items()}
+            got = []
+            for r, key, at, n in owners:
+                head = reads[r].head
+                y = self.heads[head](rows[key][at: at + n]) if head is not None else rows[key][at: at + n]
+                got.append(y if getattr(self.heads.get(head), "on_device", False) else y.tolist())
+            out.append(got)
+        return out
+
     # ---- runtime/engine.Engine's interface --------------------------------------------------------
 
     def run_plans(self, plans: Sequence[Plan | None], budget: int | None = None, log_fn=None, warmup: int = 0,
@@ -278,7 +319,12 @@ class Engine:
         t0 = time.perf_counter()
         rng = random.Random(0)
         tok = lambda n: [rng.randrange(100, 30000) for _ in range(n)]
-        self.run_plans([Plan(tok(300), [tok(40), tok(25), tok(60)], (Read(None),)), Plan([], [tok(20)], (Read(None),))])
+        if hasattr(self.backbone.model, "whole"):   # "set": one sequence, a state and two questions
+            self.run_plans([Plan([], [tok(300)], [(Read(None, positions=(249, 299)),)], attention="set",
+                                 segments=[(200, 250, 300)])])
+        else:
+            self.run_plans([Plan(tok(300), [tok(40), tok(25), tok(60)], (Read(None),)),
+                            Plan([], [tok(20)], (Read(None),))])
         log.info("warmed up in %.1fs", time.perf_counter() - t0)
 
     def decide(self, request, **options):

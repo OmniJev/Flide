@@ -25,7 +25,8 @@ _BUILTIN = {"qwen2": "flide.backbones.qwen2:Qwen2",
             "gemma4_unified": "flide.backbones.gemma4:Gemma4",
             "gemma4_unified_text": "flide.backbones.gemma4:Gemma4",
             "lfm2": "flide.backbones.lfm2:Lfm2", "lfm2_vl": "flide.backbones.lfm2:Lfm2",
-            "lfm3": "flide.backbones.lfm3:Lfm3", "lfm3_vl": "flide.backbones.lfm3:Lfm3"}
+            "lfm3": "flide.backbones.lfm3:Lfm3", "lfm3_vl": "flide.backbones.lfm3:Lfm3",
+            "lfm3_omni": "flide.backbones.lfm3:Lfm3"}
 _loaded = False
 
 

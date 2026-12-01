@@ -56,8 +56,9 @@ def split_plan(i: int, plan: Plan, budget: int, session: dict | None = None) -> 
             if blocks:
                 reads = tuple(Read(r.head, r.layer, tuple(p - 1 if p < 0 else p for p in r.positions))
                               for r in plan.branch_reads(b))
-                media = {} if plan.vision is None else {"vision": plan.vision, "positions": plan.positions[b],
-                                                        "offset": plan.offset[b]}
+                vision = plan.vision[b] if isinstance(plan.vision, list) else plan.vision   # "set": one per sequence
+                media = {} if vision is None else {"vision": vision, "positions": plan.positions[b],
+                                                   "offset": plan.offset[b]}
                 if plan.attention == "set":   # each sequence holds the request's media at its head
                     out.append(Piece(i, [b], Job(s, [s[-1:]], [reads], segments=tuple(plan.segments[b]), **media)))
                 else:
