@@ -7,9 +7,16 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2610.42148"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-Paper-B31B1B?style=flat-square&logo=arxiv&logoColor=white"></a>
   <a href="https://pypi.org/project/flide/"><img alt="PyPI" src="https://img.shields.io/pypi/v/flide?style=flat-square&logo=pypi&logoColor=white&color=3A86FF"></a>
+  <a href="https://hub.docker.com/r/omnijev/flide"><img alt="Docker" src="https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED"></a>
   <a href="https://flide.org"><img alt="Website" src="https://img.shields.io/badge/Website-flide.org-00A890?style=flat-square&logo=googlechrome&logoColor=white"></a>
   <a href="https://docs.flide.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-latest-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white"></a>
   <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://docs.flide.org/install/"><img alt="NVIDIA" src="https://img.shields.io/badge/NVIDIA-CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#amd-gpus"><img alt="AMD" src="https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#macs"><img alt="Apple silicon" src="https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white"></a>
   <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.12%2B-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
 </p>
@@ -29,12 +36,13 @@
 
 ## 🔥 动态
 
-- 🍎 **2026-11-29** Flide 0.2.1 支持 Apple 芯片的 [Mac](https://docs.flide.org/install/#macs)（通过 MLX）；同时一个模型可以挂多个 LoRA 适配器（`flide serve --lora`），RTX 显卡和 A40 上的注意力也更快了。接 vLLM 时（`--vllm-kv`），Qwen2.5 和 Qwen3 直接用 [vLLM 的那份权重](https://docs.flide.org/serving/vllm/)，模型在显卡上只放一份。
-- 🚀 **2026-11-27** Flide 0.2.0 支持 AMD Instinct 显卡，在一张 MI210 上最高比 vLLM 快 6.9 倍；同时新增 [Strands Decider v2](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611)，Qwen2.5、Qwen3 和 Gemma 4 也能用 8 位权重了；`flide serve --vllm-kv` 可以直接读 vLLM 上 agent 的 KV 来回答问题。
-- 💬 **2026-11-26** Flide 0.1.22 新增 [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) 和 [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) 聊天模型、[kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b)、[kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b)、[Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) 和 [clef-omni](https://huggingface.co/Cloudflare/clef-omni) 的文字部分，以及稠密 Qwen3.5 的 `--quantize int8`。
+- 🎧 **2026-12-01** Flide 0.2.2 支持音频，新增 LiquidAI 的 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) 和 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)，以及 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 模型。
+- 🍎 **2026-11-29** Flide 0.2.1 支持 Apple 芯片的 [Mac](https://docs.flide.org/install/#macs)（通过 MLX）。
+- 🚀 **2026-11-27** Flide 0.2.0 支持 AMD Instinct 显卡，在一张 MI210 上最高比 vLLM 快 6.9 倍。
 
 <details><summary>更早的动态</summary>
 
+- 💬 **2026-11-26** Flide 0.1.22 新增 [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) 和 [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) 聊天模型、[kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b)、[kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b)、[Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) 和 [clef-omni](https://huggingface.co/Cloudflare/clef-omni) 的文字部分，以及稠密 Qwen3.5 的 `--quantize int8`。
 - 🧩 **2026-11-24** Flide 0.1.21 新增 [kudhab](https://huggingface.co/plantwaterer/kudhab)、[joey-1](https://huggingface.co/baselabs/joey-1)、[KnowLine-4B-Gen5.5](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5) 和小尺寸的 [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) 模型，以及 `flide serve` 的请求上限。
 - 🤖 **2026-11-23** Flide 0.1.20 新增 Gemma 4 的 agent 会话。
 - 🐳 **2026-11-22** Flide 0.1.19 新增 [Copernicus-31B](https://huggingface.co/Poindexter-Labs/Copernicus-31B)、[liquamen](https://huggingface.co/plantwaterer/liquamen)、[Logits-Sigma-1](https://huggingface.co/logitshq/Logits-Sigma-1) 和 [turion-jev-31b](https://huggingface.co/turion-ai/turion-jev-31b)，[d1-2B](https://huggingface.co/LiquidAI/d1-2B) 能读图片了，并提供 [Docker 镜像](https://hub.docker.com/r/omnijev/flide)。
@@ -72,7 +80,7 @@ uv pip install flide
 docker pull omnijev/flide
 ```
 
-每个模型的用法、图片、接口和全部选项见[文档](https://docs.flide.org)。用 AMD 显卡时先装 ROCm 版的 PyTorch，做法见 [AMD GPUs](https://docs.flide.org/install/#amd-gpus)。在 Mac 上，Flide 运行 Qwen3.5 稠密模型和基于它们的决策模型，详见 [Macs](https://docs.flide.org/install/#macs)。
+每个模型的用法、图片、接口和全部选项见[文档](https://docs.flide.org)。用 AMD 显卡时先装 ROCm 版的 PyTorch，做法见 [AMD GPUs](https://docs.flide.org/install/#amd-gpus)。在 Mac 上，Flide 运行 Qwen3.5 稠密模型、基于它们的决策模型，以及 d1-2B 和 d1-3B，详见 [Macs](https://docs.flide.org/install/#macs)。
 
 ## 示例
 
@@ -101,7 +109,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | 文本 | ~4.1× | ~8.6× | 1.1× |
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | 文本、图片 | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | 文本 | 1.4× | 2.0× | 1.4× |
-| [d1](https://huggingface.co/LiquidAI/d1-3B) | 文本、图片 | ~1.6× | ~1.3× | ~1.1× |
+| [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | 文本、图片、音频 | ~1.8× | ~1.3× | ~1.2× |
 | [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | 文本、图片 | ~5.1× | ~2.4× | ~1.8× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | 文本 | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | 文本 | 4.5× | 5.9× | 2.8× |
@@ -112,6 +120,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | 文本、图片 | 4.4× | 1.1× | 1.5× |
 | [JADE](https://huggingface.co/theunnecessarythings/JADE) | 文本 | 2.0× | 9.2× | 1.7× |
 | [JDI-Decision](https://huggingface.co/JoyIndustrial/JDI-Decision-V1) | 文本、图像 | 1.3× | 2.8× | 1.3× |
+| [Jeff 1.1](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae), [Jeff 1.0](https://huggingface.co/collections/jgeuter/jeff-10-6aca9c156b97a2fd63a73422) | 文本 | ~2.1× | ~3.0× | ~1.6× |
 | [Jeffan](https://huggingface.co/collections/tattrongvu/decision-model-6ad5c85a79bd246cc1c18c4a) | 文本 | 3.1× | 2.6× | 1.9× |
 | [JevAny](https://huggingface.co/collections/SimpleJev/jevany-adaptive-decision-systems-6abc8fd39266b1c17b11b4e6) | 文本、图片 | 1.5× | 5.8× | 1.2× |
 | [jiwo](https://huggingface.co/eljiwo/jiwo-4b) | 文本 | ~1.9× | ~5.9× | 1.8× |
@@ -156,7 +165,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 
 ## 许可证
 
-Apache-2.0。`flide/kernels/gdn.py` 中有一个内核改写自 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)（MIT）的两个内核，THIRD_PARTY_NOTICES 列出了它和 Flide 用到的其他代码。
+Apache-2.0。`flide/kernels/fla` 收录了 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)（MIT）的 Gated DeltaNet 内核，`flide/kernels/gdn.py` 中有一个内核改写自其中两个；THIRD_PARTY_NOTICES 列出了它们和 Flide 用到的其他代码。
 
 ## 引用
 

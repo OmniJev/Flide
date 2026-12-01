@@ -7,9 +7,16 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2610.42148"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-Paper-B31B1B?style=flat-square&logo=arxiv&logoColor=white"></a>
   <a href="https://pypi.org/project/flide/"><img alt="PyPI" src="https://img.shields.io/pypi/v/flide?style=flat-square&logo=pypi&logoColor=white&color=3A86FF"></a>
+  <a href="https://hub.docker.com/r/omnijev/flide"><img alt="Docker" src="https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED"></a>
   <a href="https://flide.org"><img alt="Website" src="https://img.shields.io/badge/Website-flide.org-00A890?style=flat-square&logo=googlechrome&logoColor=white"></a>
   <a href="https://docs.flide.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-latest-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white"></a>
   <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://docs.flide.org/install/"><img alt="NVIDIA" src="https://img.shields.io/badge/NVIDIA-CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#amd-gpus"><img alt="AMD" src="https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#macs"><img alt="Apple silicon" src="https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white"></a>
   <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.12%2B-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
 </p>
@@ -29,12 +36,13 @@
 
 ## 🔥 ニュース
 
-- 🍎 **2026-11-29** Flide 0.2.1 で Apple シリコンの [Mac](https://docs.flide.org/install/#macs) に MLX で対応しました。あわせて 1 つのモデルで複数の LoRA アダプターを扱えるようになり（`flide serve --lora`）、RTX GPU と A40 でのアテンションも速くなりました。vLLM と組み合わせるとき（`--vllm-kv`）、Qwen2.5 と Qwen3 は [vLLM の重み](https://docs.flide.org/serving/vllm/)をそのまま使うので、モデルは GPU に 1 つだけ載ります。
-- 🚀 **2026-11-27** Flide 0.2.0 で AMD Instinct GPU に対応し、MI210 1 枚で vLLM より最大 6.9 倍速く答えます。あわせて [Strands Decider v2](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611) に対応し、Qwen2.5、Qwen3、Gemma 4 も 8 ビットの重みで動くようになり、`flide serve --vllm-kv` は vLLM が動かすエージェントのキーとバリューから質問に答えます。
-- 💬 **2026-11-26** Flide 0.1.22 で [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) と [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) のチャットモデル、[kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b)、[kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b)、[Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B)、[clef-omni](https://huggingface.co/Cloudflare/clef-omni) のテキスト部分と、密な Qwen3.5 の `--quantize int8` に対応しました。
+- 🎧 **2026-12-01** Flide 0.2.2 で音声に対応し、LiquidAI の [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) と [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)、そして [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) のモデルが使えるようになりました。
+- 🍎 **2026-11-29** Flide 0.2.1 で Apple シリコンの [Mac](https://docs.flide.org/install/#macs) に MLX で対応しました。
+- 🚀 **2026-11-27** Flide 0.2.0 で AMD Instinct GPU に対応し、MI210 1 枚で vLLM より最大 6.9 倍速く答えます。
 
 <details><summary>過去のニュース</summary>
 
+- 💬 **2026-11-26** Flide 0.1.22 で [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) と [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) のチャットモデル、[kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b)、[kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b)、[Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B)、[clef-omni](https://huggingface.co/Cloudflare/clef-omni) のテキスト部分と、密な Qwen3.5 の `--quantize int8` に対応しました。
 - 🧩 **2026-11-24** Flide 0.1.21 で [kudhab](https://huggingface.co/plantwaterer/kudhab)、[joey-1](https://huggingface.co/baselabs/joey-1)、[KnowLine-4B-Gen5.5](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5)、小さいサイズの [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) モデルと `flide serve` のリクエスト上限に対応しました。
 - 🤖 **2026-11-23** Flide 0.1.20 で Gemma 4 のエージェントセッションに対応しました。
 - 🐳 **2026-11-22** Flide 0.1.19 で [Copernicus-31B](https://huggingface.co/Poindexter-Labs/Copernicus-31B)、[liquamen](https://huggingface.co/plantwaterer/liquamen)、[Logits-Sigma-1](https://huggingface.co/logitshq/Logits-Sigma-1)、[turion-jev-31b](https://huggingface.co/turion-ai/turion-jev-31b) に対応し、[d1-2B](https://huggingface.co/LiquidAI/d1-2B) が画像を読めるようになり、[Docker イメージ](https://hub.docker.com/r/omnijev/flide)も公開しました。
@@ -72,7 +80,7 @@ uv pip install flide
 docker pull omnijev/flide
 ```
 
-各モデルの使い方、画像、API、すべてのオプションは[ドキュメント](https://docs.flide.org)を参照してください。AMD GPU では先に ROCm 版の PyTorch を入れてください。手順は [AMD GPUs](https://docs.flide.org/install/#amd-gpus) にあります。Mac では Qwen3.5 の dense モデルとそれをもとにした意思決定モデルが動きます。詳しくは [Macs](https://docs.flide.org/install/#macs) にあります。
+各モデルの使い方、画像、API、すべてのオプションは[ドキュメント](https://docs.flide.org)を参照してください。AMD GPU では先に ROCm 版の PyTorch を入れてください。手順は [AMD GPUs](https://docs.flide.org/install/#amd-gpus) にあります。Mac では Qwen3.5 の dense モデル、それをもとにした意思決定モデル、そして d1-2B と d1-3B が動きます。詳しくは [Macs](https://docs.flide.org/install/#macs) にあります。
 
 ## 例
 
@@ -101,7 +109,7 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | テキスト | ~4.1× | ~8.6× | 1.1× |
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | テキスト、画像 | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | テキスト | 1.4× | 2.0× | 1.4× |
-| [d1](https://huggingface.co/LiquidAI/d1-3B) | テキスト、画像 | ~1.6× | ~1.3× | ~1.1× |
+| [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | テキスト、画像、音声 | ~1.8× | ~1.3× | ~1.2× |
 | [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | テキスト、画像 | ~5.1× | ~2.4× | ~1.8× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | テキスト | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | テキスト | 4.5× | 5.9× | 2.8× |
@@ -112,6 +120,7 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | テキスト、画像 | 4.4× | 1.1× | 1.5× |
 | [JADE](https://huggingface.co/theunnecessarythings/JADE) | テキスト | 2.0× | 9.2× | 1.7× |
 | [JDI-Decision](https://huggingface.co/JoyIndustrial/JDI-Decision-V1) | テキスト、画像 | 1.3× | 2.8× | 1.3× |
+| [Jeff 1.1](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae), [Jeff 1.0](https://huggingface.co/collections/jgeuter/jeff-10-6aca9c156b97a2fd63a73422) | テキスト | ~2.1× | ~3.0× | ~1.6× |
 | [Jeffan](https://huggingface.co/collections/tattrongvu/decision-model-6ad5c85a79bd246cc1c18c4a) | テキスト | 3.1× | 2.6× | 1.9× |
 | [JevAny](https://huggingface.co/collections/SimpleJev/jevany-adaptive-decision-systems-6abc8fd39266b1c17b11b4e6) | テキスト、画像 | 1.5× | 5.8× | 1.2× |
 | [jiwo](https://huggingface.co/eljiwo/jiwo-4b) | テキスト | ~1.9× | ~5.9× | 1.8× |
@@ -156,7 +165,7 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 
 ## ライセンス
 
-Apache-2.0。`flide/kernels/gdn.py` には [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)（MIT）の 2 つのカーネルから派生したカーネルが含まれます。THIRD_PARTY_NOTICES に、それと Flide が利用しているほかのコードを記載しています。
+Apache-2.0。`flide/kernels/fla` には [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)（MIT）の Gated DeltaNet カーネルが、`flide/kernels/gdn.py` にはそのうち 2 つから派生したカーネルが含まれます。THIRD_PARTY_NOTICES に、これらと Flide が利用しているほかのコードを記載しています。
 
 ## 引用
 

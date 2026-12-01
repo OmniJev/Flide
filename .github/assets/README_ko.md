@@ -7,9 +7,16 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2610.42148"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-Paper-B31B1B?style=flat-square&logo=arxiv&logoColor=white"></a>
   <a href="https://pypi.org/project/flide/"><img alt="PyPI" src="https://img.shields.io/pypi/v/flide?style=flat-square&logo=pypi&logoColor=white&color=3A86FF"></a>
+  <a href="https://hub.docker.com/r/omnijev/flide"><img alt="Docker" src="https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED"></a>
   <a href="https://flide.org"><img alt="Website" src="https://img.shields.io/badge/Website-flide.org-00A890?style=flat-square&logo=googlechrome&logoColor=white"></a>
   <a href="https://docs.flide.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-latest-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white"></a>
   <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://docs.flide.org/install/"><img alt="NVIDIA" src="https://img.shields.io/badge/NVIDIA-CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#amd-gpus"><img alt="AMD" src="https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#macs"><img alt="Apple silicon" src="https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white"></a>
   <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.12%2B-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
 </p>
@@ -29,12 +36,13 @@
 
 ## 🔥 뉴스
 
-- 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다. 또한 한 모델에서 여러 LoRA 어댑터를 서빙하고(`flide serve --lora`), RTX GPU와 A40에서 어텐션이 더 빨라졌습니다. vLLM과 함께 쓸 때(`--vllm-kv`) Qwen2.5와 Qwen3는 [vLLM의 가중치](https://docs.flide.org/serving/vllm/)를 그대로 써서, 모델이 GPU에 한 번만 올라갑니다.
-- 🚀 **2026-11-27** Flide 0.2.0에서 AMD Instinct GPU를 지원하며, MI210 한 장에서 vLLM보다 최대 6.9배 빠르게 답합니다. 또한 [Strands Decider v2](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611)를 추가하고 Qwen2.5, Qwen3, Gemma 4도 8비트 가중치로 실행되며, `flide serve --vllm-kv`는 vLLM이 서빙하는 에이전트의 키와 값으로 질문에 답합니다.
-- 💬 **2026-11-26** Flide 0.1.22에 [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e)와 [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) 채팅 모델, [kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b), [kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b), [Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B), [clef-omni](https://huggingface.co/Cloudflare/clef-omni)의 텍스트 부분과 밀집 Qwen3.5의 `--quantize int8`를 추가했습니다.
+- 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
+- 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다.
+- 🚀 **2026-11-27** Flide 0.2.0에서 AMD Instinct GPU를 지원하며, MI210 한 장에서 vLLM보다 최대 6.9배 빠르게 답합니다.
 
 <details><summary>이전 뉴스</summary>
 
+- 💬 **2026-11-26** Flide 0.1.22에 [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e)와 [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) 채팅 모델, [kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b), [kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b), [Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B), [clef-omni](https://huggingface.co/Cloudflare/clef-omni)의 텍스트 부분과 밀집 Qwen3.5의 `--quantize int8`를 추가했습니다.
 - 🧩 **2026-11-24** Flide 0.1.21에 [kudhab](https://huggingface.co/plantwaterer/kudhab), [joey-1](https://huggingface.co/baselabs/joey-1), [KnowLine-4B-Gen5.5](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5), 작은 크기의 [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) 모델과 `flide serve` 요청 한도를 추가했습니다.
 - 🤖 **2026-11-23** Flide 0.1.20에 Gemma 4 에이전트 세션을 추가했습니다.
 - 🐳 **2026-11-22** Flide 0.1.19에 [Copernicus-31B](https://huggingface.co/Poindexter-Labs/Copernicus-31B), [liquamen](https://huggingface.co/plantwaterer/liquamen), [Logits-Sigma-1](https://huggingface.co/logitshq/Logits-Sigma-1), [turion-jev-31b](https://huggingface.co/turion-ai/turion-jev-31b)를 추가하고, [d1-2B](https://huggingface.co/LiquidAI/d1-2B)가 이미지를 읽을 수 있게 되었으며, [Docker 이미지](https://hub.docker.com/r/omnijev/flide)도 제공합니다.
@@ -72,7 +80,7 @@ uv pip install flide
 docker pull omnijev/flide
 ```
 
-모든 모델, 이미지, API, 전체 옵션은 [문서](https://docs.flide.org)를 참고하세요. AMD GPU에서는 ROCm용 PyTorch를 먼저 설치하세요. 방법은 [AMD GPUs](https://docs.flide.org/install/#amd-gpus)에 있습니다. Mac에서는 Qwen3.5 dense 모델과 이를 바탕으로 한 의사결정 모델이 실행됩니다. 자세한 내용은 [Macs](https://docs.flide.org/install/#macs)에 있습니다.
+모든 모델, 이미지, API, 전체 옵션은 [문서](https://docs.flide.org)를 참고하세요. AMD GPU에서는 ROCm용 PyTorch를 먼저 설치하세요. 방법은 [AMD GPUs](https://docs.flide.org/install/#amd-gpus)에 있습니다. Mac에서는 Qwen3.5 dense 모델, 이를 바탕으로 한 의사결정 모델, 그리고 d1-2B와 d1-3B가 실행됩니다. 자세한 내용은 [Macs](https://docs.flide.org/install/#macs)에 있습니다.
 
 ## 예시
 
@@ -101,7 +109,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | 텍스트 | ~4.1× | ~8.6× | 1.1× |
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | 텍스트, 이미지 | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | 텍스트 | 1.4× | 2.0× | 1.4× |
-| [d1](https://huggingface.co/LiquidAI/d1-3B) | 텍스트, 이미지 | ~1.6× | ~1.3× | ~1.1× |
+| [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | 텍스트, 이미지, 오디오 | ~1.8× | ~1.3× | ~1.2× |
 | [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | 텍스트, 이미지 | ~5.1× | ~2.4× | ~1.8× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | 텍스트 | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | 텍스트 | 4.5× | 5.9× | 2.8× |
@@ -112,6 +120,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | 텍스트, 이미지 | 4.4× | 1.1× | 1.5× |
 | [JADE](https://huggingface.co/theunnecessarythings/JADE) | 텍스트 | 2.0× | 9.2× | 1.7× |
 | [JDI-Decision](https://huggingface.co/JoyIndustrial/JDI-Decision-V1) | 텍스트, 이미지 | 1.3× | 2.8× | 1.3× |
+| [Jeff 1.1](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae), [Jeff 1.0](https://huggingface.co/collections/jgeuter/jeff-10-6aca9c156b97a2fd63a73422) | 텍스트 | ~2.1× | ~3.0× | ~1.6× |
 | [Jeffan](https://huggingface.co/collections/tattrongvu/decision-model-6ad5c85a79bd246cc1c18c4a) | 텍스트 | 3.1× | 2.6× | 1.9× |
 | [JevAny](https://huggingface.co/collections/SimpleJev/jevany-adaptive-decision-systems-6abc8fd39266b1c17b11b4e6) | 텍스트, 이미지 | 1.5× | 5.8× | 1.2× |
 | [jiwo](https://huggingface.co/eljiwo/jiwo-4b) | 텍스트 | ~1.9× | ~5.9× | 1.8× |
@@ -156,7 +165,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 
 ## 라이선스
 
-Apache-2.0. `flide/kernels/gdn.py`에는 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)(MIT)의 커널 두 개에서 파생한 커널이 들어 있습니다. THIRD_PARTY_NOTICES에 이 커널과 Flide가 사용하는 다른 코드를 정리해 두었습니다.
+Apache-2.0. `flide/kernels/fla`에는 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)(MIT)의 Gated DeltaNet 커널이, `flide/kernels/gdn.py`에는 그중 두 개에서 파생한 커널이 들어 있습니다. THIRD_PARTY_NOTICES에 이 커널들과 Flide가 사용하는 다른 코드를 정리해 두었습니다.
 
 ## 인용
 

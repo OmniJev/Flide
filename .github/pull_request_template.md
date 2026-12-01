@@ -2,10 +2,6 @@
 
 <!-- One change. What it does and why it is needed. -->
 
-## Issue
-
-<!-- Link the issue. Required for a new model family, an engine change or a dependency change. -->
-
 ## How it was tested
 
 <!-- Commands, GPU, and the numbers you got. -->

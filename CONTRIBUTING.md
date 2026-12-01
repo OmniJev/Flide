@@ -6,16 +6,6 @@ Thank you for helping. Please read this page before you open a pull request.
 
 Accepted pull requests are merged by the maintainers and shipped in the next release.
 
-## Open an issue first
-
-Open an issue and wait for a maintainer to agree before you write code for any of these:
-
-- a new model family
-- a change to the engine, which is everything under `flide/` (model plugins live in `plugins/`)
-- a new dependency, or a wider version range of an existing one
-
-A bug fix with a test can go straight to a pull request.
-
 ## What a pull request needs
 
 - One change per pull request.

@@ -7,9 +7,16 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2610.42148"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-Paper-B31B1B?style=flat-square&logo=arxiv&logoColor=white"></a>
   <a href="https://pypi.org/project/flide/"><img alt="PyPI" src="https://img.shields.io/pypi/v/flide?style=flat-square&logo=pypi&logoColor=white&color=3A86FF"></a>
+  <a href="https://hub.docker.com/r/omnijev/flide"><img alt="Docker" src="https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED"></a>
   <a href="https://flide.org"><img alt="Website" src="https://img.shields.io/badge/Website-flide.org-00A890?style=flat-square&logo=googlechrome&logoColor=white"></a>
   <a href="https://docs.flide.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-latest-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://docs.flide.org/install/"><img alt="NVIDIA" src="https://img.shields.io/badge/NVIDIA-CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#amd-gpus"><img alt="AMD" src="https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white"></a>
+  <a href="https://docs.flide.org/install/#macs"><img alt="Apple silicon" src="https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white"></a>
   <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.12%2B-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
 </p>
@@ -29,12 +36,13 @@
 
 ## 🔥 News
 
-- 🍎 **2026-11-29** We added [Macs with Apple silicon](https://docs.flide.org/install/#macs) in Flide 0.2.1, through MLX, along with several LoRA adapters on one model (`flide serve --lora`) and faster attention on RTX GPUs and the A40. With `--vllm-kv`, Qwen2.5 and Qwen3 run on [vLLM's copy of the weights](https://docs.flide.org/serving/vllm/), so the model sits on the GPU once.
-- 🚀 **2026-11-27** We added AMD Instinct GPUs in Flide 0.2.0, where Flide answers up to 6.9 times as fast as vLLM on one MI210, along with [Strands Decider v2](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611) and 8-bit weights for Qwen2.5, Qwen3 and Gemma 4, and `flide serve --vllm-kv` answers questions from the keys and values of an agent that vLLM serves.
-- 💬 **2026-11-26** We added [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) and [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) chat models, [kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b), [kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b), [Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) and the text side of [clef-omni](https://huggingface.co/Cloudflare/clef-omni) in Flide 0.1.22, and `--quantize int8` for dense Qwen3.5.
+- 🎧 **2026-12-01** We added audio in Flide 0.2.2 with LiquidAI's [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) and [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), and the [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) models.
+- 🍎 **2026-11-29** We added [Macs with Apple silicon](https://docs.flide.org/install/#macs) in Flide 0.2.1, through MLX.
+- 🚀 **2026-11-27** We added AMD Instinct GPUs in Flide 0.2.0, where Flide answers up to 6.9 times as fast as vLLM on one MI210.
 
 <details><summary>Earlier news</summary>
 
+- 💬 **2026-11-26** We added [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) and [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) chat models, [kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b), [kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b), [Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) and the text side of [clef-omni](https://huggingface.co/Cloudflare/clef-omni) in Flide 0.1.22, and `--quantize int8` for dense Qwen3.5.
 - 🧩 **2026-11-24** We added [kudhab](https://huggingface.co/plantwaterer/kudhab), [joey-1](https://huggingface.co/baselabs/joey-1), [KnowLine-4B-Gen5.5](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5) and the small [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) models, and request limits for `flide serve` in Flide 0.1.21.
 - 🤖 **2026-11-23** We added Gemma 4 agent sessions in Flide 0.1.20.
 - 🐳 **2026-11-22** We added [Copernicus-31B](https://huggingface.co/Poindexter-Labs/Copernicus-31B), [liquamen](https://huggingface.co/plantwaterer/liquamen), [Logits-Sigma-1](https://huggingface.co/logitshq/Logits-Sigma-1) and [turion-jev-31b](https://huggingface.co/turion-ai/turion-jev-31b) in Flide 0.1.19, [d1-2B](https://huggingface.co/LiquidAI/d1-2B) now reads images, and Flide comes as a [Docker image](https://hub.docker.com/r/omnijev/flide).
@@ -72,7 +80,7 @@ uv pip install flide
 docker pull omnijev/flide
 ```
 
-See the [docs](https://docs.flide.org) for every model, images, the API and all options. On an AMD GPU, install the ROCm build of PyTorch first, as [AMD GPUs](https://docs.flide.org/install/#amd-gpus) shows. On a Mac, Flide runs Qwen3.5 dense models and the decision models built on them, as [Macs](https://docs.flide.org/install/#macs) shows.
+See the [docs](https://docs.flide.org) for every model, images, the API and all options. On an AMD GPU, install the ROCm build of PyTorch first, as [AMD GPUs](https://docs.flide.org/install/#amd-gpus) shows. On a Mac, Flide runs Qwen3.5 dense models, the decision models built on them, and d1-2B and d1-3B, as [Macs](https://docs.flide.org/install/#macs) shows.
 
 ## Example
 
@@ -101,7 +109,7 @@ The last three columns say how much faster Flide answers one request than the en
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | text | ~4.1× | ~8.6× | 1.1× |
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | text, images | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | text | 1.4× | 2.0× | 1.4× |
-| [d1](https://huggingface.co/LiquidAI/d1-3B) | text, images | ~1.6× | ~1.3× | ~1.1× |
+| [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | text, images, audio | ~1.8× | ~1.3× | ~1.2× |
 | [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | text, images | ~5.1× | ~2.4× | ~1.8× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | text | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | text | 4.5× | 5.9× | 2.8× |
@@ -112,6 +120,7 @@ The last three columns say how much faster Flide answers one request than the en
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | text, images | 4.4× | 1.1× | 1.5× |
 | [JADE](https://huggingface.co/theunnecessarythings/JADE) | text | 2.0× | 9.2× | 1.7× |
 | [JDI-Decision](https://huggingface.co/JoyIndustrial/JDI-Decision-V1) | text, images | 1.3× | 2.8× | 1.3× |
+| [Jeff 1.1](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae), [Jeff 1.0](https://huggingface.co/collections/jgeuter/jeff-10-6aca9c156b97a2fd63a73422) | text | ~2.1× | ~3.0× | ~1.6× |
 | [Jeffan](https://huggingface.co/collections/tattrongvu/decision-model-6ad5c85a79bd246cc1c18c4a) | text | 3.1× | 2.6× | 1.9× |
 | [JevAny](https://huggingface.co/collections/SimpleJev/jevany-adaptive-decision-systems-6abc8fd39266b1c17b11b4e6) | text, images | 1.5× | 5.8× | 1.2× |
 | [jiwo](https://huggingface.co/eljiwo/jiwo-4b) | text | ~1.9× | ~5.9× | 1.8× |
@@ -156,9 +165,9 @@ The last three columns say how much faster Flide answers one request than the en
 
 ## License
 
-Apache-2.0. `flide/kernels/gdn.py` holds a kernel derived from two kernels of
-[flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (MIT); THIRD_PARTY_NOTICES lists it with
-the other code Flide builds on.
+Apache-2.0. `flide/kernels/fla` holds the Gated DeltaNet kernels of
+[flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (MIT), and `flide/kernels/gdn.py` a
+kernel derived from two of them; THIRD_PARTY_NOTICES lists them with the other code Flide builds on.
 
 ## Citation
 

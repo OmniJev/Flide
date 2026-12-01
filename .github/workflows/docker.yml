@@ -8,12 +8,17 @@ on:
       ref:
         description: "the tag whose code goes into the image (default: the commit this runs on)"
         required: false
+      images:
+        description: "build and push the images (false: only the overview on Docker Hub)"
+        type: boolean
+        default: true
 
 env:
   IMAGE: omnijev/flide
 
 jobs:
   image:
+    if: github.event_name == 'release' || inputs.images
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -73,6 +78,7 @@ jobs:
 
   overview:   # the repository's overview on Docker Hub, from .github/dockerhub.md of the code in the image
     needs: image
+    if: always() && (needs.image.result == 'success' || needs.image.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
