@@ -6,7 +6,7 @@ import torch
 
 from flide import settings
 from flide.runtime.engine import Engine
-from flide.runtime.ranges import runs
+from flide.ranges import runs
 
 
 def test_runs_handles_both_batch_invariant_modes():

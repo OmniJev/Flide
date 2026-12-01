@@ -13,6 +13,7 @@ from .. import backbones, formats, settings
 from ..formats.base import FINAL, Plan, check_limits, rooted as _rooted
 from ..formats.checkpoint import FileConfig, model_config, resolve_model
 from ..backbones.pack import pack
+from .env import async_copies, copies_done, empty_cache, synchronize
 from .schedule import schedule
 
 log = logging.getLogger("flide.engine")
@@ -171,6 +172,15 @@ def refuse_invariant_quantized(batch_invariant: bool, backbone_options: dict | N
             "round. Drop one of the two.")
 
 
+def _group_paths(paths: list, groups: list, n: int) -> list:
+    """Each original plan's path: its merged group's (merge.group)."""
+    out = [None] * n
+    for slot, (_, parts) in enumerate(groups):
+        for i, _ in parts:
+            out[i] = paths[slot]
+    return out
+
+
 def _holding(switch: bool = True):
     """With several LoRA adapters on one backbone (serve --lora), the engine's work is queued holding the slots' lock,
     with this engine's adapter in the slots (`switch`), so no other adapter's copy lands between its kernels."""
@@ -206,16 +216,16 @@ class Engine:
                 return MlxEngine(*args, **kwargs)
         return super().__new__(cls)
 
-    def __init__(self, model: str, format: str | None = None, device: str | None = None, dtype: str = "bfloat16",
+    def __init__(self, model: str, format: str | None = None, device: str | None = None, dtype: str | None = None,
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share: "Engine | None" = None, adapter: str | None = None, **format_options):
         """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`).
         `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
         a lora.Union of LoRA adapters to serve beside this checkpoint (serve --lora); this engine runs the base model.
-        `share`: run on that engine's backbone as its adapter named `adapter`."""
+        `share`: run on that engine's backbone as its adapter named `adapter`. `dtype`: None is the family's
+        (Format.dtype), else bfloat16."""
         device = device or "cuda:0"
-        dtype = dtype or "bfloat16"   # None too, as env.default_dtype gives a GPU
         refuse_invariant_quantized(batch_invariant, backbone_options)
         if batch_invariant:
             settings.batch_invariant = True
@@ -246,6 +256,7 @@ class Engine:
         self.model_dir = resolve_model(model)
         config = model_config(self.model_dir)
         family = formats.detect(self.model_dir, config, format)
+        dtype = dtype or family.dtype or "bfloat16"
         run_dir = family.run_dir(self.model_dir)
         if run_dir != self.model_dir:   # laid out by the family: its config may be another file
             self.model_dir, config = run_dir, model_config(run_dir)
@@ -301,6 +312,10 @@ class Engine:
         auto = session_cache_gb == "auto"   # sized from the memory left once the model is up and warm
         if (auto or session_cache_gb > 0) and not getattr(self.backbone, "session_states", True):
             log.info("%s keeps no session states yet: the session cache is off", config.model_type)
+            auto, session_cache_gb = False, 0.0
+        if (auto or session_cache_gb > 0) and needs != "causal":   # _session_ok refuses every such plan
+            log.info("the %s family reads its prefix both ways (attention %r), so a saved state cannot resume it: the "
+                     "session cache is off", family.name, needs)
             auto, session_cache_gb = False, 0.0
         if auto or session_cache_gb > 0:
             from .session import SessionCache
@@ -446,8 +461,7 @@ class Engine:
             pass
         finally:
             self.sessions = saved
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        synchronize(self.backbone.device)
         log.info("packed path warmed up in %.1fs", time.perf_counter() - t0)
 
     def _warm_budget(self, tok) -> None:
@@ -466,8 +480,7 @@ class Engine:
                 if self._budget_given or self.budget <= 4096:
                     raise
             gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            empty_cache(self.backbone.device)
             self.budget //= 2
             log.info("budget %d tokens per micro-batch: a larger one does not fit beside the model, its graphs and the "
                      "session cache (--budget sets it)", self.budget)
@@ -547,11 +560,7 @@ class Engine:
                 h = hidden[g.layer][g.start: g.end]
                 y = self.heads[g.head](h) if g.head is not None else h
                 ys.append(self._host(y, g.head))
-            done_ev = None
-            if self.backbone.device.type == "cuda":
-                done_ev = torch.cuda.Event()
-                done_ev.record()
-            return mb, batch.groups, ys, done_ev
+            return mb, batch.groups, ys, copies_done(self.backbone.device)
 
         def collect(item):
             mb, groups, ys, done_ev = item
@@ -575,8 +584,7 @@ class Engine:
             t0 = time.perf_counter()
             for mb in batches[len(batches) // 2: len(batches) // 2 + warmup]:
                 collect(launch(mb))
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+            synchronize(self.backbone.device)
             if log_fn:
                 log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
         t_start = time.perf_counter()
@@ -596,8 +604,7 @@ class Engine:
             collect(pending)
         if self.sessions is not None:
             self.sessions.pinned.clear()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        synchronize(self.backbone.device)
         stats = {"tokens": tokens, "micro_batches": len(batches), "forward_s": time.perf_counter() - t_start}
         return outputs, stats
 
@@ -605,8 +612,9 @@ class Engine:
         return head is not None and getattr(self.heads[head], "on_device", False)
 
     def _host(self, y, head):
-        """Head outputs copied to the host without waiting, or left on the device for a head with `on_device`."""
-        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=self.backbone.device.type == "cuda")
+        """Head outputs copied to the host, or left on the device for a head with `on_device` (env.async_copies: on CUDA
+        the copy does not wait, and env.copies_done marks its end)."""
+        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=async_copies(self.backbone.device))
 
     @staticmethod
     def _spots(plan: Plan):
@@ -918,10 +926,10 @@ class Engine:
         that head, the rest is text)."""
         if plan.prefix:
             return self.backbone.vision_positions(plan.prefix, plan.vision)
-        types = plan.vision.get("mm_token_type_ids")
         pos, off = [], []
-        for s in plan.suffixes:
-            v = plan.vision
+        for b, s in enumerate(plan.suffixes):
+            v = plan.vision[b] if isinstance(plan.vision, list) else plan.vision   # "set": a list, one per sequence
+            types = None if v is None else v.get("mm_token_type_ids")
             if types is not None:
                 head = types.reshape(1, -1)
                 v = dict(v, mm_token_type_ids=head.new_zeros(1, len(s)))
@@ -1124,10 +1132,20 @@ class Engine:
     def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
         """The first half of `forward`: the round's graphs are queued on the GPU and their head outputs start coming
         back to the host, without waiting (plans that do not fit the graphs are computed here, packed). The online
-        batcher queues the next round before collecting this one, so the GPU does not wait for the host."""
+        batcher queues the next round before collecting this one, so the GPU does not wait for the host. In "batch",
+        plans of the round with the same prefix run as one plan of all their branches (merge.py), the prefix once, and
+        `forward_collect` hands each its own branches back (the same bits under the batch-invariant products, rounding
+        otherwise, as any batching). With the session cache on, the cache shares them instead (`_merge_groups`)."""
         import torch
 
         self._lend(plans)
+        merged = None
+        if mode == "batch" and self.sessions is None and sum(p is not None for p in plans) > 1:
+            from .merge import group
+
+            groups = self._worth_merging(group(plans), plans)
+            if any(len(parts) > 1 for _, parts in groups):
+                merged, plans = (groups, len(plans)), [g for g, _ in groups]
         plans = [_rooted(p) for p in plans]
         outs: list[Any] = [None] * len(plans)
         paths = ["packed"] * len(plans)
@@ -1152,31 +1170,56 @@ class Engine:
                     ys[i] = y
             if ys:
                 copies = {i: self._host(y, plans[i].branch_reads(0)[0].head) for i, y in ys.items()}
-                done = torch.cuda.Event() if torch.cuda.is_available() else None
-                if done is not None:
-                    done.record()
-                copies = (copies, done, {i: self._counts(plans[i]) for i in ys})
+                copies = (copies, copies_done(self.backbone.device), {i: self._counts(plans[i]) for i in ys})
                 for i in ys:
                     paths[i] = "graph"
         if rest and mode == "alone":
             for i in rest:
                 outs[i] = self.run_plans([plans[i]])[0][0]
         elif rest:
+            before = self._inside_counts()
             packed, _ = self.run_plans([plans[i] for i in rest])
+            path = self._inside_path(before)
             for i, br in zip(rest, packed):
                 outs[i] = br
-        return outs, paths, copies
+                paths[i] = path
+        return outs, paths, copies, merged
+
+    def _worth_merging(self, groups: list, plans: list) -> list:
+        """merge.group's groups with those left apart whose merged plan the flat graphs would not take while each of
+        its plans would: a short shared prefix saves less than the graphs do (with no graphs, merging always saves)."""
+        graphs = getattr(self.backbone, "request_graphs", lambda: None)()
+        if graphs is None or not hasattr(graphs, "run_flat"):
+            return groups
+
+        def flat(p) -> bool:
+            item = self._flat_item(_rooted(p), graphs)
+            return item is not None and graphs.flat_shape([item]) is not None
+
+        out = []
+        for g, parts in groups:
+            if len(parts) > 1 and not flat(g) and all(flat(plans[i]) for i, _ in parts):
+                out.extend((plans[i], [(i, n)]) for i, n in parts)
+            else:
+                out.append((g, parts))
+        return out
 
     @_holding(switch=False)
     def forward_collect(self, launched) -> tuple[list, list[str]]:
         """The second half of `forward`: wait for the round's head outputs and lay them out per branch and read."""
-        outs, paths, copies = launched
+        outs, paths, copies, merged = launched
         if copies is not None:
             host, done, counts = copies
             if done is not None:
                 done.synchronize()
             for i, y in host.items():
                 outs[i] = _split(y.tolist(), counts[i])
+        if merged is not None:   # each plan of a merged group its own branches and its group's path
+            from .merge import split
+
+            groups, n = merged
+            outs = split(outs, groups, n)
+            paths = _group_paths(paths, groups, n)
         return outs, paths
 
     def _run_one(self, plan):
@@ -1187,8 +1230,22 @@ class Engine:
             return outs[0], paths[0]
         branches = self._graph_outputs(plan)
         if branches is None:
-            return self.run_plans([plan])[0][0], "packed"
+            before = self._inside_counts()
+            out = self.run_plans([plan])[0][0]
+            return out, self._inside_path(before)
         return branches, "graph"
+
+    def _inside_counts(self):
+        """The micro-batches a backbone that replays graphs inside its own forward has run each way, or None."""
+        counts = getattr(self.backbone, "forward_counts", None)
+        return dict(counts) if counts is not None else None
+
+    def _inside_path(self, before) -> str:
+        """"graph" when every micro-batch since `before` (`_inside_counts`) came from the backbone's graphs."""
+        now = self._inside_counts()
+        if before is not None and now["packed"] == before["packed"] and now["graph"] > before["graph"]:
+            return "graph"
+        return "packed"
 
     def decide(self, request, **options):
         """Answer one request (a SystemOneRequest): (the response, the server's record of it). The record's `path` is

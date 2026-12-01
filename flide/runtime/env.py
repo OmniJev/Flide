@@ -165,13 +165,14 @@ def default_device() -> str:
     return "mlx" if sys.platform == "darwin" and platform.machine() == "arm64" else "cuda:0"
 
 
-def default_dtype(device: str, quantize: str | None = None) -> str:
-    """The dtype a model runs in when none is named: bfloat16 on a GPU, on a Mac the MLX engine's (apple.default_dtype)."""
+def default_dtype(device: str, quantize: str | None = None) -> str | None:
+    """The dtype a model runs in when none is named: on a Mac the MLX engine's (apple.default_dtype); on a GPU None, which
+    the Engine reads as the family's (Format.dtype), else bfloat16."""
     if device == "mlx":
         from .. import apple
 
         return apple.default_dtype(quantize)
-    return "bfloat16"
+    return None
 
 
 def check_device(device: str) -> None:
@@ -182,6 +183,54 @@ def check_device(device: str) -> None:
         from .. import apple
 
         apple.check()
+
+
+def accelerator(device):
+    """The torch module of a device's accelerator: torch.cuda on a GPU, or the module a backbone plugin registers for its
+    device type; None on the CPU or for a type with none."""
+    import torch
+
+    kind = torch.device(device).type
+    if kind == "cpu":
+        return None
+    try:
+        return torch.get_device_module(kind)
+    except (RuntimeError, AttributeError, ValueError):
+        return None
+
+
+def synchronize(device) -> None:
+    """Wait for the work queued on the device's accelerator (on CUDA, the current device, as torch.cuda.synchronize())."""
+    m = accelerator(device)
+    if m is not None and hasattr(m, "synchronize"):
+        m.synchronize()
+
+
+def empty_cache(device) -> None:
+    """Return the accelerator's cached free blocks, where it keeps any."""
+    m = accelerator(device)
+    if m is not None and hasattr(m, "empty_cache"):
+        m.empty_cache()
+
+
+def async_copies(device) -> bool:
+    """Whether a copy from the device to the host may return before it is done, an event recorded after it marking
+    the end (CUDA); on any other device the copy is done when it returns."""
+    import torch
+
+    return torch.device(device).type == "cuda"
+
+
+def copies_done(device):
+    """An event recorded after the copies queued so far, to wait on before the host reads them; None where copies are
+    done when they return."""
+    if not async_copies(device):
+        return None
+    import torch
+
+    done = torch.cuda.Event()
+    done.record()
+    return done
 
 
 def check_platform() -> None:

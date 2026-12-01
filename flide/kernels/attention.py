@@ -409,7 +409,7 @@ def _groups_ref(lo1, hi1, lo2, hi2):
     return torch.where(lo1 < hi1, 2 * lo1.long() + (lo2 < hi2).long(), -1)
 
 
-from ..runtime.ranges import runs  # noqa: E402, F401
+from ..ranges import runs  # noqa: E402,F401  (host side, Triton-free; the backbones read it here)
 
 
 def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,

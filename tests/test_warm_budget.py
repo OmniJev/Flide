@@ -4,6 +4,7 @@ move, without a GPU.
     python tests/test_warm_budget.py
 """
 import sys
+import types
 from pathlib import Path
 
 import torch
@@ -16,6 +17,7 @@ from flide.runtime.engine import Engine  # noqa: E402
 def engine(budget, given, fits):
     e = Engine.__new__(Engine)
     e.budget, e._budget_given = budget, given
+    e.backbone = types.SimpleNamespace(device=torch.device("cpu"))
     e.ran = []
 
     def run_plans(plans, budget=None):

@@ -105,7 +105,7 @@ class PackedBatch:
     marks: dict = field(default_factory=dict)    # job -> marks; the forward fills `saved`
     saved: dict = field(default_factory=dict)    # job -> {"states": {pos: {...}}, "kv": {layer: (K, V)}}
     jobs: list = field(default_factory=list)  # the jobs packed (tensor parallel ranks pack them again)
-    attn_runs: int = 0   # runs of consecutive queries of one group (kernels.attention.runs), for the attention tiles
+    attn_runs: int = 0   # runs of consecutive queries of one group (ranges.runs), for the attention tiles
 
     @property
     def n_tokens(self) -> int:
@@ -120,7 +120,7 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
     import numpy as np
     import torch
 
-    from ..runtime.ranges import runs
+    from ..ranges import runs
 
     bounds = []
     for j, job in enumerate(jobs):
