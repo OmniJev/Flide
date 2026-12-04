@@ -25,6 +25,11 @@ from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm
 
 
+def _eps(norm) -> float:
+    """A Gemma 4 RMSNorm's epsilon: `eps` up to transformers 5.25, `variance_epsilon` from 5.26."""
+    return norm.eps if hasattr(norm, "eps") else norm.variance_epsilon
+
+
 def _geglu(a, b):
     return pw.geglu(a, b)
 
@@ -133,7 +138,7 @@ class FusedDecoder:
         T, n = ids.shape[0], ids.shape[-1]
         norm = lm.per_layer_projection_norm
         p = mm(emb, lm.per_layer_model_projection.weight) * lm.per_layer_model_projection_scale
-        p = pw.rms_norm(p.view(-1, n), norm.weight, norm.eps, offset=False).view(T, -1, n)
+        p = pw.rms_norm(p.view(-1, n), norm.weight, _eps(norm), offset=False).view(T, -1, n)
         return (p + ids) * lm.per_layer_input_scale
 
     def __call__(self, emb, llm, pos, masks, top: int | None = None, reads: dict | None = None, rows=None):
@@ -153,7 +158,7 @@ class FusedDecoder:
         dt = self.dtype if self.float32_residual else None   # the products' inputs, rounded once from the stream
         if reads and 0 in reads:
             out[0] = emb[reads[0]]
-        x = pw.rms_norm(h, layers[0].input_layernorm.weight, layers[0].input_layernorm.eps, offset=False, dtype=dt)
+        x = pw.rms_norm(h, layers[0].input_layernorm.weight, _eps(layers[0].input_layernorm), offset=False, dtype=dt)
         shared: dict[str, tuple] = {}
         for i in range(top):
             layer, w = layers[i], self.w[i]
@@ -166,19 +171,19 @@ class FusedDecoder:
                 Tq = rows.shape[0]
                 q = pw.gemma_norm_rope(rmm(x.index_select(0, rows), w["qkv"][: nh * hd]).view(Tq, nh, hd),
                                        cos.index_select(0, rows), sin.index_select(0, rows), a.q_norm.weight,
-                                       a.q_norm.eps)
+                                       _eps(a.q_norm))
                 kv, c0 = None if a.is_kv_shared_layer else mm(x, w["qkv"][nh * hd:]), 0
             else:
                 Tq = T
                 kv, c0 = mm(x, w["qkv"]), nh * hd
-                q = pw.gemma_norm_rope(kv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_norm.weight, a.q_norm.eps)
+                q = pw.gemma_norm_rope(kv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_norm.weight, _eps(a.q_norm))
             if a.is_kv_shared_layer:
                 k, v = shared[a.layer_type]
             else:
                 kr = kv[:, c0: c0 + nkv * hd].view(T, nkv, hd)
                 vr = kv[:, c0 + nkv * hd:].view(T, nkv, hd) if a.v_proj is not None else kr
-                k = pw.gemma_norm_rope(kr, cos, sin, a.k_norm.weight, a.k_norm.eps)
-                v = pw.gemma_norm_rope(vr, None, None, None, a.v_norm.eps)
+                k = pw.gemma_norm_rope(kr, cos, sin, a.k_norm.weight, _eps(a.k_norm))
+                v = pw.gemma_norm_rope(vr, None, None, None, _eps(a.v_norm))
                 if a.store_full_length_kv:
                     shared[a.layer_type] = (k, v)
             k1, v1 = (k, v) if meta.ctx is None else meta.ctx.keys(a, k, v)
@@ -238,6 +243,6 @@ class FusedDecoder:
 
     def final(self, h: torch.Tensor) -> torch.Tensor:
         norm = self.lm.norm
-        return pw.rms_norm(h, norm.weight, norm.eps, offset=False, dtype=self.dtype)
+        return pw.rms_norm(h, norm.weight, _eps(norm), offset=False, dtype=self.dtype)
 
 # SPDX-License-Identifier: Apache-2.0

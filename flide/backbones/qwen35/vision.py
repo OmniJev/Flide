@@ -139,7 +139,8 @@ class VisionGraphs:
         pos_ids = M.get_vision_position_ids(grid, v.spatial_merge_size, kwargs={})
         pos = (v.pos_embed(idx) * w[:, :, None]).sum(1)
         dummy = torch.zeros(1, device=pos.device, dtype=v.patch_embed.proj.weight.dtype)
-        cos, sin = v.rotary_pos_emb(dummy, pos_ids)
+        rotary = v.rotary_emb if hasattr(v, "rotary_emb") else v.rotary_pos_emb   # renamed in transformers 5.26
+        cos, sin = rotary(dummy, pos_ids)
         # attention metadata: every token of a segment (an image, a video frame) sees the others
         seg = (grid[:, 1] * grid[:, 2]).repeat_interleave(grid[:, 0]).to(pos.device)
         n = int(seg.sum())
