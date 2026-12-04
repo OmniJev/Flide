@@ -120,3 +120,5 @@ if __name__ == "__main__":
     bad = problems()
     print("\n".join(bad) if bad else f"layers in order ({len(modules())} modules)")
     sys.exit(1 if bad else 0)
+
+# SPDX-License-Identifier: Apache-2.0
