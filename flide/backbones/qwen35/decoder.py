@@ -297,7 +297,8 @@ class Qwen35(Backbone):
         if model is None:
             store = None   # transformers loads 16 bits; the forward quantizes them after
             model = arch.from_pretrained(model_dir, config=cfg, dtype=getattr(torch, dtype),
-                                         device_map={"": str(device)}, low_cpu_mem_usage=True, local_files_only=True)
+                                         device_map={"": str(device)}, low_cpu_mem_usage=True, local_files_only=True,
+                                         use_kernels=False)
             model.eval()
         names = {id(m): n for n, m in model.named_modules()}
         if headless:

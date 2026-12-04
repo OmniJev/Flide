@@ -215,7 +215,7 @@ class Qwen2(Backbone):
             if (Path(model_dir) / lora.SUB / lora.CONFIG).is_file():
                 raise ValueError(f"{model_dir}: loading a LoRA adapter requires the direct safetensors loader")
             model, info = arch.from_pretrained(model_dir, config=config, dtype=dtype, device_map={"": str(device)},
-                                               local_files_only=True, output_loading_info=True)
+                                               local_files_only=True, output_loading_info=True, use_kernels=False)
             missing = info["missing_keys"]
             if missing:
                 raise ValueError(f"{model_dir}: missing checkpoint weights, e.g. {sorted(missing)[:5]}")

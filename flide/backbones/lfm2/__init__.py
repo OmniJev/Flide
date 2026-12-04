@@ -64,7 +64,8 @@ class Lfm2(Backbone):
         if model is None:
             arch = transformers.Lfm2ForCausalLM if config.model_type == "lfm2" else transformers.Lfm2VlForConditionalGeneration
             model = arch.from_pretrained(model_dir, config=config, dtype=getattr(torch, dtype),
-                                         device_map={"": str(device)}, low_cpu_mem_usage=True, local_files_only=True)
+                                         device_map={"": str(device)}, low_cpu_mem_usage=True, local_files_only=True,
+                                         use_kernels=False)
         for sub in ("vision_config",):   # the tower keeps transformers' own attention
             c = getattr(model.config, sub, None)
             if c is not None:

@@ -179,7 +179,8 @@ class Gemma4(Backbone):
             else:
                 arch = transformers.Gemma4ForConditionalGeneration
             model = arch.from_pretrained(model_dir, config=config, dtype=getattr(torch, dtype), device_map={"": str(device)},
-                                         low_cpu_mem_usage=True, local_files_only=True, attn_implementation=IMPL)
+                                         low_cpu_mem_usage=True, local_files_only=True, attn_implementation=IMPL,
+                                         use_kernels=False)
         if vision:   # flide's attention takes the packed decoder only; the towers keep transformers' own
             for sub in ("vision_config", "audio_config"):
                 c = getattr(model.config, sub, None)
