@@ -1,4 +1,4 @@
-![Flide: Extremely Fast Decision Inference with Exact State Forking](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2/.github/assets/banner.svg)
+![Flide: Extremely Fast Decision Inference with Exact State Forking](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/.github/assets/banner.svg)
 
 | [![GitHub](https://img.shields.io/github/stars/OmniJev/Flide?style=flat-square&logo=github&logoColor=white&color=181717)](https://github.com/OmniJev/Flide) | [![arXiv](https://img.shields.io/badge/arXiv-Paper-B31B1B?style=flat-square&logo=arxiv&logoColor=white)](https://arxiv.org/abs/2610.42148) | [![PyPI](https://img.shields.io/pypi/v/flide?style=flat-square&logo=pypi&logoColor=white&color=3A86FF)](https://pypi.org/project/flide/) | [![Docker](https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/omnijev/flide) |
 |---|---|---|---|
@@ -7,9 +7,9 @@
 
 [Flide](https://docs.flide.org) is fast inference infrastructure for Jev-style decision models. With exact state forking it is up to 9.5 times faster than vLLM and SGLang, and every answer is the one the model gives the question alone. It serves the Jev `/v1/systemone` API.
 
-![9.5 times faster than vLLM and SGLang; exact state forking; extremely fast](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2/.github/assets/highlights.svg)
+![9.5 times faster than vLLM and SGLang; exact state forking; extremely fast](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/.github/assets/highlights.svg)
 
-![One state forked into three questions, each answered in one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2/.github/assets/answers.svg)
+![One state forked into three questions, each answered in one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/.github/assets/answers.svg)
 
 ## 🔥 News
 
@@ -25,9 +25,9 @@ The image holds Flide, PyTorch and torchvision, and no model. The host needs onl
 
 | Tag | PyTorch | Platforms |
 |---|---|---|
-| `latest`, and each release by number (`0.2.2`) | CUDA 13 build, NVIDIA driver 580 or newer | linux/amd64, linux/arm64 |
-| `cu126`, and each release by number (`0.2.2-cu126`) | CUDA 12.6 build, older NVIDIA drivers | linux/amd64 |
-| `rocm`, and each release by number (`0.2.2-rocm`) | ROCm 7.2 build, AMD Instinct GPUs (MI210) | linux/amd64 |
+| `latest`, and each release by number (`0.2.2.1`) | CUDA 13 build, NVIDIA driver 580 or newer | linux/amd64, linux/arm64 |
+| `cu126`, and each release by number (`0.2.2.1-cu126`) | CUDA 12.6 build, older NVIDIA drivers | linux/amd64 |
+| `rocm`, and each release by number (`0.2.2.1-rocm`) | ROCm 7.2 build, AMD Instinct GPUs (MI210) | linux/amd64 |
 
 ```bash
 mkdir -p ~/.cache/huggingface
@@ -58,9 +58,9 @@ On a cluster without Docker, Apptainer runs the same image: see [Installation](h
 
 Flide answers eight questions for each of 10,000 emails in only 28 s. The [email triage demo](https://github.com/OmniJev/Flide/tree/main/examples) has the code to run it yourself.
 
-![An email and its eight answers, all from one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2/examples/answers.gif)
+![An email and its eight answers, all from one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/examples/answers.gif)
 
-![Time for one email and for 10,000 emails, Flide against three other engines](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2/examples/chart.png)
+![Time for one email and for 10,000 emails, Flide against three other engines](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/examples/chart.png)
 
 On one H200 with OneJev1.6-0.8B, Flide answers one email in 10.0 ms and all 10,000 in 28 seconds, 3.5 times as fast as the fastest other engine for one email and 4.1 times for all of them.
 
