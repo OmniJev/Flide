@@ -3,15 +3,18 @@ with what LFM3 adds: the sliding layers read the causal ranges cut to their wind
 second set of ranges, staged with the tokens, so the same graphs run causal rounds (those ranges are the causal ones)
 and attention "set" (`run_set`: a plan's sequences, each a state and its questions, read at every answer slot). A set
 plan's pictures and clips go through the vision tower and the audio encoder outside the graphs, once a plan, into the
-embeddings the graphs read.
+embeddings the graphs read. A set plan read at more rows than a rung holds (a family reading its state positions too)
+runs in a wide graph of the same rung, read at up to every row, made the first time a plan needs it (`capture_wide`).
 """
 from __future__ import annotations
+
+import bisect
 
 import numpy as np
 import torch
 
 from ..gemma4 import _Meta, window_ranges
-from ..lfm2.graphs import Lfm2Graphs
+from ..lfm2.graphs import Lfm2Graphs, log
 
 
 class Lfm3Graphs(Lfm2Graphs):
@@ -23,8 +26,11 @@ class Lfm3Graphs(Lfm2Graphs):
         self.window = int(bb.config.sliding_window or 0)
         self.sranges = torch.zeros(n, 4, dtype=torch.int32, device=bb.device)
         self.host_set = torch.zeros(4, n, dtype=torch.int32, pin_memory=True)
+        self.wide: dict[int, torch.cuda.CUDAGraph] = {}   # the wide set graphs, by rung; their buffers come with the first
+        self.wide_failed: set[int] = set()
+        self.wout = self.wreads = self.host_wreads = None
 
-    def _body(self, L: int):
+    def _body(self, L: int, wide: bool = False):
         dec = self.bb.decoder()
         tok = (self.meta[0, :L], self.meta[1, :L], self.meta[2, :L])
         groups = 2 * self.nreq(L) + 1
@@ -33,8 +39,49 @@ class Lfm3Graphs(Lfm2Graphs):
         sl = _Meta(tok, window_ranges(r, tok[2], self.window), groups=groups, tiles=r)
         full = _Meta(tok, self.sranges[:L], groups=self.nread(L) + groups)
         h, _ = dec(self.emb[:L], self.pos[:L], meta, self.prev[:L], set_meta=full, sl_meta=sl)
+        if wide:
+            self.wout[:L].copy_(dec.final(h.index_select(0, self.wreads[:L])))
+            return
         n = self.nread(L)
         self.out[:n].copy_(dec.final(h.index_select(0, self.reads[:n])))
+
+    def _wide_rung(self, tokens: int, reads: int, questions: int, requests: int) -> int | None:
+        """The rung of a wide set graph: `tokens` long, read at `reads` rows of up to as many, its `questions` within the
+        rung's attention runs."""
+        i = bisect.bisect_left(self.ladder, max(tokens, reads))
+        while i < len(self.ladder) and (self.nread(self.ladder[i]) < questions or self.nreq(self.ladder[i]) < requests):
+            i += 1
+        return self.ladder[i] if i < len(self.ladder) else None
+
+    @torch.inference_mode()
+    def capture_wide(self, L: int) -> bool:
+        """The wide set graph of rung `L`, read at up to `L` rows."""
+        if L in self.wide:
+            return True
+        if L in self.wide_failed:
+            return False
+        if self.wout is None:
+            n, dev = self.ladder[-1], self.bb.device
+            self.wout = torch.zeros(n, self.bb.config.hidden_size, device=dev, dtype=self.bb.dtype)
+            self.wreads = torch.zeros(n, dtype=torch.long, device=dev)
+            self.host_wreads = torch.zeros(n, dtype=torch.long, pin_memory=True)
+        try:
+            self._stage_dummy(L)
+            self.wreads.zero_()
+            self._body(L, wide=True)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self.pool):
+                self._body(L, wide=True)
+            torch.cuda.synchronize()
+        except (RuntimeError, torch.OutOfMemoryError) as exc:
+            log.warning("wide CUDA graph (lfm3, %d tokens) not captured (%s: %s); such plans run eagerly", L,
+                        type(exc).__name__, str(exc)[:200])
+            self.wide_failed.add(L)
+            torch.cuda.empty_cache()
+            return False
+        self.wide[L] = g
+        return True
 
     def _stage_dummy(self, L: int) -> None:
         super()._stage_dummy(L)
@@ -58,13 +105,24 @@ class Lfm3Graphs(Lfm2Graphs):
         T = sum(len(s) for s in seqs)
         nreads = sum(len(p) for p in positions)
         L = self._rung(T, nreads, len(seqs))
+        base, W = self._rung(T, 0, len(seqs)), None
+        if base is not None and (L is None or L > base):   # its reads, not its tokens, would set the rung: a wide graph
+            W = self._wide_rung(T, nreads, sum(len(s) - 1 for s in segments), len(seqs))
+            if W is not None and L is not None and L <= W:
+                W = None
+        if W is not None:
+            if (not lazy and W not in self.wide) or not self.capture_wide(W):
+                return None
+            self._stage_set(seqs, segments, positions, W, media, wide=True)
+            self.wide[W].replay()
+            return self.wout[:nreads].clone()
         if L is None or (not lazy and L not in self.graphs) or not self.capture(L):
             return None
         self._stage_set(seqs, segments, positions, L, media)
         self.graphs[L].replay()
         return self.out[:nreads].clone()
 
-    def _stage_set(self, seqs, segments, positions, L: int, media=None) -> None:
+    def _stage_set(self, seqs, segments, positions, L: int, media=None, wide: bool = False) -> None:
         self.staged.synchronize()
         K = self.keep
         h = self.host.numpy()[:, :L]
@@ -72,7 +130,8 @@ class Lfm3Graphs(Lfm2Graphs):
         r = h[5:9]
         prev = h[9: 9 + max(1, K)]
         sr = self.host_set.numpy()[:, :L]
-        reads = self.host_reads.numpy()
+        host_reads = self.host_wreads if wide else self.host_reads
+        reads = host_reads.numpy()
         ks = np.arange(1, max(1, K) + 1)[:, None]
         at = nread = 0
         for j, (seq, seg, ps) in enumerate(zip(seqs, segments, positions)):
@@ -116,7 +175,10 @@ class Lfm3Graphs(Lfm2Graphs):
         self.ranges[:L].copy_(t[5:9].T, non_blocking=True)
         self.prev[:L].copy_(t[9: 9 + max(1, K)].T, non_blocking=True)
         self.sranges[:L].copy_(self.host_set[:, :L].T, non_blocking=True)
-        self.reads.copy_(self.host_reads, non_blocking=True)
+        if wide:
+            self.wreads[:L].copy_(host_reads[:L], non_blocking=True)
+        else:
+            self.reads.copy_(self.host_reads, non_blocking=True)
         self.staged.record()
         self.emb[:L] = self.bb.lm.embed_tokens(self.ids[:L])
         if isinstance(media, list):   # each sequence's own media, in sequence order
