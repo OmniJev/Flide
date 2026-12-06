@@ -14,7 +14,6 @@ import weakref
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import torch
 
@@ -579,6 +578,7 @@ def test_disconnect_without_batcher_keeps_running_slot():
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("with_meta", [False, True])
 def test_accepted_batch_uses_slots_per_state(monkeypatch, remote, with_meta):
+    httpx = pytest.importorskip("httpx")   # the one test here that talks HTTP
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     engine = _Engine()
     batcher = Batcher(engine, planners=1, gather_ms=0)
@@ -685,5 +685,88 @@ def test_frontend_inherits_upstream_auth_and_metadata(monkeypatch):
             proc.kill()
             proc.join(timeout=3)
         dispatcher.join(timeout=3)
+
+
+def _front_end_stand_in(*ends):
+    time.sleep(600)
+
+
+def _no_model():
+    return SimpleNamespace()
+
+
+def _serving_process(replicas, pids):
+    """`flide serve` with front ends (stand-ins that only sleep) and, with `replicas` > 1, that many replica processes
+    built without a model; sends the PIDs of every process it started."""
+    from flide.api import frontend
+
+    context = mp.get_context("spawn")
+    channels = [[] for _ in range(replicas)]
+    procs = []
+    for _ in range(2):
+        ends = []
+        for replica_channels in channels:
+            request_reader, request_writer = context.Pipe(duplex=False)
+            reply_reader, reply_writer = context.Pipe(duplex=False)
+            replica_channels.append((request_reader, reply_writer))
+            ends += [request_writer, reply_reader]
+        procs.append(context.Process(target=_front_end_stand_in, args=ends, daemon=True))
+        procs[-1].start()
+    want = len(procs) + (replicas if replicas > 1 else 0)
+
+    def report():   # once all have started and SIGTERM has its handler, as when a model has loaded
+        import signal
+
+        while len(mp.active_children()) < want or signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            time.sleep(0.05)
+        pids.send([p.pid for p in mp.active_children()])
+
+    threading.Thread(target=report, daemon=True).start()
+    ready = [context.Event() for _ in range(replicas)]
+    if replicas > 1:
+        frontend.serve_replicas(_no_model, [""] * replicas, (procs, channels, ready))
+    else:
+        serve(SimpleNamespace(), (procs, channels, ready))
+
+
+def _running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("replicas", [1, 2])
+def test_sigterm_stops_every_process_before_exit(replicas):
+    """`kill PID` of the serving process: by the time it has exited, its front ends and replicas have too (they
+    hold the port and the GPUs)."""
+    import signal
+
+    context = mp.get_context("spawn")
+    reader, writer = context.Pipe(duplex=False)
+    proc = context.Process(target=_serving_process, args=(replicas, writer))
+    proc.start()
+    writer.close()
+    children = []
+    try:
+        assert reader.poll(60)
+        children = reader.recv()
+        assert len(children) == 2 + (replicas if replicas > 1 else 0)
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.join(60)
+        assert proc.exitcode is not None
+        assert [pid for pid in children if _running(pid)] == []
+    finally:
+        for pid in children:
+            if _running(pid):
+                os.kill(pid, signal.SIGKILL)
+        if proc.is_alive():
+            proc.kill()
+        proc.join(5)
 
 # SPDX-License-Identifier: Apache-2.0
