@@ -19,6 +19,7 @@ class FakePlan:
     positions: object = None
     offset: int = 0
     vision: object = None
+    branch_media: object = None
 
 
 def plan(prefix, branches, tag="r"):
