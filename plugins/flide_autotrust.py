@@ -1,5 +1,6 @@
-"""AutoTrust family (autotrust/JEV-9B, JEV-27B, JEV-27B-VL, JEV-35B, GEV-26B-Decide): System 1 as the release's
-serve_decide.py serves it (POST /v1/decide, thinking off).
+"""AutoTrust family (autotrust/AutoTrust-Decider-Mini-9B, Pro-27B, Pro-Vision-27B and Pro-35B, first published as
+JEV-9B, JEV-27B, JEV-27B-VL and JEV-35B, and GEV-26B-Decide): System 1 as the release's serve_decide.py serves it
+(POST /v1/decide, thinking off).
 
 Every question is its own raw prompt, no chat template: "[kind] <kind>\\n[state] <state>\\n[question] <instructions>\\n
 [options]\\n<lines>\\n[decision]:", after "<bos>" on Gemma. A string state goes in as it is, an object as JSON, a list part by
@@ -12,7 +13,7 @@ A choice with more options than the trained slots is read in one pass on Qwen an
 at most 16, then a final of 16), as the release does by default; `strategy` (single, tournament, permute) picks another.
 
 The questions of one kind share everything up to the end of the state, so they fork from it; each kind is a round of its
-own, and a tournament's final a further one. adapter_vllm/ runs beside the weights (JEV-35B ships its head merged).
+own, and a tournament's final a further one. adapter_vllm/ runs beside the weights (Pro-35B ships its head merged).
 On Gemma 4's layers that read their keys as values (attention_k_eq_v), vLLM loads the keys' weight as the values' and
 adapter_vllm/ repeats the layer's k_proj LoRA as v_proj; the checkpoint has no v_proj there and the keys serve as the
 values with their LoRA, so those copies are left out (each checked equal to its k_proj LoRA).
