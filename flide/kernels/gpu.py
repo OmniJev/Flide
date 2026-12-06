@@ -53,6 +53,11 @@ def hopper_or_later(device=None) -> bool:
     return not AMD and _cap(device)[0] >= 9
 
 
+def sm90(device=None) -> bool:
+    """Hopper itself (H100, H200: sm_90), where wgmma and the Hopper Gluon kernels (kernels/moe_sm90.py) run."""
+    return not AMD and _cap(device) == (9, 0)
+
+
 def blackwell(device=None) -> bool:
     """B200-class and later (compute capability 10 and up)."""
     return torch.cuda.is_available() and not AMD and _cap(device)[0] >= 10
