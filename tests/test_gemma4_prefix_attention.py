@@ -1,6 +1,7 @@
 """Gemma 4 under attention "prefix" without a GPU: the global layers read each prefix both ways and each branch one way
-over its prefix and itself; the sliding layers stay causal inside their window. Checked against a reference mask for
-the packed path (Gemma4.attention_meta) and the CUDA-graph staging (GemmaGraphs._stage then _body).
+over its prefix and itself; the sliding layers stay causal inside their window, the tokens of one image seeing each
+other. Checked against a reference mask for the packed path (Gemma4.attention_meta) and the CUDA-graph staging
+(GemmaGraphs._stage then _body).
 
     python tests/test_gemma4_prefix_attention.py
 
@@ -37,9 +38,9 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'} {name}{'' if ok else f' ({detail})'}")
 
 
-def reference(ident, layer, modes, window=W):
+def reference(ident, layer, modes, window=W, image=()):
     """[T, T]: does query q see key k. ident[i] = (tree, branch or -1, index) or None for padding; modes[tree] is
-    "prefix" or "blocks"."""
+    "prefix" or "blocks"; `image`, the idents of one image's tokens."""
     T = len(ident)
     out = torch.zeros(T, T, dtype=torch.bool)
     for q, a in enumerate(ident):
@@ -58,7 +59,7 @@ def reference(ident, layer, modes, window=W):
                 else:
                     out[q, k] = (a[1] < 0 and b[1] < 0) or (a[1] >= 0 and (b[1] < 0 or kp <= qp))
             else:
-                out[q, k] = kp <= qp and (not window or qp - kp < window)
+                out[q, k] = (kp <= qp or (a in image and b in image)) and (not window or qp - kp < window)
     return out
 
 
@@ -78,22 +79,31 @@ def visible(meta, window):
     return in_range, vis
 
 
-def compare(name, metas, ident, modes, window=W):
+def compare(name, metas, ident, modes, window=W, image=()):
     for layer, m in metas.items():
         in_range, vis = visible(m, window if layer == "sliding_attention" else 0)
         check(f"{name} {layer}: key ranges and metadata agree", torch.equal(in_range, vis),
               int((in_range != vis).sum()))
-        want = reference(ident, layer, modes, window)
+        want = reference(ident, layer, modes, window, image)
         check(f"{name} {layer}: the reference mask", torch.equal(vis, want), int((vis != want).sum()))
 
 
-def packed(modes, no_window=False):
-    jobs = [Job(list(p), [list(s) for s in ss], [(Read(None),)] * len(ss), blocks=mode == "blocks",
-                prefix_two_way=mode == "prefix") for (p, ss), mode in zip(TREES, modes)]
+def with_image(p):
+    """The prefix with its inner tokens an image's placeholders."""
+    return p[:1] + [999] * (len(p) - 2) + p[-1:]
+
+
+IMAGE = tuple((0, -1, i) for i in range(1, len(TREES[0][0]) - 1))   # the first tree's image, as `with_image` puts it
+
+
+def packed(modes, no_window=False, image=False):
+    jobs = [Job(with_image(p) if image and t == 0 else list(p), [list(s) for s in ss], [(Read(None),)] * len(ss),
+                vision="image" if image and t == 0 else None, blocks=mode == "blocks", prefix_two_way=mode == "prefix")
+            for t, ((p, ss), mode) in enumerate(zip(TREES, modes))]
     b = pack(jobs, "cpu")
     ident = [(t, -1, i) for t, (p, _) in enumerate(TREES) for i in range(len(p))]
     ident += [(t, bi, i) for t, (_, ss) in enumerate(TREES) for bi, s in enumerate(ss) for i in range(len(s))]
-    me = SimpleNamespace(config=SimpleNamespace(sliding_window=0 if no_window else W), bidir=False, placeholders=set(),
+    me = SimpleNamespace(config=SimpleNamespace(sliding_window=0 if no_window else W), bidir=image, placeholders={999},
                          no_window=no_window)
     me._block_meta = lambda *a: Gemma4._block_meta(me, *a)
     tok = (b.job.int(), b.branch.int(), b.positions.int())
@@ -120,9 +130,10 @@ def staged(modes, L: int = 64, no_window=False, image=False):
     g.meta = torch.zeros(4, L, dtype=torch.int32)
     g.ranges = torch.zeros(L, 4, dtype=torch.int32)
     g.gblk = torch.zeros(L, dtype=torch.int32)
+    g.iend = torch.zeros(L, dtype=torch.int32)
     g.reads = torch.zeros(64, dtype=torch.long)
     g.emb = torch.zeros(L, 1)
-    g.host = torch.zeros(12, L, dtype=torch.long)
+    g.host = torch.zeros(13, L, dtype=torch.long)
     g.host_reads = torch.zeros(64, dtype=torch.long)
     g.nreq = GemmaGraphs.nreq
     g.nread = lambda n: GemmaGraphs.nread(g, n)
@@ -131,10 +142,9 @@ def staged(modes, L: int = 64, no_window=False, image=False):
     reqs = [(list(p), [list(s) for s in ss], None, "prefix" if mode == "prefix" else True)
             for (p, ss), mode in zip(TREES, modes)]
     if image:
-        p0 = reqs[0][0]
-        reqs[0] = (p0[:1] + [999] * (len(p0) - 2) + p0[-1:], reqs[0][1], ("image",), reqs[0][3])
+        reqs[0] = (with_image(reqs[0][0]), reqs[0][1], ("image",), reqs[0][3])
     GemmaGraphs._stage(g, reqs, L)
-    GemmaGraphs._body(g, L, True)
+    GemmaGraphs._body(g, L, True, images=image and not no_window)
     ident = []
     for t, (p, ss) in enumerate(TREES):   # a one-branch tree runs as one sequence, the others' branches after them
         ident += [(t, -1, i) for i in range(len(p))]
@@ -164,6 +174,12 @@ def main():
     modes = ("blocks",) * 3   # an image in a prefix, no window: every layer reads its block whole, the image's tokens too
     metas, ident = staged(modes, no_window=True, image=True)
     compare("graphs blocks with an image without a window", metas, ident, modes, 0)
+    for modes in (("blocks",) * 3, ("prefix", "blocks", "prefix")):   # with a window: the image's tokens see each other
+        tag = "+".join(dict.fromkeys(modes)) + " with an image"   # on the sliding layers, as transformers' vision mask
+        metas, ident = packed(modes, image=True)
+        compare(f"packed {tag}", metas, ident, modes, image=IMAGE)
+        metas, ident = staged(modes, image=True)
+        compare(f"graphs {tag}", metas, ident, modes, image=IMAGE)
     print("ALL PASS" if fails == 0 else f"{fails} FAILED")
     return fails
 

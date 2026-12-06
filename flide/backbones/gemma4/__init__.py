@@ -26,7 +26,7 @@ from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
-from ..base import Backbone
+from ..base import Backbone, stamp_eps
 from .meta import _Meta, vision_runs, window_ranges
 
 IMPL = "flide"
@@ -144,6 +144,13 @@ class Gemma4(Backbone):
         if no_window:
             text.sliding_window = 0
         tp = options.get("tp")
+        parallel = tp is not None and tp[1] > 1
+        if parallel and getattr(text, "enable_moe_block", False):
+            raise ValueError("gemma4: a mixture of experts has no tensor parallelism yet")
+        if parallel and getattr(config, "quantization_config", None):   # it reads 16 bits, then quantizes them
+            raise ValueError("gemma4: tensor parallelism reads 16-bit checkpoints; run a quantized one on one GPU")
+        if parallel and loader != "direct":
+            raise ValueError("gemma4: tensor parallel reads the safetensors directly (loader 'direct')")
         if options.get("quantize") in ("fp8", "int8") and torch.device(device).type == "cuda":   # before a float8 read
             from .. import quant
 
@@ -153,7 +160,11 @@ class Gemma4(Backbone):
         lean = _fp8_target if lean_fp8 else None
         store = {} if lean_fp8 else None
         model = None
-        if loader == "none":
+        if parallel:   # this rank's part of the decoder projections, read alone (tp.py)
+            from .tp import read_shard
+
+            model = read_shard(arch, cfg, model_dir, device, dtype, tp, key_map, merge_lora)
+        elif loader == "none":
             from ..load import blank, build
 
             model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=lean)
@@ -200,13 +211,13 @@ class Gemma4(Backbone):
         than the launches the graph saves."""
         if quantize not in (None, "fp8", "int8"):
             raise ValueError(f"gemma4: unknown quantization {quantize!r}")
-        if tp is not None and tp[1] > 1:
-            raise NotImplementedError("gemma4: tensor parallel is not supported yet")
+        self.tp = tp if tp is not None and tp[1] > 1 else None   # (rank, size): the decoder projections hold its part
         _register()
         self.model = model
         inner = model.model
         self.lm = getattr(inner, "language_model", inner)
         self.config = self.lm.config
+        stamp_eps(self.lm, self.config.rms_norm_eps)
         self.config._attn_implementation = IMPL
         self.num_layers = self.config.num_hidden_layers
         p0 = next(model.parameters())
@@ -226,6 +237,8 @@ class Gemma4(Backbone):
         # mixture-of-experts blocks (26B-A4B) run in the fused decoder in 16 bits (kernels/moe.py), and in float32 as
         # transformers' modules, its loop over the hit experts
         self.moe = bool(getattr(self.config, "enable_moe_block", False))
+        if self.moe and self.tp is not None:
+            raise ValueError("gemma4: a mixture of experts has no tensor parallelism yet")
         self._experts()
         self._fused = None
         if quantize == "int8":   # 16 bits until the engine's calibrate_int8
@@ -242,7 +255,8 @@ class Gemma4(Backbone):
                 from .fused import FusedDecoder
 
                 quant.check("fp8", self.device, "gemma4")
-                self._fused = FusedDecoder(self.lm, store=fp8_store, float32_residual=self.float32_residual)
+                self._fused = FusedDecoder(self.lm, store=fp8_store, float32_residual=self.float32_residual,
+                                           reduce=self.tp is not None)
                 fp8_store[0].clear()
             else:
                 self.quantize_fp8()
@@ -256,7 +270,7 @@ class Gemma4(Backbone):
         if self.moe and self.lm.layers[0].mlp.gate_proj.weight.dtype == torch.float32:
             return None
         if self._fused is None or self._fused.dtype != self.lm.layers[0].mlp.gate_proj.weight.dtype:
-            self._fused = FusedDecoder(self.lm, float32_residual=self.float32_residual)
+            self._fused = FusedDecoder(self.lm, float32_residual=self.float32_residual, reduce=self.tp is not None)
         return self._fused
 
     @torch.no_grad()
@@ -269,7 +283,7 @@ class Gemma4(Backbone):
         from .fused import FusedDecoder
 
         quant.check("fp8", self.device, "gemma4")
-        fused = FusedDecoder(self.lm, float32_residual=self.float32_residual)
+        fused = FusedDecoder(self.lm, float32_residual=self.float32_residual, reduce=self.tp is not None)
         n = quant.fp8(self._slots(fused))
         self._fused = fused
         return n
@@ -313,7 +327,7 @@ class Gemma4(Backbone):
         from .fused import FusedDecoder
 
         quant.check("fp8", self.device, "gemma4")
-        fused = FusedDecoder(self.lm, float32_residual=self.float32_residual)
+        fused = FusedDecoder(self.lm, float32_residual=self.float32_residual, reduce=self.tp is not None)
         n = 0
         for layer, w in zip(self.lm.layers, fused.w):
             if w.get("moe") is not None:
@@ -387,7 +401,7 @@ class Gemma4(Backbone):
         ranges are widened to the end of the image in place). A batch with sessions reads prefix keys from a context
         buffer."""
         if batch is not None and any(j.blocks or j.prefix_two_way for j in batch.jobs):
-            return self._block_meta(tok, ranges, batch)
+            return self._block_meta(tok, ranges, batch, ids)
         ctx = k1 = None
         if batch is not None and batch.ctx is not None:
             ctx, k1 = _Ctx(batch, self.config.sliding_window or 0), batch.ctx["meta"]
@@ -408,14 +422,15 @@ class Gemma4(Backbone):
         return {"full_attention": _Meta(tok, full_ranges, k1, ctx, groups),
                 "sliding_attention": _Meta(sl_tok, sl_ranges, k1, ctx, groups, tiles=full_ranges)}
 
-    def _block_meta(self, tok, ranges, batch: PackedBatch) -> dict:
+    def _block_meta(self, tok, ranges, batch: PackedBatch, ids: np.ndarray | None = None) -> dict:
         """Block and prefix attention (formats.base.Plan): the global layers see every block whole, from the batch's key
         ranges and a block number per token (a block job's prefix 0 and its branches 1; a prefix job's prefix 0 and its
         branches -1, which pack's ranges keep one way; every other token -1); the sliding layers read the same queries
-        causally, cut to their window, or (`no_window`, images too) as the global layers do. No
-        sessions, and text alone with a window."""
-        if batch.ctx is not None or (batch.vision and not self.no_window):
-            raise ValueError("block and prefix attention on gemma4 take text without session states")
+        causally, cut to their window, the tokens of one image also seeing each other on the sizes trained so (their
+        causal ends widened to the end of the image, a block number per image), or (`no_window`) as the global layers
+        do. No sessions."""
+        if batch.ctx is not None:
+            raise ValueError("block and prefix attention on gemma4 take no session states")
         job, branch, qpos = tok
         jl = job.long()
         isblk = torch.tensor([j.blocks for j in batch.jobs], device=job.device)[jl]
@@ -426,11 +441,24 @@ class Gemma4(Backbone):
         causal[:, 1] = torch.where(branch < 0, torch.minimum(ranges[:, 1], ranges[:, 0] + qpos.to(ranges.dtype) + 1),
                                    ranges[:, 1])
         causal[:, 3] = torch.where(branch >= 0, torch.minimum(ranges[:, 3], idx + 1), ranges[:, 3])
+        sl_tok = tok
+        runs = vision_runs(ids, self.placeholders) if self.bidir and batch.vision and not self.no_window else []
+        if runs:
+            img = np.full(ids.shape[0], -1, np.int32)
+            end = np.zeros(ids.shape[0], np.int32)
+            for k, (a, e) in enumerate(runs):
+                img[a:e] = k
+                end[a:e] = e
+            end = torch.from_numpy(end).to(ranges.device, ranges.dtype)
+            causal[:, 1] = torch.where(branch < 0, torch.maximum(causal[:, 1], end), causal[:, 1])
+            causal[:, 3] = torch.where(branch >= 0, torch.maximum(causal[:, 3], end), causal[:, 3])
+            sl_tok = tuple(tok) + (torch.from_numpy(img).to(ranges.device),)
         groups = batch.attn_runs or attn_kernel.runs(ranges.cpu().numpy(), by_row=True)
         full = _Meta(tuple(tok) + (blk,), ranges, None, None, groups)
         return {"full_attention": full,
                 "sliding_attention": full if self.no_window else
-                _Meta(tok, window_ranges(causal, qpos, self.config.sliding_window or 0), None, None, groups, tiles=causal)}
+                _Meta(sl_tok, window_ranges(causal, qpos, self.config.sliding_window or 0), None, None, groups,
+                      tiles=causal)}
 
     def session_rows(self, mark: int) -> dict:
         """Rows of the session store a state saved at `mark` takes, per layer kind: a full layer keeps every position

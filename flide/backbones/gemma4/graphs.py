@@ -30,6 +30,7 @@ import torch
 
 from ... import settings
 from ..base import capture_progress
+from ..parallel import capture_mode, world
 from .meta import _Meta, window_ranges
 
 log = logging.getLogger("flide.graphs")
@@ -201,11 +202,12 @@ class GemmaGraphs:
         self.meta = torch.zeros(4, n, dtype=torch.int32, device=dev)  # job, branch, position, image block
         self.ranges = torch.zeros(n, 4, dtype=torch.int32, device=dev)
         self.gblk = torch.zeros(n, dtype=torch.int32, device=dev)     # the global layers' block number (block attention)
+        self.iend = torch.zeros(n, dtype=torch.int32, device=dev)     # an image token's image end (block attention)
         self.reads = torch.zeros(bmax, dtype=torch.long, device=dev)
         # embeddings of the round, vision features in place, filled before each replay
         self.emb = torch.zeros(n, bb.config.hidden_size, device=dev, dtype=bb.dtype)
-        self.host = torch.zeros(12, n, dtype=torch.long, pin_memory=True)  # ids, pos, job, branch, pos, block,
-        # 4 ranges, raw ids, global block
+        self.host = torch.zeros(13, n, dtype=torch.long, pin_memory=True)  # ids, pos, job, branch, pos, block,
+        # 4 ranges, raw ids, global block, image end
         self.host_reads = torch.zeros(bmax, dtype=torch.long, pin_memory=True)
         self.out = torch.zeros(bmax, bb.config.hidden_size, device=dev, dtype=bb.dtype)
         self.staged = torch.cuda.Event()
@@ -215,6 +217,8 @@ class GemmaGraphs:
         self.failed: set[int] = set()
         self.bgraphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.bfailed: set[int] = set()
+        self.igraphs: dict[int, torch.cuda.CUDAGraph] = {}   # block attention with images read both ways
+        self.ifailed: set[int] = set()
         # sessions: the store and the cache it belongs to (set_store), the session graphs by shape, their index buffers
         self.store = self.sessions = None
         self.window = int(bb.config.sliding_window or 0)
@@ -291,8 +295,9 @@ class GemmaGraphs:
         cost = [self.flat_cost(r) for r in reqs]
         return self.flat_rung(len(reqs), sum(c[0] for c in cost), sum(c[1] for c in cost))
 
-    def _body(self, L: int, blocks: bool = False, save: int = 0):
-        """`save`: the session store's sliding rows the replay writes ("fs" shapes); 0 for none."""
+    def _body(self, L: int, blocks: bool = False, save: int = 0, images: bool = False):
+        """`save`: the session store's sliding rows the replay writes ("fs" shapes); 0 for none. `images`: under block
+        attention, the tokens of one image see each other on the sliding layers."""
         bb = self.bb
         tok = (self.meta[0, :L], self.meta[1, :L], self.meta[2, :L])
         r = self.ranges[:L]
@@ -306,9 +311,14 @@ class GemmaGraphs:
             c = r.clone()
             c[:, 1] = torch.where(br < 0, torch.minimum(r[:, 1], r[:, 0] + qpos + 1), r[:, 1])
             c[:, 3] = torch.where(br >= 0, torch.minimum(r[:, 3], ar + 1), r[:, 3])
+            if images:   # an image's tokens to the end of their image, shown by its block number
+                e = self.iend[:L]
+                c[:, 1] = torch.where(br < 0, torch.maximum(c[:, 1], e), c[:, 1])
+                c[:, 3] = torch.where(br >= 0, torch.maximum(c[:, 3], e), c[:, 3])
             full = _Meta(tok + (self.gblk[:L],), r, groups=groups)
             sliding = full if bb.no_window else \
-                _Meta(tok, window_ranges(c, qpos, bb.config.sliding_window or 0), groups=groups, tiles=c)
+                _Meta(tok + (self.meta[3, :L],) if images else tok, window_ranges(c, qpos, bb.config.sliding_window or 0),
+                      groups=groups, tiles=c)
             self._decode(L, full, sliding)
             return
         if bb.bidir:   # the image-widened ranges are the sliding layers'; the global layers stay causal
@@ -347,19 +357,20 @@ class GemmaGraphs:
         self.out.copy_(out.last_hidden_state[0].index_select(0, self.reads))
 
     @torch.inference_mode()
-    def capture(self, L: int, blocks: bool = False) -> bool:
-        graphs, failed = (self.bgraphs, self.bfailed) if blocks else (self.graphs, self.failed)
+    def capture(self, L: int, blocks: bool = False, images: bool = False) -> bool:
+        graphs, failed = ((self.igraphs, self.ifailed) if images else (self.bgraphs, self.bfailed)) if blocks else \
+            (self.graphs, self.failed)
         if L in graphs:
             return True
         if L in failed:
             return False
         try:
             self._stage_dummy(L)
-            self._body(L, blocks)
+            self._body(L, blocks, images=images)
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool):
-                self._body(L, blocks)
+            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
+                self._body(L, blocks, images=images)
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
             log.warning("CUDA graph (gemma4, %d tokens) not captured (%s: %s); that length runs eagerly", L,
@@ -381,6 +392,13 @@ class GemmaGraphs:
                 self._time(L, self.graphs[L])
             capture_progress(i, len(lengths), t0, "CUDA graphs (gemma4)", log_fn or log.info)
         if self.cost:
+            if world() > 1:   # every rank replays the same lengths: each length's slowest rank decides
+                import torch.distributed as dist
+
+                keys = sorted(self.cost)
+                t = torch.tensor([self.cost[k] for k in keys], device=self.bb.device)
+                dist.all_reduce(t, op=dist.ReduceOp.MAX)
+                self.cost = dict(zip(keys, t.tolist()))
             self._pick()
         (log_fn or log.info)(f"captured {len(self.graphs)} CUDA graphs (gemma4) in {time.perf_counter() - t0:.1f}s")
 
@@ -393,6 +411,7 @@ class GemmaGraphs:
         self.meta[2, :L].zero_()
         self.meta[3, :L].fill_(-1)
         self.gblk[:L].fill_(-1)
+        self.iend[:L].zero_()
         self.emb[:L].zero_()
         self.ranges[:L, :2].zero_()
         self.ranges[:L, 2].copy_(ar)
@@ -415,14 +434,13 @@ class GemmaGraphs:
         request and branch order, one replay; None when the round does not fit."""
         L = self.flat_shape(reqs)
         blocks = any(len(r) > 3 and r[3] for r in reqs)
-        if blocks and not self.bb.no_window and any(len(r) > 2 and r[2] is not None for r in reqs):
-            return None   # block attention with a window takes text only
+        images = blocks and self.bb.bidir and not self.bb.no_window and any(len(r) > 2 and r[2] is not None for r in reqs)
         if any(len(r) > 4 and r[4] is not None and (len(r[1]) != 1 or len(r[4]) != 1) for r in reqs):
             return None   # positions to read: one, in a one-branch request (`alone_reads`)
-        if L is None or not self.capture(L, blocks):
+        if L is None or not self.capture(L, blocks, images):
             return None
         self._stage(reqs, L)
-        (self.bgraphs if blocks else self.graphs)[L].replay()
+        ((self.igraphs if images else self.bgraphs) if blocks else self.graphs)[L].replay()
         return self.out[: sum(max(1, len(r[1])) for r in reqs)].clone()
 
     def _stage(self, reqs, L: int) -> None:
@@ -435,7 +453,7 @@ class GemmaGraphs:
         h = self.host.numpy()[:, :L]
         ids, pos, job, br, mpos, blk = h[0], h[1], h[2], h[3], h[4], h[5]
         r = h[6:10]
-        raw, gblk = h[10], h[11]
+        raw, gblk, iend = h[10], h[11], h[12]
         reads = self.host_reads.numpy()
         items = []
         for req in reqs:
@@ -447,8 +465,9 @@ class GemmaGraphs:
         blocks = [len(req) > 3 and bool(req[3]) for req in reqs]
         two = [len(req) > 3 and req[3] == "prefix" for req in reqs]   # prefix attention: only the prefix both ways
         blk[:] = -1
-        if any(blocks):   # only rounds with block attention read the global layers' block numbers
+        if any(blocks):   # only rounds with block attention read the global layers' block numbers and image ends
             gblk[:] = -1
+            iend[:] = 0
         at, starts, nblk = 0, [], 0
         for j, (seq, _, media) in enumerate(items):
             n = len(seq)
@@ -469,11 +488,15 @@ class GemmaGraphs:
                 else:
                     r[1, s] = np.where(ar < p, at + p, at + n)
                     gblk[s] = (ar >= p).astype(np.int64)
-            if media is not None and bb.bidir and not any(blocks):   # the tokens of one image see each other (sliding
-                # layers); under block attention (no_window) every layer reads the image's block whole, as _block_meta
+            if media is not None and bb.bidir and not (any(blocks) and bb.no_window):   # the tokens of one image see
+                # each other (sliding layers): their ranges reach the image's end, under block attention only the sliding
+                # layers' causal ends (`iend`); without a window every layer reads the image's block whole, as _block_meta
                 for a, e in vision_runs(ids[s], bb.placeholders):
                     blk[at + a: at + e] = nblk
-                    r[1, at + a: at + e] = at + e
+                    if any(blocks):
+                        iend[at + a: at + e] = at + e
+                    else:
+                        r[1, at + a: at + e] = at + e
                     nblk += 1
             starts.append(at)
             at += n
@@ -527,6 +550,7 @@ class GemmaGraphs:
         self.raw[:L].copy_(t[10], non_blocking=True)
         if any(blocks):
             self.gblk[:L].copy_(t[11], non_blocking=True)
+            self.iend[:L].copy_(t[12], non_blocking=True)
         self.reads.copy_(self.host_reads, non_blocking=True)
         self.staged.record()
         self.emb[:L] = bb.lm.embed_tokens(self.ids[:L])
@@ -648,7 +672,7 @@ class GemmaGraphs:
             body()
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool):
+            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
                 body()
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
