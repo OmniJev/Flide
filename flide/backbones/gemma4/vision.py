@@ -12,6 +12,8 @@ from collections import OrderedDict
 
 import torch
 
+from ..parallel import capture_mode
+
 
 class GemmaVisionGraphs:
     def __init__(self, vlm, max_graphs: int = 8):
@@ -46,7 +48,7 @@ class GemmaVisionGraphs:
                 self._body(pbuf, qbuf)
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool):
+            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
                 out = self._body(pbuf, qbuf)
             torch.cuda.synchronize()
             entry = self.graphs[key] = (g, pbuf, qbuf, out)
