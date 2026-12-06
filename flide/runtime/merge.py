@@ -5,8 +5,8 @@ outputs are bit-for-bit equal **when the invariant products are on** (without th
 6.2e-02, so merging is an approximation there). See #62.
 
 A group is only formed when the plans are the same computation around different branches: same prefix, same attention
-mode, same positions, no media. Everything else passes through untouched, and the outputs are split back so each plan's
-`data` and `finish` are exactly as before.
+mode, same positions, no media in the prefix (media inside branches go along with their branches). Everything else
+passes through untouched, and the outputs are split back so each plan's `data` and `finish` are exactly as before.
 """
 from __future__ import annotations
 
@@ -53,10 +53,13 @@ def group(plans):
             continue
         idx = groups[key]
         suffixes, reads = [], []
+        media = [] if any(plans[j].branch_media is not None for j in idx) else None
         for j in idx:
             suffixes.extend(plans[j].suffixes)
             reads.extend(_reads(plans[j]))
-        merged = replace(plans[i], suffixes=suffixes, reads=reads)
+            if media is not None:
+                media.extend(plans[j].branch_media or [None] * len(plans[j].suffixes))
+        merged = replace(plans[i], suffixes=suffixes, reads=reads, branch_media=media)
         out.append((merged, [(j, len(plans[j].suffixes)) for j in idx]))
     return out
 

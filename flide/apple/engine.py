@@ -96,7 +96,7 @@ class Engine:
     def __init__(self, model: str, format: str | None = None, device: str = "mlx", dtype: str | None = None,
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
-                 adapters=None, share=None, adapter: str | None = None, **format_options):
+                 adapters=None, share=None, adapter: str | None = None, prefill_chunk: int = 0, **format_options):
         import mlx.core as mx
 
         from . import check, default_dtype, lfm2, lfm3, qwen35
@@ -105,7 +105,8 @@ class Engine:
         refused = [what for on, what in (
             (batch_invariant, "--batch-invariant"), (adapters is not None or share is not None, "LoRA adapters"),
             (session_cache_gb == "auto" or (session_cache_gb or 0) > 0, "the session cache"),
-            (int((backbone_options or {}).get("tp", 1) or 1) > 1, "tensor parallel")) if on]
+            (int((backbone_options or {}).get("tp", 1) or 1) > 1, "tensor parallel"),
+            (bool(prefill_chunk), "--prefill-chunk")) if on]
         if refused:
             raise ValueError(f"on a Mac (device mlx), flide does not run {', '.join(refused)} yet")
         quantize = (backbone_options or {}).get("quantize")
@@ -168,8 +169,8 @@ class Engine:
     # ---- the forward of one plan ------------------------------------------------------------------
 
     def _check(self, plan: Plan) -> None:
-        if plan.vision is not None:
-            raise ValueError("images: flide reads text only on a Mac so far")
+        if plan.vision is not None or plan.branch_media is not None:
+            raise ValueError("images and audio: flide reads text only on a Mac so far")
         whole = hasattr(self.backbone.model, "whole")   # a backbone that runs "set" sequences whole (lfm3)
         if plan.attention != ("set" if whole else "causal") or plan.positions is not None or plan.offset:
             raise ValueError(f"attention {plan.attention!r} is not run on a Mac yet for this model")

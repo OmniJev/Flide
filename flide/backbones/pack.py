@@ -22,6 +22,9 @@ keys first), so a job's prefix needs no contiguous span of the stream.
 Block attention (`blocks`): every prefix query's key range runs to the end of its prefix and every branch query's to
 the end of its branch, so full attention is bidirectional inside each block and causal across them.
 
+Media inside branches (`media`): the stream rows of every span become `media_rows`, in stream order, and the values
+`media`, in the same order; the backbone writes `embed_media(media)` over those rows.
+
 Reads become gather indices into the stream, one index tensor per layer key, and a list of groups that
 say which rows of which layer go to which head and back to which branch and read.
 """
@@ -54,6 +57,7 @@ class Job:
     blocks: bool = False           # full attention block-bidirectional (Plan.attention "blocks")
     prefix_two_way: bool = False   # the prefix alone read both ways, the branches one way (Plan.attention "prefix")
     segments: tuple[int, ...] = ()  # the prefix as a state then questions (Plan.attention "set"): their ends
+    media: Any = None              # per branch None or (spans, value), as Plan.branch_media
 
     @property
     def tokens(self) -> int:
@@ -106,6 +110,8 @@ class PackedBatch:
     saved: dict = field(default_factory=dict)    # job -> {"states": {pos: {...}}, "kv": {layer: (K, V)}}
     jobs: list = field(default_factory=list)  # the jobs packed (tensor parallel ranks pack them again)
     attn_runs: int = 0   # runs of consecutive queries of one group (ranges.runs), for the attention tiles
+    media_rows: "torch.Tensor | None" = None   # [N] long stream rows of the branches' media, values' rows in order
+    media: list = field(default_factory=list)   # the branch media values whose rows those are, in that order
 
     @property
     def n_tokens(self) -> int:
@@ -115,8 +121,8 @@ class PackedBatch:
 
 def pack(jobs: Sequence[Job], device) -> PackedBatch:
     """`jobs` as one stream on `device`, in the order the module docstring shows. ValueError for a job it cannot
-    pack: an empty prefix or branch, a resume outside the prefix, a session with media or with block attention, or set
-    segments that do not rise to the end of the prefix."""
+    pack: an empty prefix or branch, a resume outside the prefix, a session with media or with block attention, set
+    segments that do not rise to the end of the prefix, or branch media outside its branch."""
     import numpy as np
     import torch
 
@@ -136,6 +142,8 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
         if job.segments and (job.blocks or job.prefix_two_way or job.segments[-1] != P
                              or any(a >= b for a, b in zip((0,) + tuple(job.segments), job.segments))):
             raise ValueError(f"job {j}: set segments {job.segments} must rise to its {P} prefix tokens, causal otherwise")
+        if job.media is not None and len(job.media) != len(job.suffixes):
+            raise ValueError(f"job {j}: {len(job.media)} branch media entries for {len(job.suffixes)} branches")
         bounds.append([job.start] + sorted({m for m in job.marks if job.start < m < P}) + [P])
     split = any(len(b) > 2 or b[0] > 0 for b in bounds)
     ctx_start, at = [], 0
@@ -194,12 +202,21 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
     gather: dict = {}
     groups: dict[tuple, ReadGroup] = {}
     pending: dict[tuple, list] = {}
+    media_rows: list = []
+    media: list = []
     b = 0
     for j, job in enumerate(jobs):
         P = len(job.prefix)
         p_lo = ctx_start[j] if split else segs[j][0][2]
-        for s, reads in zip(job.suffixes, job.reads):
+        for k, (s, reads) in enumerate(zip(job.suffixes, job.reads)):
             start, m = n, len(s)
+            if job.media is not None and job.media[k] is not None:
+                spans, value = job.media[k]
+                for a, rows in spans:
+                    if a < 0 or rows < 1 or a + rows > m:
+                        raise ValueError(f"media rows {a} to {a + rows} outside a branch of {m} tokens")
+                    media_rows.extend(range(start + a, start + a + rows))
+                media.append(value)
             r = ranges[n: n + m]
             r[:, 0] = p_lo
             r[:, 1] = p_lo + P
@@ -289,6 +306,7 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
                        vision=[j.vision for j in jobs if j.vision is not None], levels=levels, ctx=ctx,
                        resumes=[(j, job.resume, job.start) for j, job in enumerate(jobs) if job.start],
                        marks={j: tuple(bounds[j][1:-1]) for j in range(len(jobs)) if len(bounds[j]) > 2},
-                       jobs=list(jobs), attn_runs=runs(ranges, by_row=True))
+                       jobs=list(jobs), attn_runs=runs(ranges, by_row=True),
+                       media_rows=t(media_rows) if media_rows else None, media=media)
 
 # SPDX-License-Identifier: Apache-2.0
