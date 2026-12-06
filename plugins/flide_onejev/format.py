@@ -36,26 +36,33 @@ NAME_HINTS = ("onejev", "omnijev")
 SLOTS = Read("slots")
 READOUT_KEYS = {"attention", "readout", "head_dim", "n_slots"}
 FULL_ATTENTION_MASK = {"causal": "causal", "block_bidirectional": "noncausal"}
+OVERRIDES_KEYS = ("modeling_overrides", "baseten_modeling_overrides")
 
 
 def readout_config(model_dir: str) -> dict | None:
     """The readout variant a checkpoint was trained with (readout.json, the attention also under `modeling_overrides`
-    in config.json, which must agree), or None when it carries neither."""
+    in config.json, or `baseten_modeling_overrides` as some checkpoints name it, which must agree), or None when it
+    carries neither."""
     import json
 
     path, cfg = Path(model_dir) / "readout.json", Path(model_dir) / "config.json"
     fields = json.loads(path.read_text()) if path.is_file() else None
-    overrides = json.loads(cfg.read_text()).get("modeling_overrides") if cfg.is_file() else None
+    config = json.loads(cfg.read_text()) if cfg.is_file() else {}
+    overrides = next((config[k] for k in OVERRIDES_KEYS if config.get(k)), None)
     if fields is None and not overrides:
         return None
     fields = dict(fields or {})
     if not set(fields) <= READOUT_KEYS:
         return None
     if overrides:
-        mask = overrides.get("attention", {}).get("full_attention")
+        masks = overrides.get("attention", {})
+        mask = masks.get("full_attention")
         attention = FULL_ATTENTION_MASK.get(mask)
         if attention is None:
             raise ValueError(f"unsupported full_attention mask {mask!r} in {cfg}")
+        other = {t: m for t, m in masks.items() if t != "full_attention" and m != "causal"}
+        if other:
+            raise ValueError(f"unsupported masks {other} in {cfg}: only full attention layers read both ways")
         if fields.get("attention", attention) != attention:
             raise ValueError(f"{path} says attention {fields['attention']!r} but {cfg} says {mask!r}")
         fields["attention"] = attention
