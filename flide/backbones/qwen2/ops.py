@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..base import norm_eps
+
 
 @triton.jit
 def _rotary(X, COS, SIN, QW, KW, OUT, T, HEADS, HD: tl.constexpr, sx, sh, sc, eps, Q_HEADS: tl.constexpr,
@@ -45,7 +47,7 @@ def rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, norm=None, k_n
         rows = max(1, 1024 // block)
         q_weight = x if norm is None else norm.weight
         k_weight = q_weight if k_norm is None else k_norm.weight
-        eps = 0.0 if norm is None else norm.variance_epsilon
+        eps = 0.0 if norm is None else norm_eps(norm)
         _rotary[(triton.cdiv(tokens, rows), heads)](x, cos, sin, q_weight, k_weight, out, tokens, heads, head_dim,
                                                   x.stride(0), x.stride(1), cos.stride(0), eps, q_heads,
                                                   norm is not None, block, rows, enable_fp_fusion=False)

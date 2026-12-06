@@ -16,7 +16,7 @@ from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
-from ..base import Backbone
+from ..base import Backbone, stamp_eps
 from .meta import _Meta
 
 
@@ -84,6 +84,7 @@ class Lfm2(Backbone):
         inner = model.model
         self.lm = getattr(inner, "language_model", inner)
         self.config = self.lm.config
+        stamp_eps(self.lm, self.config.norm_eps)
         self.num_layers = self.config.num_hidden_layers
         p0 = next(model.parameters())
         self.device, self.dtype = p0.device, p0.dtype

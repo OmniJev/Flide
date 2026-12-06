@@ -20,6 +20,7 @@ from ... import lora
 from ...kernels import attention as attn_kernel
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
+from ..base import norm_eps
 
 
 def _merge(linears):
@@ -120,7 +121,7 @@ class FusedDecoder:
         return e.cos().contiguous(), e.sin().contiguous()
 
     def norm(self, h: torch.Tensor, module) -> torch.Tensor:
-        return pw.rms_norm(h, module.weight, module.variance_epsilon, offset=False)
+        return pw.rms_norm(h, module.weight, norm_eps(module), offset=False)
 
     def conv(self, bx: torch.Tensor, weight: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
         """A convolution layer's short convolution of bx [T, C] (causal: `short_conv`; a subclass may read both
@@ -147,9 +148,9 @@ class FusedDecoder:
                 nh, nkv, hd = w["nh"], w["nkv"], w["hd"]
                 qkv = mm(x, w["qkv"])
                 q = pw.gemma_norm_rope(qkv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_layernorm.weight,
-                                       a.q_layernorm.variance_epsilon)
+                                       norm_eps(a.q_layernorm))
                 k = pw.gemma_norm_rope(qkv[:, nh * hd: (nh + nkv) * hd].view(T, nkv, hd), cos, sin,
-                                       a.k_layernorm.weight, a.k_layernorm.variance_epsilon)
+                                       a.k_layernorm.weight, norm_eps(a.k_layernorm))
                 v = qkv[:, (nh + nkv) * hd:].reshape(T, nkv, hd).contiguous()
                 ac = attn_kernel.config(q.device, q.dtype, hd)
                 o = attn_kernel.attention(q, k, v, k, v, meta.tok, meta.k1, meta.tok, meta.R(ac), w["scale"], 0, ac,

@@ -13,7 +13,7 @@ from ...kernels import attention, gpu
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
 from ..pack import PackedBatch
-from ..base import Backbone
+from ..base import Backbone, norm_eps, stamp_eps
 from ..load import blank, build, load_into, share_into
 from .ops import ArenaContext, rotary
 
@@ -44,7 +44,7 @@ def _adjacent(ws) -> bool:
 
 
 def _norm(module, hidden, residual=None):
-    return pw.rms_norm(hidden, module.weight, module.variance_epsilon, residual=residual, offset=False)
+    return pw.rms_norm(hidden, module.weight, norm_eps(module), residual=residual, offset=False)
 
 
 def _project(x, weight, bias):
@@ -258,6 +258,7 @@ class Qwen2(Backbone):
         self.device, self.dtype = model.device, model.dtype
         self.num_layers = len(self.lm.layers)
         self.config = model.config
+        stamp_eps(self.lm, self.config.rms_norm_eps)
         fixed_rope = self.lm.rotary_emb.rope_type in ("default", "linear", "yarn")
         self.cuda_graphs = cuda_graphs and fixed_rope
         self.session_states = fixed_rope and not tensor_parallel

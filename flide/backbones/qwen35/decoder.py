@@ -3,9 +3,9 @@ layers plus gated full-attention layers, 3 to 1).
 
 The weights are the HuggingFace modules of a loaded `Qwen3_5ForCausalLM`. The two token mixers:
 
-- Gated DeltaNet runs twice per layer. The first call covers every prefix of the stream (varlen,
-  `cu_prefix`) and returns each job's final conv window and recurrent state; the second covers every
-  suffix (`cu_suffix`) starting from the state of the suffix's own job. A suffix therefore sees its
+- Gated DeltaNet runs once per layer over the whole stream (kernels/gdn.py, as the flat graphs run it):
+  every prefix, then every suffix starting from the final state of its own job's prefix, and the
+  convolution of a suffix's first tokens reads its prefix's last inputs. A suffix therefore sees its
   prefix and nothing of the other suffixes, as in a forked cache.
 - Full attention is one call of the Triton kernel (kernels/attention.py) over the whole stream, each
   query seeing its job's prefix and its own branch, keys not after the query.
@@ -15,9 +15,9 @@ after the last layer with the final norm. The forward stops after the highest la
 
 The forward works on the HF weights with few, large kernels: projections that read the same input are
 one matrix product (the HF weights become views into the merged matrix, so no memory is added), the
-pointwise work between products runs in a few Triton kernels, fla applies the decay gate, the beta
-sigmoid and grouped value heads inside its kernels, and the convolution output is never concatenated
-and split again. The last layer runs at the read rows only.
+pointwise work between products runs in a few Triton kernels, the Gated DeltaNet kernels apply the
+decay gate, the beta sigmoid and grouped value heads themselves, and the convolution output is never
+concatenated and split again. The last layer runs at the read rows only.
 """
 from __future__ import annotations
 
@@ -28,9 +28,9 @@ import torch
 from ... import lora
 from ...formats.base import FINAL
 from ..pack import PackedBatch
-from ..base import Backbone
+from ..base import Backbone, norm_eps, stamp_eps
 from ...kernels import attention as attn_kernel
-from ...kernels.fp8 import mm, mm_into
+from ...kernels.fp8 import mm
 from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, lerp, merge, qk_norm_rope, rms, rows_ranges, swiglu
 from .ops import gate as gate_out
 
@@ -153,6 +153,8 @@ class _Headless(torch.nn.Module):
 
 class Qwen35(Backbone):
     model_types = ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text")
+    ARCH = "Qwen3_5"           # transformers' class names start so; a mixture of experts adds "Moe"
+    MOE_TYPE = "qwen3_5_moe"   # the model types of the mixture of experts start so
     block_attention = True
     prefix_attention = True
     midloop = None   # (passes, blocks) once set_midloop is called
@@ -200,17 +202,17 @@ class Qwen35(Backbone):
             if nxt is None:
                 return h + d, None
             n1 = self.layers[nxt].input_layernorm
-            return add_rms(h, d, n1.weight, n1.eps, self.xdtype)
+            return add_rms(h, d, n1.weight, norm_eps(n1), self.xdtype)
         h = lerp(start, h + d, 1.0 / self.midloop[0])
         if nxt is None:
             return h, None
         n1 = self.layers[nxt].input_layernorm
-        return h, rms(h, n1.weight, n1.eps, self.xdtype)
+        return h, rms(h, n1.weight, norm_eps(n1), self.xdtype)
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
              loader: str = "direct", quantize: str | None = None, tp: tuple[int, int] | None = None,
-             merge_lora: bool = False, **options) -> "Qwen35":
+             merge_lora: bool = False, weights_prefix: str | None = None, **options) -> "Qwen35":
         """`vision` None loads the vision tower when the checkpoint has one. `loader` "direct" reads the safetensors
         straight onto the device (flide.backbones.load); "hf" uses transformers' from_pretrained (needs accelerate);
         "none" reads no weights (zeros).
@@ -219,7 +221,9 @@ class Qwen35(Backbone):
         in 16 bits either; `calibrate_int8` then smooths them, reading each again from the checkpoint. `tp` (rank, size): this rank's shard of a tensor parallel model
         (runtime/tp.py; with the "direct" loader each tensor is cut to this rank's part as it is read, then quantized,
         so a rank never holds the whole model; otherwise read in 16 bits, cut, then quantized). `merge_lora`: a LoRA adapter merged into the weights as
-        they are read (flide/lora.py)."""
+        they are read (flide/lora.py). `weights_prefix`: the checkpoint keeps the decoder's tensors under this name
+        prefix, beside modules of its own (a decision checkpoint with its own encoders and heads); the direct loader
+        reads them without it and leaves the other tensors out."""
         import transformers
 
         from .. import quant
@@ -230,10 +234,10 @@ class Qwen35(Backbone):
         if vision is None:
             vision = getattr(config, "vision_config", None) is not None
         archs = getattr(config, "architectures", None) or []
-        moe = config.model_type.startswith("qwen3_5_moe")   # a mixture of experts in every layer (kernels/moe.py)
+        moe = config.model_type.startswith(cls.MOE_TYPE)   # a mixture of experts in every layer (kernels/moe.py)
         if moe and tp is not None:
             raise ValueError("Qwen3.5 MoE: no tensor parallelism yet")
-        pre = "Qwen3_5Moe" if moe else "Qwen3_5"
+        pre = cls.ARCH + ("Moe" if moe else "")
         headless = f"{pre}Model" in archs or f"{pre}TextModel" in archs
         if headless:   # a backbone without an output head (decision checkpoints that ship their own readout)
             arch = getattr(transformers, f"{pre}Model" if f"{pre}Model" in archs else f"{pre}TextModel")
@@ -243,6 +247,17 @@ class Qwen35(Backbone):
         else:
             arch, cfg = getattr(transformers, f"{pre}ForCausalLM"), config.get_text_config()
             key_map, skip = [(r"^model\.language_model\.", "model.")], ("model.visual.", "mtp.")
+        if weights_prefix:   # the other tensors go under a name no module has, then are skipped
+            import re
+
+            if loader != "direct":
+                raise ValueError(f"weights_prefix needs the direct loader, not {loader!r}")
+            p = re.escape(weights_prefix)
+            key_map = [(f"^(?!{p})", "unprefixed."), (f"^{p}", "")] + key_map
+            skip = tuple(skip) + ("unprefixed.",)
+        held = cls._load_held(config)   # tensors the backbone reads itself (Qwen4's n-gram table), left to it
+        if held:
+            skip = tuple(skip) + held
         model, cut = None, None
         quant_config = getattr(config, "quantization_config", None) or {}
         checkpoint_fp8 = quant_config.get("quant_method") == "fp8"
@@ -262,15 +277,18 @@ class Qwen35(Backbone):
         else:
             lean = _fp8_target if lean_fp8 or lean_int8 else None
         reread = None
+        built = lean   # what build leaves on the meta device: the held tensors too, until the backbone reads them
+        if held:
+            built = lambda name, _q=lean: name.startswith(held) or (_q is not None and _q(name))
         if loader == "none":
             from ..load import blank, build
 
-            model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=lean)
+            model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=built)
             if lean_int8:   # zeros again in 16 bits where the checkpoint would be read
                 shapes = {n: p.shape for n, p in model.named_parameters() if lean(n)}
                 reread = lambda names: [torch.zeros(shapes[n], device=device, dtype=getattr(torch, dtype))
                                         for n in names]
-            blank(model, torch.device(device), lean=lean, fp8=store, quant=quant)
+            blank(model, torch.device(device), lean=lean, fp8=store, quant=quant, keep=held)
         elif loader == "direct":
             from ..load import build, load_into
 
@@ -279,7 +297,7 @@ class Qwen35(Backbone):
                     model, store, cut = _read_tp(arch, cfg, model_dir, device, dtype, tp, quantize == "fp8", key_map,
                                                  skip, merge_lora)
                 else:
-                    model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=lean)
+                    model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=built)
                     load_into(model, model_dir, device, key_map=key_map, skip=skip, lean=lean, fp8=store,
                               merge=merge_lora, quant=quant)
                     if lean_int8:
@@ -289,6 +307,8 @@ class Qwen35(Backbone):
             except (ValueError, FileNotFoundError) as exc:
                 if native_moe_fp8:
                     raise RuntimeError(f"FP8 MoE direct load failed: {exc}") from exc
+                if weights_prefix:   # transformers would not find the decoder under its prefix
+                    raise
                 import logging
 
                 logging.getLogger("flide.load").warning("direct load failed (%s); using transformers", exc)
@@ -305,8 +325,19 @@ class Qwen35(Backbone):
             model = _Headless(model)
         if quantize == "int8" and not store:   # 16 bits read (transformers, a mixture of experts): calibrate_int8
             quantize = None                    # quantizes from them
-        return cls(model, quantize=quantize, fp8_store=(store, names) if store else None, tp=tp, tp_cut=cut,
-                   int8_reread=reread, **options)
+        bb = cls(model, quantize=quantize, fp8_store=(store, names) if store else None, tp=tp, tp_cut=cut,
+                 int8_reread=reread, **options)
+        if held:
+            bb._read_held(model_dir if loader != "none" else None, key_map)
+        return bb
+
+    @classmethod
+    def _load_held(cls, config) -> tuple:
+        """Name prefixes of the model's tensors the backbone reads itself after loading (none here)."""
+        return ()
+
+    def _read_held(self, model_dir: str | None, key_map) -> None:
+        """Reads the tensors `_load_held` names (`model_dir` None: no weights, zeros)."""
 
     def __init__(self, causal_lm, cuda_graphs: bool = False, quantize: str | None = None, fp8_store=None,
                  tp: tuple[int, int] | None = None, float32_residual: bool = False, tp_cut: list | None = None,
@@ -321,9 +352,11 @@ class Qwen35(Backbone):
         self.vlm = inner if hasattr(inner, "visual") else None   # Qwen3_5Model: vision tower and M-RoPE indexing
         self.lm = inner.language_model if self.vlm is not None else inner
         self.config = self.lm.config
+        stamp_eps(self.lm, self.config.rms_norm_eps)
         self.layers = self.lm.layers[: self.config.num_hidden_layers]
         self.num_layers = len(self.layers)
         self.layer_types = list(self.config.layer_types)
+        self.chunked_prefill = tp is None   # saved states are this process's alone under tensor parallel
         p0 = next(causal_lm.parameters())
         self.device, self.dtype = p0.device, p0.dtype
         self.float32_vision = bool(float32_vision) and self.vlm is not None
@@ -494,6 +527,14 @@ class Qwen35(Backbone):
             h = h.masked_scatter(mask[:, None], feats)
         return h
 
+    def place_media(self, h: torch.Tensor, rows: torch.Tensor, values: list) -> torch.Tensor:
+        """`h`, token embeddings, with the rows of media inside branches (formats.base.Plan.branch_media) written over
+        in place: `rows` the stream rows, `values` what `embed_media` turns into them, in the same order."""
+        feats = self.embed_media(values)
+        if feats.shape[0] != rows.shape[0]:
+            raise ValueError(f"{rows.shape[0]} media rows for {feats.shape[0]} media embeddings")
+        return h.index_copy_(0, rows, feats.to(h.dtype))
+
     def _pixels(self, v: dict, pix: str) -> torch.Tensor:
         """A request's pixel patches on the device, as the image processor gives them (vision.pixels)."""
         from .vision import pixels
@@ -509,6 +550,8 @@ class Qwen35(Backbone):
         h = b.embeds if b.embeds is not None else self.lm.embed_tokens(b.input_ids)
         if b.vision and b.embeds is None:
             h = self.encode_vision(b.input_ids, h, b.vision)
+        if b.media_rows is not None and b.embeds is None:
+            self.place_media(h, b.media_rows, b.media)
         pos3 = b.pos3.view(3, 1, T) if b.pos3 is not None else b.positions.view(1, 1, T).expand(3, 1, T)
         cos, sin = self.lm.rotary_emb(h[None], pos3)
         return h, cos, sin
@@ -725,7 +768,7 @@ class Qwen35(Backbone):
                 and self.layer_types[top - 1] != "linear_attention" and not order[-1][2] else -1)
         h = self.stream(h)
         n0 = self.layers[0].input_layernorm
-        x = rms(h, n0.weight, n0.eps, self.xdtype)
+        x = rms(h, n0.weight, norm_eps(n0), self.xdtype)
         start = None
         for p, (i, first, end) in enumerate(order):
             layer = self.layers[i]
@@ -733,10 +776,7 @@ class Qwen35(Backbone):
                 start = h
             w = self._w[i]
             if self.layer_types[i] == "linear_attention":
-                if len(b.levels) > 1 or b.resumes:
-                    d = self._gated_delta_levels(layer.linear_attn, w, x, b, i)
-                else:
-                    d = self._gated_delta_fused(layer.linear_attn, w, x, b)
+                d = self._gated_delta(layer.linear_attn, w, x, b, i)
             else:
                 if mask is None:
                     mask = self._attn_meta(b)
@@ -744,13 +784,13 @@ class Qwen35(Backbone):
                     rows = b.reads[FINAL]
                     d = self._attention_fused(layer.self_attn, w, x, cos, sin, mask, b, i, rows=rows)
                     n2 = layer.post_attention_layernorm
-                    h, x = add_rms(h.index_select(0, rows), d, n2.weight, n2.eps, self.xdtype)
+                    h, x = add_rms(h.index_select(0, rows), d, n2.weight, norm_eps(n2), self.xdtype)
                     h = h + ffn(w, x)
                     out[FINAL] = final_norm(self.lm.norm, h)
                     return out
                 d = self._attention_fused(layer.self_attn, w, x, cos, sin, mask, b, i)
             n2 = layer.post_attention_layernorm
-            h, x = add_rms(h, d, n2.weight, n2.eps, self.xdtype)
+            h, x = add_rms(h, d, n2.weight, norm_eps(n2), self.xdtype)
             d = ffn(w, x)
             h, x = self.next_input(h, d, order[p + 1][0] if p + 1 < len(order) else None, start if end else None)
             if i + 1 in b.reads:
@@ -759,114 +799,137 @@ class Qwen35(Backbone):
             out[FINAL] = final_norm(self.lm.norm, h[b.reads[FINAL]])
         return out
 
-    def _gated_delta_fused(self, m, w, x, b: PackedBatch):
-        from ...kernels.fla.modules.causal_conv1d.ops import causal_conv1d
-        from ...kernels.fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
+    @staticmethod
+    def _gdn_layout(b: PackedBatch) -> dict:
+        """The batch's stream as Gated DeltaNet slots (kernels/gdn.py `flat`), made once for every layer: each prefix
+        segment one slot, level by level, then each branch one slot. Per token, the stream rows of its three
+        convolution predecessors (T + row past the stream: the saved windows of the resumed jobs, four rows each,
+        oldest input first; -1: none). The state each slot after the first level starts from (a row of the levels'
+        final states), the saved state each first-level slot starts from (the zero row past the resumed ones), and per
+        save point its job, position, final-state row and last four convolution inputs (coded as the predecessors)."""
+        got = b.cache.get("gdn")
+        if got is not None:
+            return got
+        T, Tp, jobs = b.n_tokens, b.n_prefix_tokens, b.jobs
+        resumed = {j: r for r, (j, _, _) in enumerate(b.resumes)}
+        R = len(resumed)
+        size = np.array([len(job.prefix) for job in jobs], np.int64)
+        base = np.concatenate([[0], np.cumsum(size)])   # where each job's prefix positions begin in `codes`
+        codes = np.full(int(base[-1]), -1, np.int64)   # every prefix position: stream row, T + saved row, or -1
+        for j, r in resumed.items():
+            s = jobs[j].start
+            for d in range(1, min(4, s) + 1):
+                codes[base[j] + s - d] = T + 4 * r + 4 - d
+        cu, last, h0, first, ends = [0], {}, [], [], []
+        seg_job, seg_at = [], []   # per prefix slot: its job, the position of its first token
+        at = [job.start for job in jobs]
+        row = 0
+        for k, lv in enumerate(b.levels):
+            lo, cl = lv["lo"], lv["cu_list"]
+            for s, j in enumerate(lv["jobs_list"]):
+                seg_job.append(j)
+                seg_at.append(at[j])
+                at[j] += cl[s + 1] - cl[s]
+                cu.append(lo + cl[s + 1])
+                if k == 0:
+                    first.append(resumed.get(j, R))
+                else:
+                    h0.append(last[j])
+                last[j] = row
+                row += 1
+            ends += [(j, e, last[j]) for _, j, e in lv["ends"]]
+        n = np.diff(np.array(cu, np.int64))
+        rj = np.repeat(np.array(seg_job, np.int64), n)   # every prefix row's job
+        rp = np.arange(Tp) - np.repeat(np.array(cu[:-1], np.int64) - np.array(seg_at, np.int64), n)   # its position
+        codes[base[rj] + rp] = np.arange(Tp)
+        src = np.empty((3, T), np.int32)
+        for d in (1, 2, 3):
+            q = rp - d
+            src[d - 1, :Tp] = np.where(q >= 0, codes[base[rj] + np.maximum(q, 0)], -1)
+        cs = b.cu_suffix_cpu.numpy().astype(np.int64)
+        owner = np.repeat(np.arange(len(jobs)), [len(job.suffixes) for job in jobs])   # every branch's job
+        bid = np.repeat(np.arange(len(owner)), np.diff(cs))   # every branch row's branch
+        row = np.arange(Tp, T)
+        t, j = row - Tp - cs[bid], owner[bid]   # position in the branch, job
+        P = size[j]
+        for d in (1, 2, 3):
+            q = P + t - d
+            src[d - 1, Tp:] = np.where(t >= d, row - d, np.where(q >= 0, codes[base[j] + np.clip(q, 0, P - 1)], -1))
+        cu.extend((Tp + cs[1:]).tolist())
+        h0.extend(np.array([last[k] for k in range(len(jobs))])[owner].tolist())
+        window = None
+        if ends:
+            ej = np.array([j for j, _, _ in ends], np.int64)
+            q = np.array([e for _, e, _ in ends], np.int64)[:, None] + np.arange(-4, 0)
+            window = np.where(q >= 0, codes[base[ej][:, None] + np.maximum(q, 0)], -1).reshape(-1)
+        dev = b.cu_suffix.device
+        cu = np.array(cu, np.int64)
+        per = (np.diff(cu) + 63) // 64   # 64-token chunks per slot: (slot, chunk in the slot) for each
+        chunks = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
+        chunks = np.stack([np.repeat(np.arange(len(per)), per), chunks], 1)
 
-        T, Tp = x.shape[0], b.n_prefix_tokens
+        def ints(x):
+            return torch.tensor(x, dtype=torch.int32).to(dev)
+
+        got = b.cache["gdn"] = {
+            "src": torch.from_numpy(src).to(dev), "cu": torch.from_numpy(cu).to(dev),
+            "chunks": torch.from_numpy(chunks).to(dev),
+            "levels": tuple(len(lv["jobs_list"]) for lv in b.levels), "h0": ints(h0),
+            "first": ints(first) if R else None, "saves": ends,
+            "window": torch.from_numpy(window).to(dev) if ends else None}
+        return got
+
+    def _gdn_out(self, o, z, m):
+        """Gated DeltaNet's output norm: o [T, heads, dv] RMS-normed over dv, times silu of the gate z [T, heads * dv]."""
+        return gated_rms(o, z, m.norm.weight, norm_eps(m.norm))
+
+    def _gated_delta(self, m, w, x, b: PackedBatch, i: int):
+        """Gated DeltaNet of the whole stream in one pass (kernels/gdn.py): the prefixes level by level, resumed jobs
+        from their saved states and convolution windows, then the branches from their prefix's final states. States
+        at the save points go into `b.saved`, the convolution window in its three parts (queries, keys, values), each
+        [channels, 4] with the latest input last."""
+        from ...kernels import gdn
+        from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
+        from ...kernels.fla.utils.hardware import custom_device_ctx
+
+        lay = self._gdn_layout(b)
+        T = x.shape[0]
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
         z = p[:, cd: cd + vd]
-        beta = p[:, cd + vd: cd + vd + nv]
-        a = p[:, cd + vd + nv:]
-        act = m.activation
-        parts = []
-        for lo, hi, heads, dim in ((0, kd, m.num_k_heads, m.head_k_dim), (kd, 2 * kd, m.num_k_heads, m.head_k_dim),
-                                   (2 * kd, cd, nv, m.head_v_dim)):
-            src = p[None, :, lo:hi]
-            cw = w["conv"][lo:hi]
-            yp, st = causal_conv1d(src[:, :Tp], cw, None, activation=act, output_final_state=True,
-                                   cu_seqlens=b.cu_prefix, cu_seqlens_cpu=b.cu_prefix_cpu)
-            ys, _ = causal_conv1d(src[:, Tp:], cw, None, activation=act, initial_state=st.index_select(0, b.branch_job),
-                                  cu_seqlens=b.cu_suffix, cu_seqlens_cpu=b.cu_suffix_cpu)
-            parts.append((yp.view(1, Tp, heads, dim), ys.view(1, T - Tp, heads, dim)))
-        (qp, qs), (kp, ks), (vp, vs) = parts
-        gate = dict(use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=m.A_log, dt_bias=m.dt_bias,
-                    use_beta_sigmoid_in_kernel=True)
-        op, state = chunk_gated_delta_rule(qp, kp, vp, g=a[None, :Tp], beta=beta[None, :Tp], output_final_state=True,
-                                           cu_seqlens=b.cu_prefix, cu_seqlens_cpu=b.cu_prefix_cpu, **gate)
-        os_, _ = chunk_gated_delta_rule(qs, ks, vs, g=a[None, Tp:], beta=beta[None, Tp:],
-                                        initial_state=state.index_select(0, b.branch_job), output_final_state=False,
-                                        cu_seqlens=b.cu_suffix, cu_seqlens_cpu=b.cu_suffix_cpu, **gate)
-        out = torch.empty(T, w["out"].shape[0], device=x.device, dtype=x.dtype)
-        mm_into(gated_rms(op[0], z[:Tp], m.norm.weight, m.norm.variance_epsilon), w["out"], out[:Tp])
-        mm_into(gated_rms(os_[0], z[Tp:], m.norm.weight, m.norm.variance_epsilon), w["out"], out[Tp:])
-        return out
-
-    def _gated_delta_levels(self, m, w, x, b: PackedBatch, i: int):
-        """Gated DeltaNet when prefixes resume from saved states or are cut at marks: one call per prefix level,
-        each starting from the conv window and recurrent state (float32) the level before left, then the suffixes.
-        States at the marks are saved into `b.saved`."""
-        from ...kernels.fla.modules.causal_conv1d.ops import causal_conv1d
-        from ...kernels.fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
-
-        T, Tp, J = x.shape[0], b.n_prefix_tokens, b.n_jobs
-        kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
-        cd = 2 * kd + vd
-        p = mm(x, w["in"])
-        z = p[:, cd: cd + vd]
-        beta = p[:, cd + vd: cd + vd + nv]
-        a = p[:, cd + vd + nv:]
-        act = m.activation
-        spec = ((0, kd, m.num_k_heads, m.head_k_dim), (kd, 2 * kd, m.num_k_heads, m.head_k_dim),
-                (2 * kd, cd, nv, m.head_v_dim))
-        gate = dict(use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=m.A_log, dt_bias=m.dt_bias,
-                    use_beta_sigmoid_in_kernel=True)
-        conv: list = [None, None, None]
-        S = None
+        S0 = saved = None
         if b.resumes:
-            entry0 = b.resumes[0][1]
-            ref = entry0.states[b.resumes[0][2]]
-            conv = [x.new_zeros((J,) + tuple(t.shape), dtype=t.dtype) for t in ref["conv"][i]]
-            S = torch.zeros((J,) + tuple(ref["S"][i].shape), device=x.device, dtype=torch.float32)
-            for j, entry, start in b.resumes:
+            R = len(b.resumes)
+            ref = b.resumes[0][1].states[b.resumes[0][2]]["S"][i]
+            S0 = torch.zeros((R + 1,) + tuple(ref.shape), device=x.device, dtype=torch.float32)
+            saved = p.new_empty(4 * R, cd)
+            for r, (_, entry, start) in enumerate(b.resumes):
                 st = entry.states[start]
-                S[j].copy_(st["S"][i])
-                for c, t in zip(conv, st["conv"][i]):
-                    c[j].copy_(t)
-        outs = []
-        for lv in b.levels:
-            lo, hi, jobs = lv["lo"], lv["hi"], lv["jobs"]
-            ys = []
-            for part, (plo, phi, heads, dim) in enumerate(spec):
-                init = conv[part].index_select(0, jobs) if conv[part] is not None else None
-                y, st = causal_conv1d(p[None, lo:hi, plo:phi], w["conv"][plo:phi], None, activation=act,
-                                      initial_state=init, output_final_state=True, cu_seqlens=lv["cu"],
-                                      cu_seqlens_cpu=lv["cu_cpu"])
-                if conv[part] is None:
-                    conv[part] = st.new_zeros((J,) + tuple(st.shape[1:]))
-                conv[part].index_copy_(0, jobs, st)
-                ys.append(y.view(1, hi - lo, heads, dim))
-            q, k, v = ys
-            init = S.index_select(0, jobs) if S is not None else None
-            o, st = chunk_gated_delta_rule(q, k, v, g=a[None, lo:hi], beta=beta[None, lo:hi], initial_state=init,
-                                           output_final_state=True, cu_seqlens=lv["cu"], cu_seqlens_cpu=lv["cu_cpu"],
-                                           **gate)
-            if S is None:
-                S = torch.zeros((J,) + tuple(st.shape[1:]), device=x.device, dtype=torch.float32)
-            S.index_copy_(0, jobs, st.float())
-            for _, j, e in lv["ends"]:
+                S0[r].copy_(st["S"][i])
+                saved[4 * r: 4 * r + 4].copy_(torch.cat(st["conv"][i]).T)
+        fused = m.head_k_dim == 128   # the convolution L2-normalizes heads of one 128-channel block itself
+        with custom_device_ctx(x.device.index):
+            a, beta = gdn.gates(p, nv)
+            q, k, v = gdn.conv(p, w["conv"], lay["src"], kd, vd, saved=saved, l2norm_heads=128 if fused else 0)
+            q, k = q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim)
+            if not fused:
+                q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
+            o, ht = gdn.flat(q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, lay["cu"],
+                             lay["chunks"], lay["levels"], lay["h0"], resume=S0, resume_idx=lay["first"], prepared=True)
+        if lay["saves"]:
+            idx = lay["window"]
+            rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))
+            if saved is not None:
+                rows = torch.where((idx >= T)[:, None], saved.index_select(0, (idx - T).clamp(min=0)), rows)
+            rows = torch.where((idx >= 0)[:, None], rows, 0).view(-1, 4, cd)
+            parts = ((0, kd), (kd, 2 * kd), (2 * kd, cd))
+            for n, (j, e, r) in enumerate(lay["saves"]):
                 rec = b.saved.setdefault(j, {"states": {}, "kv": {}})["states"].setdefault(e, {"S": {}, "conv": {}})
-                rec["S"][i] = S[j].clone()
-                rec["conv"][i] = [c[j].clone() for c in conv]
-            outs.append(o)
-        op = torch.cat(outs, 1) if len(outs) > 1 else outs[0]
-        bj = b.branch_job
-        ys = []
-        for part, (plo, phi, heads, dim) in enumerate(spec):
-            y, _ = causal_conv1d(p[None, Tp:, plo:phi], w["conv"][plo:phi], None, activation=act,
-                                 initial_state=conv[part].index_select(0, bj), cu_seqlens=b.cu_suffix,
-                                 cu_seqlens_cpu=b.cu_suffix_cpu)
-            ys.append(y.view(1, T - Tp, heads, dim))
-        qs, ks, vs = ys
-        os_, _ = chunk_gated_delta_rule(qs, ks, vs, g=a[None, Tp:], beta=beta[None, Tp:],
-                                        initial_state=S.index_select(0, bj), output_final_state=False,
-                                        cu_seqlens=b.cu_suffix, cu_seqlens_cpu=b.cu_suffix_cpu, **gate)
-        out = torch.empty(T, w["out"].shape[0], device=x.device, dtype=x.dtype)
-        mm_into(gated_rms(op[0], z[:Tp], m.norm.weight, m.norm.variance_epsilon), w["out"], out[:Tp])
-        mm_into(gated_rms(os_[0], z[Tp:], m.norm.weight, m.norm.variance_epsilon), w["out"], out[Tp:])
-        return out
+                rec["S"][i] = ht[r].clone()
+                rec["conv"][i] = [rows[n, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts]
+        y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
+        return mm(y, w["out"])
 
     def _attn_meta(self, b: PackedBatch):
         """Token metadata and per-block key ranges for the Triton kernel, built once per batch."""
@@ -900,7 +963,7 @@ class Qwen35(Backbone):
             k = p[:, nh * 2 * hd: nh * 2 * hd + nkv * hd].view(T, nkv, hd)
             v = p[:, nh * 2 * hd + nkv * hd:].view(T, nkv, hd)
             _, tok, R, cfg, k1, qr = mask
-            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
+            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
             tq = tok
         if b is None or b.ctx is None:
             o = attn_kernel.attention(q, k, v, k, v, tq, tok, tok, R, m.scaling, 0, cfg, qranges=qr)

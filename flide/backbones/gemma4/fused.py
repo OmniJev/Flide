@@ -23,15 +23,18 @@ from ...kernels import attention as attn_kernel
 from ...kernels import moe as moe_kernel
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm
-
-
-def _eps(norm) -> float:
-    """A Gemma 4 RMSNorm's epsilon: `eps` up to transformers 5.25, `variance_epsilon` from 5.26."""
-    return norm.eps if hasattr(norm, "eps") else norm.variance_epsilon
+from ..base import norm_eps
 
 
 def _geglu(a, b):
     return pw.geglu(a, b)
+
+
+def _all_reduce(x: torch.Tensor) -> None:
+    """The ranks' partial sums of a product added in place (tensor parallelism)."""
+    import torch.distributed as dist
+
+    dist.all_reduce(x)
 
 
 def rmm(x, w):
@@ -78,9 +81,11 @@ def quantize_dense(weights: list[dict]) -> int:
 
 
 class FusedDecoder:
-    def __init__(self, lm, store=None, float32_residual: bool = False):
+    def __init__(self, lm, store=None, float32_residual: bool = False, reduce: bool = False):
         """`store`: (float8 copies by parameter name, module names) for projections the loader read as float8 (their
-        modules' weights stay on the meta device); their merged weights are built from those copies."""
+        modules' weights stay on the meta device); their merged weights are built from those copies. `reduce`: the
+        weights are this rank's part under tensor parallelism (tp.py), so the output and down projections' partial sums
+        are added across the ranks."""
         from ...kernels.fp8 import Fp8Weight
 
         self.lm = lm
@@ -88,6 +93,7 @@ class FusedDecoder:
         self.ple = bool(self.cfg.hidden_size_per_layer_input)
         self.dtype = lm.layers[0].mlp.gate_proj.weight.dtype   # merged at this dtype; a cast needs a new decoder
         self.float32_residual = bool(float32_residual)
+        self.reduce = bool(reduce)
         if self.float32_residual and (self.ple or getattr(self.cfg, "enable_moe_block", False)):
             raise ValueError("gemma4: a float32 residual stream runs on a dense decoder without per-layer inputs")
         self.w = []
@@ -138,7 +144,7 @@ class FusedDecoder:
         T, n = ids.shape[0], ids.shape[-1]
         norm = lm.per_layer_projection_norm
         p = mm(emb, lm.per_layer_model_projection.weight) * lm.per_layer_model_projection_scale
-        p = pw.rms_norm(p.view(-1, n), norm.weight, _eps(norm), offset=False).view(T, -1, n)
+        p = pw.rms_norm(p.view(-1, n), norm.weight, norm_eps(norm), offset=False).view(T, -1, n)
         return (p + ids) * lm.per_layer_input_scale
 
     def __call__(self, emb, llm, pos, masks, top: int | None = None, reads: dict | None = None, rows=None):
@@ -158,7 +164,7 @@ class FusedDecoder:
         dt = self.dtype if self.float32_residual else None   # the products' inputs, rounded once from the stream
         if reads and 0 in reads:
             out[0] = emb[reads[0]]
-        x = pw.rms_norm(h, layers[0].input_layernorm.weight, _eps(layers[0].input_layernorm), offset=False, dtype=dt)
+        x = pw.rms_norm(h, layers[0].input_layernorm.weight, norm_eps(layers[0].input_layernorm), offset=False, dtype=dt)
         shared: dict[str, tuple] = {}
         for i in range(top):
             layer, w = layers[i], self.w[i]
@@ -171,19 +177,19 @@ class FusedDecoder:
                 Tq = rows.shape[0]
                 q = pw.gemma_norm_rope(rmm(x.index_select(0, rows), w["qkv"][: nh * hd]).view(Tq, nh, hd),
                                        cos.index_select(0, rows), sin.index_select(0, rows), a.q_norm.weight,
-                                       _eps(a.q_norm))
+                                       norm_eps(a.q_norm))
                 kv, c0 = None if a.is_kv_shared_layer else mm(x, w["qkv"][nh * hd:]), 0
             else:
                 Tq = T
                 kv, c0 = mm(x, w["qkv"]), nh * hd
-                q = pw.gemma_norm_rope(kv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_norm.weight, _eps(a.q_norm))
+                q = pw.gemma_norm_rope(kv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_norm.weight, norm_eps(a.q_norm))
             if a.is_kv_shared_layer:
                 k, v = shared[a.layer_type]
             else:
                 kr = kv[:, c0: c0 + nkv * hd].view(T, nkv, hd)
                 vr = kv[:, c0 + nkv * hd:].view(T, nkv, hd) if a.v_proj is not None else kr
-                k = pw.gemma_norm_rope(kr, cos, sin, a.k_norm.weight, _eps(a.k_norm))
-                v = pw.gemma_norm_rope(vr, None, None, None, _eps(a.v_norm))
+                k = pw.gemma_norm_rope(kr, cos, sin, a.k_norm.weight, norm_eps(a.k_norm))
+                v = pw.gemma_norm_rope(vr, None, None, None, norm_eps(a.v_norm))
                 if a.store_full_length_kv:
                     shared[a.layer_type] = (k, v)
             k1, v1 = (k, v) if meta.ctx is None else meta.ctx.keys(a, k, v)
@@ -201,6 +207,8 @@ class FusedDecoder:
                                           ac)
             m_ = rmm if last else mm   # the read rows of the last layer: products whose sums ignore the row count
             d = m_(o.reshape(Tq, nh * hd), w["o"])
+            if self.reduce:
+                _all_reduce(d)
             # the attention's tensors go before the MLP and its input once read (shared keys stay in `shared`): the
             # peak of a long packed batch is the MLP alone, and the session store sized after it keeps the rest
             q = k = v = k1 = v1 = o = kv = kr = vr = None
@@ -214,6 +222,8 @@ class FusedDecoder:
             gu = None
             d = m_(g, w["down"])
             g = None
+            if self.reduce:
+                _all_reduce(d)
             if "moe" in w:
                 d = self._moe(layer, w["moe"], h, d, eps)
             nxt = layers[i + 1].input_layernorm.weight if i + 1 < top else None
@@ -243,6 +253,6 @@ class FusedDecoder:
 
     def final(self, h: torch.Tensor) -> torch.Tensor:
         norm = self.lm.norm
-        return pw.rms_norm(h, norm.weight, _eps(norm), offset=False, dtype=self.dtype)
+        return pw.rms_norm(h, norm.weight, norm_eps(norm), offset=False, dtype=self.dtype)
 
 # SPDX-License-Identifier: Apache-2.0

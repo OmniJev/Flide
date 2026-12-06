@@ -7,6 +7,7 @@ import torch
 
 from ... import settings
 from ...kernels import pointwise as pw
+from ..base import norm_eps
 
 
 def merge(linears) -> torch.Tensor:
@@ -34,7 +35,7 @@ def rms(x, w, eps: float, dtype=None):
 
 
 def final_norm(norm, h):
-    return pw.rms_norm(h, norm.weight, norm.eps) if settings.batch_invariant else norm(h)
+    return pw.rms_norm(h, norm.weight, norm_eps(norm)) if settings.batch_invariant else norm(h)
 
 
 def add_rms(h, d, w, eps: float, dtype=None):
@@ -100,10 +101,10 @@ def last_qkv(m, w, x, rows, cos, sin):
     _, wq, wkv = split
     T = x.shape[0]
     kv = mm(x, wkv)
-    k = norm_rope(kv[:, : nkv * hd].view(T, nkv, hd), cos, sin, m.k_norm.weight, m.q_norm.eps)
+    k = norm_rope(kv[:, : nkv * hd].view(T, nkv, hd), cos, sin, m.k_norm.weight, norm_eps(m.q_norm))
     v = kv[:, nkv * hd:].view(T, nkv, hd)
     qg = mm(x.index_select(0, rows), wq).view(-1, nh, 2 * hd)
-    q = norm_rope(qg[..., :hd], cos.index_select(0, rows), sin.index_select(0, rows), m.q_norm.weight, m.q_norm.eps)
+    q = norm_rope(qg[..., :hd], cos.index_select(0, rows), sin.index_select(0, rows), m.q_norm.weight, norm_eps(m.q_norm))
     return q, qg[..., hd:], k, v
 
 
