@@ -24,9 +24,16 @@ which sits where its text would. A clip is averaged to mono, resampled to the fe
 torchaudio's windowed sinc) and read as its log-mel frames (`lfm3_audio`), as its processor does; its markup is
 `<|vision_start|>`, one `<|audio|>` per eight frames, `<|vision_end|>`. A sequence holding a spoken question carries
 its own media (Plan.vision a list).
+
+A checkpoint whose release ships the typed questions (d1-2B, d1-Omni-2B: its pointer.py, box.py and parsing.py) also
+answers text, number and date reads from the state, numbers estimated on a range, a box or every box of a thing in the
+request's one picture, and a choice with `multiple` (reads.py). The release's code for these is ported in the package
+flide-d1-typed, installed apart under the LFM Open License; without it such a checkpoint refuses typed questions
+with a message naming the package, and answers the other three types as before.
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import math
@@ -52,6 +59,8 @@ POOL = ([chr(c) for c in range(ord("A"), ord("Z") + 1)] + [f"{i:02d}" for i in r
 PLACEHOLDER = re.compile(r"^opt\d+$")
 VISION_START, IMAGE, VISION_END, AUDIO = "<|vision_start|>", "<|image|>", "<|vision_end|>", "<|audio|>"
 SPOKEN = "\ue000"   # a spoken question's place in its text until its clip's markup replaces it
+TYPED_PACKAGE = ("typed questions on d1 need the package flide-d1-typed (LFM Open License v1.0): "
+                 "pip install flide-d1-typed")
 # LFM3-Omni's feature extractor (Lfm3OmniFeatureExtractor), overridden by processor_config.json
 LFM3_AUDIO = {"feature_extractor_type": "Lfm3OmniFeatureExtractor", "feature_size": 128, "sampling_rate": 16000,
               "n_fft": 400, "hop_length": 160, "win_length": 400, "log_floor": -12.0, "normalization_offset": 4.0,
@@ -233,6 +242,26 @@ class D1(Format):
                 raise ValueError("d1: calibration temperatures per question kind are not supported yet")
             self.temperature = float(cal.get("default", 1.0))
         self._specials = None
+        # typed questions (reads.py) where the release ships them: an LFM3 checkpoint under "set" with its pointer
+        self.calibration = None
+        self.typed_package = True
+        if self.lfm3 and self.set_size and all((d / f).is_file() for f in ("pointer.py", "box.py", "parsing.py")):
+            from .reads import TYPED_TYPES
+
+            self.question_types = Format.question_types | TYPED_TYPES
+            self.typed_package = importlib.util.find_spec("flide_d1_typed") is not None
+        if "text" in self.question_types and self.typed_package:
+            from flide_d1_typed.box import EDGE_READS
+            from flide_d1_typed.calibration import Calibration
+            from flide_d1_typed.prompt import PROMPTS
+
+            tok = self.tokenizer
+            tok.d1_codes, tok.d1_numbers = self.codes, bool(raw.get("d1_numbers", False))
+            tok.d1_box_edges, tok.d1_prompt = raw.get("d1_box_edges") or "median", raw.get("d1_prompt") or 1
+            if tok.d1_box_edges not in EDGE_READS or tok.d1_prompt not in PROMPTS:
+                raise ValueError(f"d1: box edges {tok.d1_box_edges!r} or prompt {tok.d1_prompt!r} is not supported")
+            if (d / "calibration.json").is_file():
+                self.calibration = Calibration.load(d / "calibration.json")
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -387,7 +416,14 @@ class D1(Format):
         qs = list(request.questions.items())
         if not qs:
             raise ValueError("no questions")
-        groups = [self.groups(q) for _, q in qs]
+        from .reads import is_typed
+
+        typed = any(is_typed(q) for _, q in qs)
+        if typed and "text" not in self.question_types:
+            raise ValueError("this checkpoint answers noul, choice and score questions only")
+        if typed and not self.typed_package:
+            raise ValueError(TYPED_PACKAGE)
+        groups = [None if is_typed(q) else self.groups(q) for _, q in qs]
         refs = getattr(request, "images", None) or []
         clips = getattr(request, "audio", None) or []
         if not isinstance(clips, list):
@@ -398,6 +434,10 @@ class D1(Format):
         state = request.state
         enc = lambda s: self.tokenizer.encode(s, add_special_tokens=False)
         vision = None
+        if typed:
+            from .reads import check
+
+            check(self, qs, len(refs))
         if self.set_size:   # "set": the state and up to set_size questions one sequence, every one read at its end
             media, pictures = "", {}
             if refs:   # LFM3-VL: the pictures head the state of every sequence, as its processor writes them
@@ -412,26 +452,33 @@ class D1(Format):
             heard = [self.clip(c) for c in clips]   # LFM3-Omni: the clips after the pictures
             media += "".join(self.audio_markup(n) for _, n in heard)
             voices = [None if v is None else self.clip(v) for v in said]
-            suffixes = [self.suffix_text(q, "" if v is None else self.audio_markup(v[1])) for (_, q), v in zip(qs, voices)]
             head = self.prefix_text(state, media)
-            header = "" if state is None else "QUESTION:\n"   # the release's question_header
-            seqs, segments, reads, own = [], [], [], []
-            for k in range(0, len(qs), self.set_size):
-                group = suffixes[k: k + self.set_size]
-                ids = enc(head + group[0])
-                state_end = len(ids) - len(enc(group[0]))
-                ends = [len(ids)]
-                for sfx in group[1:]:
-                    ids = ids + enc(header + sfx)
-                    ends.append(len(ids))
-                seqs.append(ids)
-                segments.append((state_end, *ends))
-                reads.append((Read(HEAD, positions=tuple(e - 1 for e in ends)),))
-                own.append(self.media_inputs(pictures, heard + [v for v in voices[k: k + self.set_size] if v]))
+            if typed:   # each question read at its named slots, a read also at the state positions (reads.py)
+                from .reads import set_plan
+
+                seqs, segments, reads, data = set_plan(self, qs, state, head, voices, groups, SPOKEN, HEAD)
+            else:
+                suffixes = [self.suffix_text(q, "" if v is None else self.audio_markup(v[1]))
+                            for (_, q), v in zip(qs, voices)]
+                header = "" if state is None else "QUESTION:\n"   # the release's question_header
+                seqs, segments, reads = [], [], []
+                for k in range(0, len(qs), self.set_size):
+                    group = suffixes[k: k + self.set_size]
+                    ids = enc(head + group[0])
+                    state_end = len(ids) - len(enc(group[0]))
+                    ends = [len(ids)]
+                    for sfx in group[1:]:
+                        ids = ids + enc(header + sfx)
+                        ends.append(len(ids))
+                    seqs.append(ids)
+                    segments.append((state_end, *ends))
+                    reads.append((Read(HEAD, positions=tuple(e - 1 for e in ends)),))
+                data = [(name, q.type, groups[k]) for k, (name, q) in enumerate(qs)]
+            own = [self.media_inputs(pictures, heard + [v for v in voices[k: k + self.set_size] if v])
+                   for k in range(0, len(qs), self.set_size)]
             total = sum(len(x) for x in seqs)
             if total > self.max_request_tokens:
                 raise ValueError(f"request is {total} tokens, limit is {self.max_request_tokens}")
-            data = [(name, q.type, groups[k]) for k, (name, q) in enumerate(qs)]
             # a spoken question's clip sits in its own sequence: then each sequence carries its own media
             vision = own if any(voices) else own[0]
             return Plan([], seqs, reads, data, attention="set", segments=segments, vision=vision)
@@ -546,6 +593,12 @@ class D1(Format):
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
         import torch
 
+        from .reads import TypedData, answers as typed_answers
+
+        if isinstance(plan.data, TypedData):
+            usage = Usage(input_tokens=plan.tokens, output_tokens=0)
+            return (SystemOneResponse(model="", answers=typed_answers(self, request, plan, outputs), usage=usage),
+                    {"format": "d1", "tokens": plan.tokens})
         flat = sorted({i for _, _, gs in plan.data for g in gs for i in g})
         at = {t: k for k, t in enumerate(flat)}
         if plan.attention == "set":   # every sequence's read rows, in question order
@@ -556,30 +609,32 @@ class D1(Format):
         picked = (h @ w.T).tolist()
         answers = {}
         for (name, kind, gs), logits in zip(plan.data, picked):
-            scores = [max(logits[at[i]] for i in g) for g in gs]
-            if self.temperature != 1.0:
-                scores = [x / self.temperature for x in scores]
-            m = max(scores)
-            w = [math.exp(s - m) for s in scores]
-            z = sum(w)
-            probs = [x / z for x in w]
-            q = request.questions[name]
-            if kind == "noul":
-                answers[name] = make_noul(probs[0])
-            elif kind == "choice":
-                answers[name] = make_choice([str(k) for k in q.criteria], probs)
-            elif self.lfm3:   # its release answers a score's median level: the first whose cumulative probability is 1/2
-                mass, level = 0.0, len(probs) - 1
-                for i, x in enumerate(probs):
-                    mass += x
-                    if mass >= 0.5:
-                        level = i
-                        break
-                answers[name] = make_score(list(q.criteria), probs).model_copy(update={"score": float(level)})
-            else:
-                answers[name] = make_score(list(q.criteria), probs)
+            answers[name] = self._answer(request.questions[name], kind, [max(logits[at[i]] for i in g) for g in gs])
         usage = Usage(input_tokens=plan.tokens, output_tokens=0)
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "d1", "tokens": plan.tokens}
+
+
+    def _answer(self, q, kind: str, scores: list[float]):
+        """A noul, choice or score answer from each option's best logit."""
+        if self.temperature != 1.0:
+            scores = [x / self.temperature for x in scores]
+        m = max(scores)
+        w = [math.exp(s - m) for s in scores]
+        z = sum(w)
+        probs = [x / z for x in w]
+        if kind == "noul":
+            return make_noul(probs[0])
+        if kind == "choice":
+            return make_choice([str(k) for k in q.criteria], probs)
+        if self.lfm3:   # its release answers a score's median level: the first whose cumulative probability is 1/2
+            mass, level = 0.0, len(probs) - 1
+            for i, x in enumerate(probs):
+                mass += x
+                if mass >= 0.5:
+                    level = i
+                    break
+            return make_score(list(q.criteria), probs).model_copy(update={"score": float(level)})
+        return make_score(list(q.criteria), probs)
 
 
 from . import omni  # noqa: E402,F401  (d1-omni-600M: a family and a backbone of its own)
