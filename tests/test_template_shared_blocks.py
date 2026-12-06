@@ -90,6 +90,52 @@ class SharedBlocksTest(unittest.TestCase):
             missing.plan(request("first"))
 
 
+FORKED = ("{{ questions | map(attribute='instructions') | unique | join(',') }}|{{ state }}|"
+          "{{ fork if questions | map(attribute='instructions') | unique | list | length > 1 else '' }}"
+          "{{ question.instructions }}?")
+
+
+class ForkBlocksTest(unittest.TestCase):
+    """attention "blocks" with {{ fork }}: the block is the prompt's longest common token prefix with its text before
+    the fork (the training rule of the checkpoints that place one); a prompt rendered without it is one block."""
+
+    def test_fork_shares_the_text_before_it(self):
+        family = template(attention="blocks", prompt=FORKED)
+        plan = family.plan(request("first", "second"))
+        block = "first,second|material|"
+        self.assertEqual(plan.attention, "blocks")
+        self.assertEqual(plan.prefix, list(map(ord, block)))
+        self.assertEqual(plan.suffixes, [list(map(ord, text + "?")) for text in ("first", "second")])
+        pieces = split_plan(0, plan, budget=plan.tokens)
+        self.assertTrue(pieces[0].job.blocks)
+        self.assertEqual(pack([pieces[0].job], "cpu").n_prefix_tokens, len(block))
+
+    def test_prompt_without_its_fork_is_one_block(self):
+        family = template(attention="blocks", prompt=FORKED)
+        alone = family.plan(request("first"))
+        same = family.plan(request("first", "first"))
+        self.assertEqual(alone.prefix, [])
+        self.assertEqual(alone.suffixes, [list(map(ord, "first|material|first?"))])
+        self.assertEqual(same.prefix, [])
+        self.assertEqual(same.suffixes, alone.suffixes * 2)
+
+    def test_fork_leaves_the_prompt_text_unchanged(self):
+        forked = template(attention="blocks", prompt=FORKED).plan(request("first", "second"))
+        causal = template(prompt=FORKED).plan(request("first", "second"))
+        self.assertEqual([forked.prefix + s for s in forked.suffixes], [causal.prefix + s for s in causal.suffixes])
+
+    def test_fork_errors(self):
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            template(attention="blocks", prompt="{{ state }}{{ fork }}{{ fork }}{{ question.instructions }}").plan(
+                request("first", "second"))
+        with self.assertRaisesRegex(ValueError, "different places"):
+            template(attention="blocks", prompt="{{ state }}{{ fork if question.instructions == 'first' else '' }}"
+                                                "{{ question.instructions }}").plan(request("first", "second"))
+        with self.assertRaisesRegex(ValueError, "empty shared block"):
+            template(attention="blocks", prompt="{{ fork }}{{ state }}{{ question.instructions }}").plan(
+                request("first", "second"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -28,8 +28,10 @@ the model is asked and read:
                shared (a request's images are read again in each); "causal" (the default) shares the state between
                questions; "prefix": the request, through the last occurrence of the text "prefix_ends", is read both
                ways and shared, and each question's tail after it one way; "blocks": the same shared prefix, with
-               each question reading both ways within its own tail in the full-attention layers. Both shared-prefix
-               modes are text only
+               each question reading both ways within its own tail in the full-attention layers. Instead of
+               "prefix_ends", a "blocks" prompt may hold {{ fork }} (an empty string) where its shared block ends: the
+               block is then the prompt's longest common token prefix with its text before the fork, and a prompt
+               rendered without the fork is read both ways whole. Both shared-prefix modes are text only
   images       {"min_pixels", "max_pixels"}: the model reads a request's images (data URLs or base64), ahead of the text of
                the last user turn as one image block each, resized by the checkpoint's processor within those bounds;
                without it images are refused. max_prompt_tokens counts the images' tokens
@@ -45,7 +47,7 @@ a directory of another name) is served with --format template --format-arg spec=
 
 Template variables: state, state_text, question (key, type, instructions, criteria, given: the fields the request
 wrote), options (label, key, description, index) in the prompt's order, questions (every question of the request, in
-its order, as question is). Filters: describe (a string as it is, anything else
+its order, as question is), fork (empty; see attention). Filters: describe (a string as it is, anything else
 JSON), text (the same with compact separators) and json (indent, compact); test: matching(pattern); functions:
 refuse(message), which turns the request down, boundary(), where the text before and after is tokenized apart, and
 labels_for(type, n), the labels a question of that type and n options reads. Every question is its own prompt and the state comes first, so the questions fork where their
@@ -63,6 +65,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
 from .schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from .registry import register
@@ -160,6 +163,7 @@ class Template(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, spec: dict | str | None = None):
         import jinja2
+        import jinja2.meta
         import jinja2.sandbox
         import transformers
 
@@ -174,7 +178,7 @@ class Template(Format):
             raise ValueError(f"{model_dir}: no template configuration")
         self.spec = spec = {k: (v if k in ("messages", "prompt", "match") else _value(v, model_dir))
                             for k, v in spec.items()}
-        self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        self.tokenizer = tokenizer or load_tokenizer(model_dir)
         self._pieces, self._cut_checks = Pieces(self.tokenizer), 0
         env = jinja2.sandbox.ImmutableSandboxedEnvironment(keep_trailing_newline=True, undefined=jinja2.StrictUndefined)
         env.filters["describe"] = _describe
@@ -189,6 +193,9 @@ class Template(Format):
             raise ValueError("a template configuration has either messages or prompt")
         self.messages = [(m["role"], env.from_string(m["content"])) for m in spec.get("messages", ())]
         self.prompt = env.from_string(spec["prompt"]) if "prompt" in spec else None
+        sources = [m["content"] for m in spec.get("messages", ())] + ([spec["prompt"]] if "prompt" in spec else [])
+        forks = any("fork" in jinja2.meta.find_undeclared_variables(env.parse(src)) for src in sources)
+        self.fork_mark = f"FLIDE_FORK_{uuid.uuid4().hex}"
         self.reply = spec.get("reply", "")
         self.thinking = bool(spec.get("thinking", False))
         self.noul = list(spec.get("noul", ["false", "true"]))
@@ -205,11 +212,13 @@ class Template(Format):
             raise ValueError("attention is causal, bidirectional, prefix or blocks")
         self.attention = "blocks" if attention == "bidirectional" else attention
         shared = attention in ("prefix", "blocks")
-        if shared != ("prefix_ends" in spec) or (shared and self.images is not None):
-            raise ValueError("attention prefix and blocks take prefix_ends and no images")
+        self.fork = attention == "blocks" and "prefix_ends" not in spec and forks
+        if (shared and not self.fork) != ("prefix_ends" in spec) or (shared and self.images is not None):
+            raise ValueError("attention prefix and blocks take prefix_ends (blocks: or a {{ fork }} in the prompt) "
+                             "and no images")
         self.prefix_ends = (self.tokenizer(spec["prefix_ends"], add_special_tokens=False)["input_ids"]
-                            if shared else None)
-        if attention == "blocks" and not self.prefix_ends:
+                            if shared and not self.fork else None)
+        if attention == "blocks" and not self.fork and not self.prefix_ends:
             raise ValueError("attention blocks requires a nonempty prefix_ends")
         st = spec.get("state")
         self.state_text = env.from_string(st["text"]) if st else None
@@ -231,8 +240,8 @@ class Template(Format):
 
     def _render(self, request_state: Any, kind: str, q: Any, keys: list[str], descs: list[Any], labels: list[str],
                 state_text: str | None = None, qid: str | None = None, questions: list | None = None,
-                images: int = 0) -> str:
-        ctx = {"state": request_state, "state_text": state_text, "questions": questions or [],
+                images: int = 0, fork: str = "") -> str:
+        ctx = {"state": request_state, "state_text": state_text, "questions": questions or [], "fork": fork,
                "question": {"key": qid, "type": kind, "instructions": q.instructions if q is not None else "s",
                             "given": sorted(q.model_fields_set) if q is not None else ["criteria", "instructions", "type"],
                             "criteria": None if q is None else (_given(q.criteria) if kind == "noul" else q.criteria)},
@@ -458,6 +467,10 @@ class Template(Format):
                 raise ValueError(f"the questions leave no room for the state within {self.max_prompt_tokens} tokens")
         else:
             raise ValueError(f"prompt is over {self.max_prompt_tokens} tokens")
+        if self.fork:
+            marked = [self._render(request.state, kind, q, keys, descs, labels, state_text, qid, everyone,
+                                   fork=self.fork_mark) for qid, q, kind, keys, descs, labels in questions]
+            return self._fork_plan(texts, marked, [head + t for t in tails], data)
         if self.prefix_ends is not None:
             rows = [head + t for t in tails]
             end = self._prefix_end(rows[0])
@@ -488,6 +501,31 @@ class Template(Format):
         if self.attention == "blocks":   # sequences of their own, each starting with the head that holds the images
             return Plan([], [prefix + s for s in suffixes], (READ,), data, vision=vision, attention="blocks")
         return Plan(prefix, suffixes, (READ,), data, vision=vision)
+
+    def _fork_plan(self, texts: list[str], marked: list[str], rows: list[list[int]], data) -> Plan:
+        """attention "blocks" with {{ fork }}: the shared block of each prompt (rows, its token ids) is its longest common
+        token prefix with the tokens of its text before the fork (`marked`, the prompts rendered with the mark there),
+        the rule the checkpoints that place a fork were trained with; prompts rendered without the fork are read both
+        ways whole, each a sequence of its own."""
+        blocks = set()
+        for text, m in zip(texts, marked):
+            cut = m.find(self.fork_mark)
+            if cut >= 0 and m[:cut] + m[cut + len(self.fork_mark):] != text:
+                raise ValueError("a prompt holds its fork more than once, or not as an empty string")
+            blocks.add(m[:cut] if cut >= 0 else None)
+        if len(blocks) > 1:
+            raise ValueError("the questions' prompts fork at different places")
+        block = blocks.pop()
+        if block is None:
+            return Plan([], rows, (READ,), data, attention="blocks")
+        ids = self._encode([block])[0]
+        ends = {next((i for i, (a, b) in enumerate(zip(row, ids)) if a != b), min(len(row), len(ids))) for row in rows}
+        if len(ends) > 1:
+            raise ValueError("the shared block ends at different tokens across questions")
+        n = ends.pop()
+        if n == 0 or any(len(row) <= n for row in rows):
+            raise ValueError("a prompt has an empty shared block or nothing after it")
+        return Plan(rows[0][:n], [row[n:] for row in rows], (READ,), data, attention="blocks")
 
     def _prefix_end(self, ids: list) -> int:
         """The index just past the last occurrence of the prefix_ends tokens."""
