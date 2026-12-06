@@ -1,19 +1,36 @@
-"""`flide run` rows without a GPU: a row's request inputs reach the family as the server would pass them, and a
-planning worker that cannot load the family stops the run (a pool whose initializer raises would start workers forever).
+"""`flide run` rows without a GPU: a row's request inputs reach the family as the server would pass them, a
+planning worker that cannot load the family stops the run (a pool whose initializer raises would start workers
+forever), and planned rows that hold tensors come back from the workers whole, however many of them are held.
 
     python tests/test_offline_request.py
 """
 import base64
 import io
+import resource
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import torch
 from PIL import Image
 
+from flide import formats
+from flide.formats.base import Format
 from flide.runtime import offline
 from flide.runtime.offline import _request
+
+
+@formats.register("clip_rows")
+class ClipRows(Format):
+    """Plans a row as a clip's features, filled with the row's number."""
+
+    def __init__(self, model_dir, **options):
+        pass
+
+    def plan(self, request, **options):
+        return {"clip": torch.full((128, 64), float(request.state))}
 
 
 def _data_url() -> str:
@@ -37,6 +54,8 @@ def test_other_inputs_reach_the_request():
                     "assets": {"a": 1}, "questions": QUESTIONS})
     assert req.media == media
     assert req.videos == [["f0.jpg"]] and req.video == "v.mp4" and req.assets == {"a": 1}
+    req = _request({"audio": ["a.wav", "b.wav"], "audio_roles": ["input", "reference"], "questions": QUESTIONS})
+    assert req.audio == ["a.wav", "b.wav"] and req.audio_roles == ["input", "reference"]
 
 
 def test_bookkeeping_keys_stay_out():
@@ -54,6 +73,39 @@ def test_worker_that_cannot_load_stops_the_run():
         raise AssertionError("a worker without its family planned a row")
     finally:
         offline._worker = None
+
+
+def _held(plan, n):
+    """All n rows planned by two workers and held at once, under an open-file limit well below n."""
+    rows = [{"state": str(i), "questions": QUESTIONS} for i in range(n)]
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+    got = []
+    try:
+        t = threading.Thread(target=lambda: got.extend(plan(rows)), daemon=True)
+        t.start()
+        t.join(300)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert len(got) == n, f"the workers stopped after {len(got)} of {n} rows"
+    return got
+
+
+def _streamed(rows):
+    it, pool = offline.plan_iter(rows, "clip_rows", "/nowhere", 2, {}, {})
+    try:
+        return list(it)
+    finally:
+        pool.close()
+        pool.join()
+
+
+def test_planned_tensors_past_the_open_file_limit():
+    for i, (row, (status, plan, _)) in enumerate(_held(_streamed, 600)):
+        assert status == "ok" and row["state"] == str(i) and torch.equal(plan["clip"], torch.full((128, 64), float(i)))
+    every = lambda rows: offline.plan_all(rows, "clip_rows", "/nowhere", 2, {}, {}, lambda m: None)[0]
+    for i, plan in enumerate(_held(every, 600)):
+        assert torch.equal(plan["clip"], torch.full((128, 64), float(i)))
 
 
 if __name__ == "__main__":

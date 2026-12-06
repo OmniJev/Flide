@@ -15,7 +15,7 @@ last row cut short is dropped) and the run goes on after them, shard by shard; D
 arguments, and a resume with other ones is refused. Rows are read as the planning workers take them, at most
 `--max-pending` ahead of the GPU (two blocks by default), so a file larger than memory runs too. A run ends with a
 summary line (rows a second, tokens a second in the forward, a row's share of the forward at the median and the 99th
-percentile, peak GPU memory), and DIR/timing.json holds the same and more.
+percentile, peak GPU memory, the session cache's hits), and DIR/timing.json holds the same and more.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ import importlib
 import json
 import multiprocessing as mp
 import os
+import pickle
 import sys
 import time
 from collections import deque
@@ -94,7 +95,7 @@ def parse_kv(items) -> dict:
 
 
 # Request inputs the families read besides state and questions; the server passes them through as sent.
-_INPUTS = ("media", "images", "videos", "video", "assets", "audio")
+_INPUTS = ("media", "images", "videos", "video", "assets", "audio", "audio_roles")
 
 
 def _request(row):
@@ -139,6 +140,21 @@ def _plan_rows(rows: list) -> list:
     return [_plan_row(r) for r in rows]
 
 
+def _sent(result) -> bytes:
+    """A worker's result as bytes, its tensors' data in them. A tensor sent as it is reaches the main process as a handle
+    on shared memory, open for as long as the plan is held: one for every planned row with an image or a clip, and past
+    the open-file limit the pool stops taking results and the run hangs."""
+    return pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _plan_row_sent(row: dict) -> bytes:
+    return _sent(_plan_row(row))
+
+
+def _plan_rows_sent(rows: list) -> bytes:
+    return _sent(_plan_rows(rows))
+
+
 def plan_iter(rows, name, model_dir, workers, format_args, plan_args, ahead: int | None = None):
     """(row, (status, plan, error)) per row, in row order, planned by `workers` processes ahead of the consumer: at
     most `ahead` rows read and sent to them before it takes them (None: no bound). Returns (iterator, pool or None);
@@ -161,13 +177,13 @@ def _ahead(pool, rows, ahead: int | None):
             chunk = list(islice(rows, size if ahead is None else min(size, ahead - n)))
             if not chunk:
                 break
-            waiting.append((chunk, pool.apply_async(_plan_rows, (chunk,))))
+            waiting.append((chunk, pool.apply_async(_plan_rows_sent, (chunk,))))
             n += len(chunk)
         if not waiting:
             return
         chunk, res = waiting.popleft()
         n -= len(chunk)
-        yield from zip(chunk, res.get())
+        yield from zip(chunk, pickle.loads(res.get()))
 
 
 def plan_all(rows, name, model_dir, workers, format_args, plan_args, log):
@@ -179,7 +195,7 @@ def plan_all(rows, name, model_dir, workers, format_args, plan_args, log):
         it, pool = map(_plan_row, rows), None
     else:
         pool = mp.get_context("spawn").Pool(workers, initializer=_init_worker, initargs=args)
-        it = pool.imap(_plan_row, rows, chunksize=8)
+        it = map(pickle.loads, pool.imap(_plan_row_sent, rows, chunksize=8))
     try:
         for i, (st, plan, err) in enumerate(it):
             if st == "ok":
@@ -193,6 +209,14 @@ def plan_all(rows, name, model_dir, workers, format_args, plan_args, log):
             pool.close()
             pool.join()
     return plans, status
+
+
+def _device_name(device) -> str:
+    """The name of the card the run used (`--device`, not GPU 0), or the device itself off CUDA."""
+    import torch
+
+    d = str(device or "cuda:0")
+    return torch.cuda.get_device_name(torch.device(d)) if d.startswith("cuda") and torch.cuda.is_available() else d
 
 
 def _dtype(engine) -> str | None:
@@ -258,6 +282,7 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
     t0 = time.perf_counter()
     engine = Engine(model_dir, format=name, device=args.device, dtype=args.dtype, budget=args.budget,
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
+                    prefill_chunk=args.prefill_chunk,
                     backbone_options={"quantize": args.quantize}, capture=False, batch_invariant=args.batch_invariant,
                     **format_args)
     t_load = time.perf_counter() - t0
@@ -399,8 +424,9 @@ def run(args) -> None:
         timing = run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out, log, append=done > 0)
         env = {"engine": "flide", "format": name, "quantize": args.quantize, "batch_invariant": args.batch_invariant,
                "session_cache_gb": args.session_cache_gb, "session_min_tokens": args.session_min_tokens,
+               "prefill_chunk": args.prefill_chunk,
                "model": model_dir, "dtype": timing["dtype"], "format_args": format_args, "plan_args": plan_args,
-               "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+               "device": _device_name(args.device),
                "torch": torch.__version__, "rows": [str(x) for x in args.rows], "every": args.every,
                "limit": args.limit, "latency": "batched; per-request times are the block's forward time split by "
                "token share", "argv": sys.argv}
@@ -419,6 +445,7 @@ def run(args) -> None:
     t0 = time.perf_counter()
     engine = Engine(model_dir, format=name, device=args.device, dtype=args.dtype, budget=args.budget,
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
+                    prefill_chunk=args.prefill_chunk,
                     backbone_options={"quantize": args.quantize}, batch_invariant=args.batch_invariant, **format_args)
     t_load = time.perf_counter() - t0
     log(f"model loaded in {t_load:.1f}s")
@@ -457,10 +484,12 @@ def run(args) -> None:
     timing = {"rows": len(rows), "tokens": tokens, "micro_batches": stats["micro_batches"], "budget": engine.budget,
               "plan_s": t_plan, "load_s": t_load, "forward_s": t_forward, "finish_s": t_finish,
               "total_excl_load_s": t_plan + t_forward + t_finish, "tokens_per_s_forward": tokens / t_forward,
-              **row_report(row_ms, args.device), "workers": args.workers, "counts": counts}
+              **row_report(row_ms, args.device), "workers": args.workers, "counts": counts,
+              "sessions": engine.sessions.stats() if engine.sessions is not None else None}
     env = {"engine": "flide", "format": name, "quantize": args.quantize, "batch_invariant": args.batch_invariant,
-           "model": model_dir, "dtype": _dtype(engine), "format_args": format_args, "plan_args": plan_args,
-           "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu", "torch": torch.__version__,
+           "session_cache_gb": args.session_cache_gb, "session_min_tokens": args.session_min_tokens,
+           "prefill_chunk": args.prefill_chunk, "model": model_dir, "dtype": _dtype(engine), "format_args": format_args, "plan_args": plan_args,
+           "device": _device_name(args.device), "torch": torch.__version__,
            "rows": [str(x) for x in args.rows], "every": args.every, "limit": args.limit,
            "latency": "batched; per-request times are the forward wall time split by token share", "argv": sys.argv}
     (out / "timing.json").write_text(json.dumps(timing, indent=2))
@@ -477,6 +506,10 @@ def summary(rows: int, wall: float, tokens: int, forward: float, load: float, re
         line += f", a row's share of the forward {report['row_ms_p50']:.2f} ms (p50) {report['row_ms_p99']:.2f} ms (p99)"
     if report.get("peak_memory_gib") is not None:
         line += f", peak GPU memory {report['peak_memory_gib']:.1f} GiB"
+    s = report.get("sessions")
+    if s and s["hits"] + s["misses"]:
+        line += (f", session cache hits {100 * s['hits'] / (s['hits'] + s['misses']):.0f}% of lookups "
+                 f"({s['saved_tokens']} tokens not recomputed)")
     return line
 
 
@@ -501,21 +534,45 @@ def complete_rows(path: Path) -> int:
     """Rows a results file holds whole; a last row a stop cut short is dropped from the file."""
     if not path.is_file():
         return 0
-    data = path.read_bytes()
     keep = n = 0
-    for line in data.splitlines(keepends=True):
-        if not line.endswith(b"\n"):
-            break
-        try:
-            json.loads(line)
-        except ValueError:
-            break
-        keep += len(line)
-        n += 1
-    if keep != len(data):
+    with path.open("rb") as f:   # a line at a time: the file may be larger than memory
+        for line in f:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                json.loads(line)
+            except ValueError:
+                break
+            keep += len(line)
+            n += 1
+    if keep != path.stat().st_size:
         with path.open("r+b") as f:
             f.truncate(keep)
     return n
+
+
+def merge_shards(files: list, rows: int, dest: Path) -> None:
+    """Row i of the input is line i // n of shard i % n: the shards' lines interleaved into `dest`, a line at a time
+    (the files may be larger than memory). A shard with no rows writes no file."""
+    n = len(files)
+    counts = []
+    for f in files:
+        if not f.is_file():
+            counts.append(0)
+            continue
+        with f.open("rb") as h:
+            counts.append(sum(1 for _ in h))
+    if counts != [len(range(k, rows, n)) for k in range(n)]:
+        raise SystemExit(f"the shards hold {sum(counts)} results for {rows} rows ({counts})")
+    handles = [f.open("rb") if f.is_file() else None for f in files]
+    try:
+        with dest.open("wb") as out:
+            for i in range(rows):
+                out.write(handles[i % n].readline())
+    finally:
+        for h in handles:
+            if h is not None:
+                h.close()
 
 
 def _child_argv(argv: list, k: int, n: int, out: Path, workers: int) -> list:
@@ -558,13 +615,7 @@ def run_shards(args, out: Path, log) -> None:
     failed = [k for k, p in enumerate(procs) if p.wait() != 0]
     if failed:
         raise SystemExit(f"shard(s) {failed} stopped; the same command with --resume continues them")
-    files = [out / f"shard_{k}" / "results.jsonl" for k in range(n)]   # a shard with no rows writes none
-    parts = [f.read_text(encoding="utf-8").splitlines(keepends=True) if f.is_file() else [] for f in files]
-    if sum(map(len, parts)) != rows:
-        raise SystemExit(f"the shards hold {sum(map(len, parts))} results for {rows} rows")
-    with (out / "results.jsonl").open("w", encoding="utf-8") as f:
-        for i in range(rows):
-            f.write(parts[i % n][i // n])
+    merge_shards([out / f"shard_{k}" / "results.jsonl" for k in range(n)], rows, out / "results.jsonl")
     timings = [json.loads((out / f"shard_{k}" / "timing.json").read_text())
                if (out / f"shard_{k}" / "timing.json").is_file() else {} for k in range(n)]
     wall = time.perf_counter() - t0
@@ -572,11 +623,14 @@ def run_shards(args, out: Path, log) -> None:
     forward = max((t.get("forward_s", 0.0) for t in timings), default=0.0)
     load = max((t.get("load_s", 0.0) for t in timings), default=0.0)
     peaks = [t["peak_memory_gib"] for t in timings if t.get("peak_memory_gib") is not None]
+    caches = [t["sessions"] for t in timings if t.get("sessions")]
+    sessions = {k: sum(c[k] for c in caches) for k in ("hits", "misses", "saved_tokens")} if caches else None
     timing = {"rows": rows, "gpus": n, "wall_s": wall, "rows_per_s": rows / max(wall, 1e-9), "tokens": tokens,
               "forward_s_slowest_shard": forward, "load_s_slowest_shard": load,
-              "peak_memory_gib": max(peaks) if peaks else None, "shards": timings}
+              "peak_memory_gib": max(peaks) if peaks else None, "sessions": sessions, "shards": timings}
     (out / "timing.json").write_text(json.dumps(timing, indent=2))
-    log(summary(rows, wall, tokens, forward, load, {"peak_memory_gib": timing["peak_memory_gib"]}) + f", {n} GPUs")
+    log(summary(rows, wall, tokens, forward, load, {"peak_memory_gib": timing["peak_memory_gib"], "sessions": sessions})
+        + f", {n} GPUs")
 
 
 def add_parser(sub) -> None:
@@ -606,6 +660,8 @@ def add_parser(sub) -> None:
                         "(a block is scheduled whole, so --stream-block decides how often that can happen)")
     p.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
+    p.add_argument("--prefill-chunk", type=int, default=0,
+                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5")
     p.add_argument("--workers", type=int, default=None,
                    help="processes that render and tokenize (default: usable CPUs less two, within free memory)")
     p.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16; float16 on a Mac with --quantize int8")

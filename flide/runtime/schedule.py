@@ -34,13 +34,16 @@ def _piece(i: int, plan: Plan, branches: list[int], session: dict | None = None,
     if session:
         extra = {"start": session.get("start", 0), "resume": session.get("resume"),
                  "marks": session.get("marks", ()) if first else ()}
+    media = None if plan.branch_media is None else [plan.branch_media[b] for b in branches]
     job = Job(plan.prefix, [plan.suffixes[b] for b in branches], [plan.branch_reads(b) for b in branches],
               plan.vision, plan.positions, plan.offset, blocks=plan.attention == "blocks",
-              prefix_two_way=plan.attention == "prefix", **extra)
+              prefix_two_way=plan.attention == "prefix", media=media, **extra)
     return Piece(i, branches, job)
 
 
 def split_plan(i: int, plan: Plan, budget: int, session: dict | None = None) -> list[Piece]:
+    if plan.branch_media is not None and (not plan.prefix or len(plan.branch_media) != len(plan.suffixes)):
+        raise ValueError("media inside branches needs a prefix and one entry per branch")
     if not plan.prefix:
         if plan.attention == "prefix":
             raise ValueError("attention \"prefix\" needs a prefix")
@@ -89,7 +92,12 @@ def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = 
     for i, p in enumerate(plans):
         if p is not None:
             pieces.extend(split_plan(i, p, budget, (sessions or {}).get(i)))
-    pieces.sort(key=lambda x: x.job.tokens)
+    return group(pieces, budget)
+
+
+def group(pieces: list[Piece], budget: int) -> list[MicroBatch]:
+    """Pieces into micro-batches of at most `budget` tokens, shortest first."""
+    pieces = sorted(pieces, key=lambda x: x.job.tokens)
     batches: list[MicroBatch] = []
     cur = MicroBatch()
     for piece in pieces:
