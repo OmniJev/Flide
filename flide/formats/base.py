@@ -59,7 +59,13 @@ class Plan:
     `segments` (one tuple per suffix: the state's end, then each question's end, the last the sequence's length). In
     the full-attention layers a state token sees the whole sequence and a question's token the state and its own
     question; every other layer reads the sequence causally, so a question still hears the ones before it there. It
-    needs a backbone with `set_attention`, and takes no session states."""
+    needs a backbone with `set_attention`, and takes no session states.
+
+    Media inside the branches: `branch_media` is None, or one entry per branch, None for a branch of text, else (spans,
+    value): `spans` are (start, rows) pairs inside the branch's own tokens, start counted from its first token, and the
+    backbone's `embed_media` turns `value` into the embeddings of all those rows, written over the spans in order (the
+    branch's ids there are placeholders). A shared question then forks into one branch per clip or picture. It needs a
+    causal plan with a text prefix and a backbone with `branch_media`, and takes no session states."""
 
     prefix: list[int]
     suffixes: list[list[int]]
@@ -70,6 +76,7 @@ class Plan:
     offset: int = 0
     attention: str = "causal"
     segments: Any = None
+    branch_media: Any = None
 
     @property
     def tokens(self) -> int:
@@ -86,7 +93,7 @@ def rooted(plan: Plan) -> Plan:
     at least the tokens its reads look at, and one token) becomes the prefix, so the flat graphs and the session cache
     take it (a family whose prompt is one stream read at several positions). Other plans as they are."""
     if (plan is None or plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
-            or plan.offset or not plan.suffixes):
+            or plan.offset or not plan.suffixes or plan.branch_media is not None):
         return plan
     need = 1
     for b in range(len(plan.suffixes)):
@@ -121,6 +128,9 @@ class Format:
     # The most options of a choice and levels of a score the family reads; requests past them are refused.
     max_choice_options: ClassVar[int] = 255
     max_score_levels: ClassVar[int] = 10
+    # The question types the family answers ("multiple": a choice with `multiple` true); the others are refused before
+    # planning. Every family answers noul, choice and score (schema.BASIC_TYPES).
+    question_types: ClassVar[frozenset] = frozenset({"noul", "choice", "score"})
     # A LoRA adapter merged into the weights as they are read, as the family's release serves it; else it runs beside
     # them (flide/lora.py).
     merge_lora: ClassVar[bool] = False
@@ -192,7 +202,14 @@ def media_bytes(ref: str, what: str = "image") -> bytes:
 
 
 def check_limits(family: Format, request) -> None:
-    """Refuses a request with a choice or a score larger than the family reads."""
+    """Refuses a request with a question of a type the family does not answer, or a choice or a score larger than it
+    reads."""
+    served = getattr(family, "question_types", Format.question_types)   # a family written before typed questions
+    for name, q in request.questions.items():
+        kind = "multiple" if q.type == "choice" and getattr(q, "multiple", False) else q.type
+        if kind not in served:
+            what = 'a choice with "multiple": true' if kind == "multiple" else f"{kind!r} questions"
+            raise ValueError(f"question {name!r}: the {getattr(family, 'name', '')} family does not answer {what}")
     for q in request.questions.values():
         if q.type == "choice" and len(q.criteria) > family.max_choice_options:
             raise ValueError(f"choice question has {len(q.criteria)} options, maximum is {family.max_choice_options}")
