@@ -46,6 +46,9 @@ def export(args) -> None:
             warm_requests(eng)
         n = len(rec.seen)
         warm_counts(calls)
+        own = getattr(eng.backbone, "warm_counts", None)   # a backbone's own kernels that take a round's counts
+        if own is not None:
+            own()
         log.info("%s warm in %.1fs, %d kernels so far (%d of them at other counts)", model, time.perf_counter() - t0,
                  len(rec.seen), len(rec.seen) - n)
         del eng, calls

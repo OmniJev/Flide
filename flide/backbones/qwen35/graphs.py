@@ -50,7 +50,7 @@ from ...kernels import attention as attn_kernel, gpu
 from ...kernels.fp8 import mm
 from ..parallel import capture_mode
 from ... import settings
-from ..base import capture_progress
+from ..base import capture_progress, norm_eps
 from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, qk_norm_rope, rms, rows_ranges, swiglu
 from .ops import gate as gate_out
 
@@ -156,6 +156,7 @@ class RequestGraphs:
     block_attention = True   # in flat graphs
     prefix_attention = True   # in flat graphs
     read_spots = True        # flat graphs read a request at the positions its fifth field lists
+    branch_media = True      # flat graphs write media inside branches before the replay (run_flat's `media`)
 
     def __init__(self, bb, sequence_ladder=SEQUENCE_LADDER, width_ladder=WIDTH_LADDER, batch_ladder=BATCH_LADDER,
                  kmax: int = KMAX, branch_tokens: int = BRANCH_TOKENS, cont_ladder=CONT_LADDER,
@@ -292,7 +293,7 @@ class RequestGraphs:
         last = self._last_layer()
         h = bb.stream(h)
         n0 = bb.layers[0].input_layernorm
-        x = rms(h, n0.weight, n0.eps, bb.xdtype)
+        x = rms(h, n0.weight, norm_eps(n0), bb.xdtype)
         for i, layer in enumerate(bb.layers):
             w = bb._w[i]
             if bb.layer_types[i] == "linear_attention":
@@ -333,7 +334,7 @@ class RequestGraphs:
         top = self._last_layer()
         h = bb.stream(h)
         n0 = bb.layers[0].input_layernorm
-        x = rms(h, n0.weight, n0.eps, bb.xdtype)
+        x = rms(h, n0.weight, norm_eps(n0), bb.xdtype)
         for i, layer in enumerate(bb.layers):
             w = bb._w[i]
             if bb.layer_types[i] == "linear_attention":
@@ -419,7 +420,7 @@ class RequestGraphs:
         top = -1 if whole else self._last_layer()
         h = bb.stream(h)
         n0 = bb.layers[0].input_layernorm
-        x = rms(h, n0.weight, n0.eps, bb.xdtype)
+        x = rms(h, n0.weight, norm_eps(n0), bb.xdtype)
         order, start = bb.layer_order(len(bb.layers)), None
         for p, (i, first, end) in enumerate(order):
             layer = bb.layers[i]
@@ -439,7 +440,7 @@ class RequestGraphs:
                     tq = tuple(t.index_select(0, reads) for t in tok)
                 else:
                     q, gate, k, v = self._qkv(m, w, x)
-                    q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
+                    q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
                     Rq, rq, tq = R, r, tok
                 if sess:   # prefix keys into the context buffer, after the saved ones; branches read both
                     Kc, Vc = sb["K"][i], sb["V"][i]
@@ -486,7 +487,7 @@ class RequestGraphs:
                                    sb["conv"][i].index_select(0, (idx - T).clamp(min=0)))
                 sb[conv_key][i].copy_(rows)
                 sb[convt_key][i].copy_(rows.view(SESSION_REQUESTS, 4, cd).flip(1).transpose(1, 2))
-        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, m.norm.variance_epsilon)
+        y = self.bb._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
         return mm(y, w["out"])
 
     def _continue(self, W: int, Wb: int = 0, W1: int | None = None):
@@ -523,7 +524,7 @@ class RequestGraphs:
         top = self._last_layer()
         h = bb.stream(h)
         n0 = bb.layers[0].input_layernorm
-        x = rms(h, n0.weight, n0.eps, bb.xdtype)
+        x = rms(h, n0.weight, norm_eps(n0), bb.xdtype)
         for i, layer in enumerate(bb.layers):
             w = bb._w[i]
             if bb.layer_types[i] == "linear_attention":
@@ -538,7 +539,7 @@ class RequestGraphs:
                     tq = tuple(t.index_select(0, rows) for t in tok)
                 else:
                     q, gate, k, v = self._qkv(m, w, x)
-                    q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
+                    q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
                     Rq, rq, tq = R, None, tok
                 o = attn_kernel.attention(q, self.K[i][: self.kmax], self.V[i][: self.kmax], k, v, tq, k1, tok, Rq,
                                           m.scaling, 0, self.attn_cfg, qranges=rq)
@@ -607,7 +608,7 @@ class RequestGraphs:
         for c, t in zip(self.conv[i], conv):
             c.copy_(t)
         o = outs[0] if len(outs) == 1 else torch.cat(outs, 1)
-        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, m.norm.variance_epsilon)
+        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, norm_eps(m.norm))
         return mm(y, w["out"])
 
     def _mlp(self, i, layer, w, h, d, step=None):
@@ -615,13 +616,13 @@ class RequestGraphs:
         backbone's layer_order (flat graphs); without it, layer i + 1 follows."""
         bb = self.bb
         n2 = layer.post_attention_layernorm
-        h, x = add_rms(h, d, n2.weight, n2.eps, bb.xdtype)
+        h, x = add_rms(h, d, n2.weight, norm_eps(n2), bb.xdtype)
         d = ffn(w, x)
         if step is not None:
             return bb.next_input(h, d, *step)
         if i + 1 < len(bb.layers):
             n1 = bb.layers[i + 1].input_layernorm
-            return add_rms(h, d, n1.weight, n1.eps, bb.xdtype)
+            return add_rms(h, d, n1.weight, norm_eps(n1), bb.xdtype)
         return h + d, None
 
     def _gdn(self, m, w, x, i, B, keep):
@@ -657,7 +658,7 @@ class RequestGraphs:
                                       dt_bias=m.dt_bias, use_beta_sigmoid_in_kernel=True)
         if keep:
             self.S[i].copy_(S)
-        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, m.norm.variance_epsilon)
+        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, norm_eps(m.norm))
         return mm(y, w["out"])
 
     def _qkv(self, m, w, x):
@@ -681,7 +682,7 @@ class RequestGraphs:
         queries at `rows` only from their key ranges qr [4, T]."""
         if rows is None:
             q, gate, k, v = self._qkv(m, w, x)
-            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
+            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
             return q, gate, k, v, tok, R, None
         q, gate, k, v = last_qkv(m, w, x, rows, cos, sin)
         Rq, rq = rows_ranges(qr, rows, self.attn_cfg)
@@ -740,7 +741,7 @@ class RequestGraphs:
             self.lens.fill_(1)
             self.clen.fill_(shape[1] if shape[0] == "cont3" else 1)   # A1 = clen - one stride must stay positive
             self.clen2.fill_(1)
-            if shape[0] in ("flat", "flatw"):   # a valid round: one sequence of every token
+            if shape[0] in ("flat", "flatw", "flats"):   # a valid round: one sequence of every token
                 self._stage_flat([(list(range(shape[1])), [])], shape[1])
                 torch.cuda.synchronize()
             if shape[0] == "sflat":
@@ -897,11 +898,12 @@ class RequestGraphs:
         cost = [self.flat_cost(r) for r in reqs]
         return self.flat_rung(len(reqs), *(sum(c[k] for c in cost) for k in range(4)))
 
-    def _stage_flat(self, reqs, T: int) -> None:
+    def _stage_flat(self, reqs, T: int, branch_media=None) -> None:
         """Write a round into the flat graph's inputs: per-token ids, positions (sequence order for attention, M-RoPE for
         the rotary embedding), attention metadata and key ranges, convolution predecessors; per-slot lengths, chunk
         offsets and initial-state indices; the chunk list; reads. Then the token embeddings, with the vision features
-        of requests that carry media (vision inputs, prefix M-RoPE positions, offset of the branches)."""
+        of requests that carry media (vision inputs, prefix M-RoPE positions, offset of the branches), and the media
+        inside branches `branch_media` lists per request (formats.base.Plan.branch_media) written over their rows."""
         import numpy as np
 
         P, B, C = flat_dims(T)
@@ -927,6 +929,7 @@ class RequestGraphs:
                          else (pre, sufs, media, len(pre), blk, spots if len(sufs) > 1 else None))
         at = 0
         starts = []
+        branch_at = {}   # (request, branch) -> stream row of the branch's first token
         for j, (seq, _, media, p, blk, _) in enumerate(items):
             n = len(seq)
             s = slice(at, at + n)
@@ -949,6 +952,8 @@ class RequestGraphs:
                 src[d - 1, s] = np.where(ar >= d, ar + at - d, -1)
             lens[j] = n
             starts.append(at)
+            if not items[j][1]:   # one branch run with its prefix as one sequence
+                branch_at[(j, 0)] = at + p
             at += n
         nread = 0
         b = 0
@@ -963,6 +968,7 @@ class RequestGraphs:
                 m = len(sfx)
                 s = slice(at, at + m)
                 ar = np.arange(m)
+                branch_at[(j, k)] = at
                 ids[s] = sfx
                 pos[s] = ar + n
                 pos3[:, s] = ar + n + off
@@ -1032,23 +1038,35 @@ class RequestGraphs:
                     end = 1 + max((i for i, t in enumerate(seq) if t in marks), default=-1)
                     if end > 0:   # the head through its last vision token
                         heads[id(media[0])] = (j, end)
+        rows, values = [], []
+        for j, per in enumerate(branch_media or ()):
+            for k, entry in enumerate(per or ()):
+                if entry is not None:
+                    spans, value = entry
+                    a0 = branch_at[(j, k)]
+                    for a, n in spans:
+                        rows.extend(range(a0 + a, a0 + a + n))
+                    values.append(value)
+        if values:
+            self.bb.place_media(self.emb_flat, torch.tensor(rows, dtype=torch.long).to(self.emb_flat.device), values)
 
     @torch.inference_mode()
-    def run_flat(self, reqs):
+    def run_flat(self, reqs, media=None):
         """Final-norm hidden states at the reads of a round of (prefix, branches[, media]) requests, one replay: per
         request in order, the last token of each branch, or the positions its fifth field lists (in its one sequence
-        for a one-branch request, else per branch in that branch). None when it does not fit."""
+        for a one-branch request, else per branch in that branch). `media`: per request its media inside branches
+        (formats.base.Plan.branch_media) or None. None when it does not fit."""
         T = self.flat_shape(reqs)
         whole = [self.whole(r) for r in reqs]
         if any(whole):   # a round read at every position: one request (the engine runs each in a round of its own)
-            if T is None or len(reqs) > 1 or not self.capture(("flatw", T)):
+            if T is None or len(reqs) > 1 or any(media or ()) or not self.capture(("flatw", T)):
                 return None
             self._stage_flat([r[:4] for r in reqs], T)
             self.graphs[("flatw", T)].replay()
             return self.out_whole[: sum(len(r[0]) + len(r[1][0]) for r in reqs)].clone()
         if T is None or not self.capture(("flat", T)):
             return None
-        self._stage_flat(reqs, T)
+        self._stage_flat(reqs, T, media)
         self.graphs[("flat", T)].replay()
         n = sum(max(1, len(r[1])) if len(r) < 5 else len(r[4]) if len(r[1]) == 1 else sum(map(len, r[4])) for r in reqs)
         return self.out_flat[:n].clone()

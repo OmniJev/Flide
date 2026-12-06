@@ -8,7 +8,8 @@ sequence fills under half of it and those entries must cost nothing. fla's fused
 The recurrence over chunks and the outputs run here in one kernel, once per level of prefix slots and once for the
 branch slots (reading their initial state through an index); it skips empty slots and takes the initial state by
 index. It is derived from flash-linear-attention's chunk_gated_delta_rule_fwd_kernel_h_blockdim64 and
-chunk_fwd_kernel_o, MIT licence, Songlin Yang, Yu Zhang, Zhiyuan Li.
+chunk_fwd_kernel_o, MIT licence, Songlin Yang, Yu Zhang, Zhiyuan Li. On Hopper one or two slots of LONG_SLOT tokens or
+more run in kernels/gdn_sm90.py (Gluon, warp-specialized) instead, with the same bits.
 
 The short causal convolution reads each token's three predecessors through an index (the last prefix tokens for the
 first tokens of a branch, nothing before a sequence's start), so no convolution state is kept either.
@@ -61,14 +62,18 @@ def _config_o(HV: int) -> dict:
 @triton.jit
 def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H: tl.constexpr, HV: tl.constexpr,
             K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, USE_H0: tl.constexpr,
-            STORE_HT: tl.constexpr, H0_SK: tl.constexpr, H0_SV: tl.constexpr):
+            STORE_HT: tl.constexpr, H0_SK: tl.constexpr, H0_SV: tl.constexpr, TAKEN):
     """The recurrence over one slot's chunks and its outputs, with the corrected values made from the chunk's solved
-    matrix: v_new = (I + A)^-1 diag(beta) v - (I + A)^-1 diag(beta) ((exp(g) k) S), so no w, u kernel and none of its
-    two [T, HV, 128] outputs. The two products run apart, v as stored and (exp(g) k) S rounded to 16 bits: rounding
-    their difference instead loses the digits the solved matrix multiplies up where it is ill-conditioned. H0_SK,
-    H0_SV: the strides of a key and a value in a row of h0."""
+    matrix: v_new = (I + A)^-1 diag(beta) (v - exp(g) (k S)), so no w, u kernel and none of its two [T, HV, 128]
+    outputs. k S is formed in float32 and decayed after the product; beta (v - exp(g) k S) is formed in float32 and
+    goes into the product with the solved matrix (as stored, 16 bits) as two 16-bit halves, high and low, so neither
+    the difference nor the matrix times beta is rounded first: nearer float32 than fla's w, u path, with the same two
+    products per chunk. H0_SK, H0_SV: the strides of a key and a value in a row of h0. Slots marked in TAKEN (when
+    given) are left alone: kernels/gdn_sm90.py ran them."""
     bos, eos = tl.load(cu + i_n).to(tl.int32), tl.load(cu + i_n + 1).to(tl.int32)
     T = eos - bos
+    if TAKEN is not None:
+        T = tl.where(tl.load(TAKEN + i_n) != 0, 0, T)
     if T > 0:
         NT = tl.cdiv(T, BT)
         b_h1 = tl.zeros([64, BV], dtype=tl.float32)
@@ -99,6 +104,7 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
 
         for i_t in range(NT):
             o_t = i_t * BT + o_c
+            r_t = o_t.to(tl.int64)   # row offsets within a segment past 2**31 elements
             m_t = o_t < T
             last_idx = min((i_t + 1) * BT, T) - 1
             b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
@@ -106,32 +112,35 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
             e_g = tl.math.exp2(b_g)
 
             s_h1 = b_h1.to(pq.dtype.element_ty)
-            b_k1 = tl.load(pk + o_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0.0)
-            b_s = tl.dot((b_k1 * e_g[:, None]).to(b_k1.dtype), s_h1)
-            b_q = tl.load(pq + o_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0.0)
+            b_k1 = tl.load(pk + r_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0.0)
+            b_s = tl.dot(b_k1, s_h1)
+            b_q = tl.load(pq + r_t[:, None] * (H * K) + o_k1[None, :], mask=m_t[:, None] & m_k1[None, :], other=0.0)
             b_o = tl.dot(b_q, s_h1)
             b_A = tl.dot(b_q, tl.trans(b_k1))
             if K > 64:
                 s_h2 = b_h2.to(pq.dtype.element_ty)
-                b_k2 = tl.load(pk + o_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :],
+                b_k2 = tl.load(pk + r_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :],
                                other=0.0)
-                b_s += tl.dot((b_k2 * e_g[:, None]).to(b_k2.dtype), s_h2)
-                b_q = tl.load(pq + o_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :],
+                b_s += tl.dot(b_k2, s_h2)
+                b_q = tl.load(pq + r_t[:, None] * (H * K) + o_k2[None, :], mask=m_t[:, None] & m_k2[None, :],
                               other=0.0)
                 b_o += tl.dot(b_q, s_h2)
                 b_A += tl.dot(b_q, tl.trans(b_k2))
-            b_x = tl.load(pv + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
+            b_s = b_s * e_g[:, None]
+            b_x = tl.load(pv + r_t[:, None] * (HV * V) + o_v[None, :], mask=m_t[:, None] & m_v[None, :], other=0.0)
             b_b = tl.load(pb + o_t * HV, mask=m_t, other=0.0).to(tl.float32)
-            b_T = tl.load(pa + o_t[:, None] * (HV * BT) + o_c[None, :], mask=m_t[:, None], other=0.0).to(tl.float32)
-            b_T = (b_T * b_b[None, :]).to(pq.dtype.element_ty)
-            b_v = tl.dot(b_T, b_x) - tl.dot(b_T, b_s.to(pq.dtype.element_ty))
+            b_T = tl.load(pa + r_t[:, None] * (HV * BT) + o_c[None, :], mask=m_t[:, None], other=0.0)
+            b_d = (b_x.to(tl.float32) - b_s) * b_b[:, None]
+            d_hi = b_d.to(pq.dtype.element_ty)
+            d_lo = (b_d - d_hi.to(tl.float32)).to(pq.dtype.element_ty)
+            b_v = tl.dot(b_T, d_hi) + tl.dot(b_T, d_lo)
 
             b_vs = b_v.to(pq.dtype.element_ty)
             b_o = b_o * e_g[:, None]
             b_A = b_A * tl.math.exp2(b_g[:, None] - b_g[None, :])
             b_A = tl.where((o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t), b_A, 0)
             b_o = b_o * scale + tl.dot(b_A.to(b_vs.dtype), b_vs) * scale
-            tl.store(po + o_t[:, None] * (HV * V) + o_v[None, :], b_o.to(po.dtype.element_ty),
+            tl.store(po + r_t[:, None] * (HV * V) + o_v[None, :], b_o.to(po.dtype.element_ty),
                      mask=m_t[:, None] & m_v[None, :])
 
             b_v = b_v * tl.where(m_t, tl.math.exp2(b_g_last - b_g), 0)[:, None]
@@ -145,7 +154,7 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
                 b_h2 += tl.dot(tl.trans(b_k2), b_v)
 
         if STORE_HT:
-            pt = ht + ((i_n * HV + i_h) * K * V).to(tl.int64)
+            pt = ht + (i_n.to(tl.int64) * HV + i_h) * K * V
             tl.store(pt + o_k1[:, None] * V + o_v[None, :], b_h1.to(ht.dtype.element_ty),
                      mask=m_k1[:, None] & m_v[None, :])
             if K > 64:
@@ -156,15 +165,17 @@ def _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_n, i_h, i_v, scale, H:
 @triton.jit(do_not_specialize=["T"])
 def _fwd_xo(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, T, H: tl.constexpr, HV: tl.constexpr,
             K: tl.constexpr, V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, USE_H0: tl.constexpr,
-            STORE_HT: tl.constexpr, H0_SK: tl.constexpr, H0_SV: tl.constexpr):
+            STORE_HT: tl.constexpr, H0_SK: tl.constexpr, H0_SV: tl.constexpr, TAKEN):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     _slot_x(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, i_nh // HV, i_nh % HV, i_v, scale, H, HV, K, V, BT, BV,
-            USE_H0, STORE_HT, H0_SK, H0_SV)
+            USE_H0, STORE_HT, H0_SK, H0_SV, TAKEN)
 
 
-def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=None, chunk_size: int = 64) -> None:
-    """Outputs o and final states ht of the slots cu[:-1] from the solved matrices of `solve` and the values
-    themselves (`_slot_x`); a slot starts from h0[h0_idx[slot]] when h0 is given, else from zero."""
+def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=None, chunk_size: int = 64,
+           taken=None) -> None:
+    """Outputs o and final states ht of the slots cu[:-1] (but those marked in `taken`, when given) from the solved
+    matrices of `solve` and the values themselves (`_slot_x`); a slot starts from h0[h0_idx[slot]] when h0 is given,
+    else from zero."""
     _, T, H, K = k.shape
     HV, V = v.shape[2], v.shape[3]
     if K > 128:
@@ -172,7 +183,7 @@ def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=No
     N = cu.shape[0] - 1
     cfg = _config_o(HV)
     _fwd_xo[(triton.cdiv(V, cfg["BV"]), N * HV)](
-        q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, T, H=H, HV=HV, K=K, V=V, BT=chunk_size,
+        q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, T, H=H, HV=HV, K=K, V=V, BT=chunk_size, TAKEN=taken,
         USE_H0=h0 is not None, STORE_HT=ht is not None, H0_SK=V, H0_SV=1, **cfg)
 
 
@@ -184,10 +195,11 @@ def _conv(X, X2, W, SRC, Q, Kt, Vt, T, sx, eps, KD: tl.constexpr, VD: tl.constex
     c0 = pid_c * BLOCK_C
     c = c0 + tl.arange(0, BLOCK_C)
     mt = t < T
+    t64 = t.to(tl.int64)   # row offsets past 2**31 elements on long streams
     C: tl.constexpr = 2 * KD + VD
     mc = c < C
     m = mt[:, None] & mc[None, :]
-    acc = tl.load(X + t[:, None] * sx + c[None, :], mask=m, other=0.0).to(tl.float32) * \
+    acc = tl.load(X + t64[:, None] * sx + c[None, :], mask=m, other=0.0).to(tl.float32) * \
         tl.load(W + c * 4 + 3, mask=mc, other=0.0).to(tl.float32)[None, :]
     for j in tl.static_range(3):
         s = tl.load(SRC + j * T + t, mask=mt, other=-1)
@@ -204,11 +216,11 @@ def _conv(X, X2, W, SRC, Q, Kt, Vt, T, sx, eps, KD: tl.constexpr, VD: tl.constex
             yb = y.to(Q.dtype.element_ty).to(tl.float32)
             y = yb * (1 / tl.sqrt(tl.sum(yb * yb, 1) + eps))[:, None]
     if c0 < KD:
-        tl.store(Q + t[:, None] * KD + c[None, :], y.to(Q.dtype.element_ty), mask=m)
+        tl.store(Q + t64[:, None] * KD + c[None, :], y.to(Q.dtype.element_ty), mask=m)
     elif c0 < 2 * KD:
-        tl.store(Kt + t[:, None] * KD + (c[None, :] - KD), y.to(Kt.dtype.element_ty), mask=m)
+        tl.store(Kt + t64[:, None] * KD + (c[None, :] - KD), y.to(Kt.dtype.element_ty), mask=m)
     else:
-        tl.store(Vt + t[:, None] * VD + (c[None, :] - 2 * KD), y.to(Vt.dtype.element_ty), mask=m)
+        tl.store(Vt + t64[:, None] * VD + (c[None, :] - 2 * KD), y.to(Vt.dtype.element_ty), mask=m)
 
 
 def conv(x, weight, src, kd: int, vd: int, saved=None, l2norm_heads: int = 0):
@@ -220,9 +232,9 @@ def conv(x, weight, src, kd: int, vd: int, saved=None, l2norm_heads: int = 0):
     q = torch.empty(T, kd, device=x.device, dtype=x.dtype)
     k = torch.empty(T, kd, device=x.device, dtype=x.dtype)
     v = torch.empty(T, vd, device=x.device, dtype=x.dtype)
-    BLOCK_C = 128
-    if kd % BLOCK_C or vd % BLOCK_C:
-        raise ValueError(f"key / value widths {kd} / {vd} must be multiples of {BLOCK_C}")
+    BLOCK_C = (kd | vd | 128) & -(kd | vd | 128)   # a block's channels, inside one of q, k, v: 128, fewer if narrow
+    if BLOCK_C < 16:
+        raise ValueError(f"key / value widths {kd} / {vd} must be multiples of 16")
     BLOCK_T = 32
     grid = (triton.cdiv(T, BLOCK_T), (2 * kd + vd) // BLOCK_C)
     if l2norm_heads and l2norm_heads != BLOCK_C:
@@ -243,7 +255,24 @@ def _gates(P, BETA, A, T, sp, NV: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_T: 
     tl.store(A + t[:, None] * NV + h[None, :], a, mask=m)
 
 
+import functools  # noqa: E402
+import os  # noqa: E402
+
 from . import gpu   # below the kernels: Triton keys a compiled kernel by the line it starts on
+
+LONG_SLOT = 1024   # tokens: on Hopper, slots this long run in kernels/gdn_sm90.py (the same bits)
+
+
+@functools.lru_cache(maxsize=None)
+def _gluon():
+    """kernels/gdn_sm90.py, or None where Triton has no Gluon for Hopper or FLIDE_GDN=triton."""
+    if os.environ.get("FLIDE_GDN", "") == "triton":
+        return None
+    try:
+        from . import gdn_sm90
+    except ImportError:
+        return None
+    return gdn_sm90
 
 
 def gates(p, nv: int):
@@ -283,14 +312,22 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
     o = torch.empty_like(v)
     ht = torch.empty(sum(levels), HV, K, V, device=k.device, dtype=torch.float32)
     P0 = levels[0]
-    fwd_xo(q, k, v, A, beta, g, o, cu[: P0 + 1], K ** -0.5, h0=resume, h0_idx=resume_idx, ht=ht[:P0],
-           chunk_size=chunk_size)
+    sm90 = _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
+    sm90 = sm90 if sm90 is not None and T >= LONG_SLOT and sm90.usable(q, k, v, A, chunk_size) else None
+
+    def xo(c, h0, idx, last):   # long slots through the Gluon kernel on Hopper when it takes them, the rest _fwd_xo
+        taken = None
+        if sm90 is not None:
+            taken = torch.empty(c.shape[0] - 1, dtype=torch.int8, device=c.device)
+            sm90.fwd_xo(q, k, v, A, beta, g, o, c, K ** -0.5, h0=h0, h0_idx=idx, ht=last, long=LONG_SLOT, taken=taken)
+        fwd_xo(q, k, v, A, beta, g, o, c, K ** -0.5, h0=h0, h0_idx=idx, ht=last, chunk_size=chunk_size, taken=taken)
+
+    xo(cu[: P0 + 1], resume, resume_idx, ht[:P0])
     at = P0
     for n in levels[1:]:
-        fwd_xo(q, k, v, A, beta, g, o, cu[at: at + n + 1], K ** -0.5, h0=ht, h0_idx=h0_idx[at - P0: at - P0 + n],
-               ht=ht[at: at + n], chunk_size=chunk_size)
+        xo(cu[at: at + n + 1], ht, h0_idx[at - P0: at - P0 + n], ht[at: at + n])
         at += n
-    fwd_xo(q, k, v, A, beta, g, o, cu[at:], K ** -0.5, h0=ht, h0_idx=h0_idx[at - P0:], chunk_size=chunk_size)
+    xo(cu[at:], ht, h0_idx[at - P0:], None)
     return o, ht
 
 # SPDX-License-Identifier: Apache-2.0 AND MIT

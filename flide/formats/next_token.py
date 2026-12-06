@@ -27,6 +27,7 @@ import logging
 import string
 from typing import Any
 
+from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
 from .schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneRequest, SystemOneResponse, Usage
 from .registry import register
@@ -90,7 +91,7 @@ class NextToken(Format):
             raise ValueError(f"next_token style {style!r}: flide, vllm or sglang")
         self.style = style
         self.model_dir = model_dir
-        self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        self.tokenizer = tokenizer or load_tokenizer(model_dir)
         if self.tokenizer.chat_template is None:
             raise ValueError(f"{model_dir} has no chat template; next_token needs one")
         self.max_branch_tokens = max_branch_tokens

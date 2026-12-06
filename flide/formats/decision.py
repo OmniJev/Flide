@@ -17,6 +17,7 @@ import string
 from pathlib import Path
 from typing import Any
 
+from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
 from .base import Format, Plan, Read
 from .registry import register
@@ -52,7 +53,7 @@ class Decision(Format):
         if self.config.adapter:
             raise ValueError(f"decision.json names a LoRA subfolder ({self.config.adapter!r}), which this family does "
                              "not load yet")
-        self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        self.tokenizer = tokenizer or load_tokenizer(model_dir)
         self.max_request_tokens = max_request_tokens
         self.labels = {k: list(self.config.labels.get(k) or v) for k, v in DEFAULT_LABELS.items()}
         ids = {k: label_token_ids(self.tokenizer, tuple(v)) for k, v in self.labels.items()}

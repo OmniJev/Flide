@@ -39,4 +39,22 @@ def model_config(model_dir: str):
     except ValueError:   # a model type of its own code (trust_remote_code), which flide does not run
         return FileConfig(json.loads((Path(model_dir) / "config.json").read_text()))
 
+
+def load_tokenizer(model_dir: str):
+    """The checkpoint's tokenizer. One whose own tokenizer is code it ships (`auto_map` in tokenizer_config.json, which
+    needs trust_remote_code) and that ships a plain tokenizer with a chat template in `tokenizer-compat/` beside it
+    reads that one: the same text and, for text without control-token strings, the same ids."""
+    import transformers
+
+    d = Path(model_dir)
+    compat = d / "tokenizer-compat"
+    if compat.is_dir():
+        try:
+            own_code = "auto_map" in json.loads((d / "tokenizer_config.json").read_text())
+        except (OSError, ValueError):
+            own_code = False
+        if own_code:
+            return transformers.AutoTokenizer.from_pretrained(str(compat), local_files_only=True)
+    return transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+
 # SPDX-License-Identifier: Apache-2.0

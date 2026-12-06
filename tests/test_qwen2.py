@@ -120,6 +120,7 @@ def check_graphs(backbone, device):
     engine = Engine.__new__(Engine)
     engine.backbone, engine.sessions = backbone, cache
     engine._slots = None   # no LoRA adapters share this backbone (Engine.__init__ sets it)
+    engine.prefill_chunk = 0   # prefixes run whole (Engine.__init__ sets it)
     early_read = Plan(prefix, branches, (Read(None, layer=1),))
     assert engine._sessions_for([early_read]) == {}
     split_read = Plan(prefix, branches, [(Read(None, layer=1),), (Read(None),)])

@@ -126,12 +126,14 @@ def _init_buffers(model) -> None:
 
 
 @torch.inference_mode()
-def blank(model, device=None, lean=None, fp8: dict | None = None, quant=None) -> None:
+def blank(model, device=None, lean=None, fp8: dict | None = None, quant=None, keep: tuple = ()) -> None:
     """Zeros for every parameter, buffers as loading sets them: a model that runs every kernel of the real one
     without reading its weights (kernels depend on shapes only; `flide kernels export --no-weights`). With `lean`
     (a model built lean, see `build`), the parameters it picks go into `fp8` as float8 zeros (or zeros through `quant`),
     as `load_into` would put them."""
     for name, p in model.named_parameters():
+        if keep and name.startswith(keep):   # tensors the backbone fills itself (left on the meta device)
+            continue
         if lean is not None and lean(name) and quant is not None:
             fp8[name] = quant(torch.zeros(p.shape, dtype=p.dtype, device=device))
         elif lean is not None and lean(name):
