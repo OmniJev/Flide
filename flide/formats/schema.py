@@ -6,6 +6,7 @@ Score legend and probability keys are integer-parseable strings.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -39,11 +40,13 @@ class NoulQuestion(_Lenient):
 
 class ChoiceQuestion(_Lenient):
     """One of several options. `criteria` maps each option's name to what it means (1 to 256 options); the answer
-    gives every option's probability under the same names."""
+    gives every option's probability under the same names. With `multiple` true, any of them: each option its own
+    probability of applying (a family that answers such questions; others refuse them)."""
 
     type: Literal["choice"]
     instructions: Entry = None
     criteria: dict[str, Entry]
+    multiple: bool = False
 
     @model_validator(mode="after")
     def _check(self) -> "ChoiceQuestion":
@@ -71,7 +74,65 @@ class ScoreQuestion(_Lenient):
         return self
 
 
-Question = Union[NoulQuestion, ChoiceQuestion, ScoreQuestion]
+class TextQuestion(_Lenient):
+    """A span of text read from the state, or nothing when it is absent."""
+
+    type: Literal["text"]
+    instructions: Entry = None
+
+
+class NumberQuestion(_Lenient):
+    """A number read from the state (`unit`, the number's), or with `range` [low, high] an estimate on that scale,
+    `step` apart when given."""
+
+    type: Literal["number"]
+    instructions: Entry = None
+    unit: str | None = None
+    range: list[float] | None = None
+    step: float | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> "NumberQuestion":
+        if self.step is not None and self.range is None:
+            raise ValueError('"step" needs a "range": {"type": "number", "range": [0, 10], "step": 1}')
+        if self.range is not None:
+            if (len(self.range) != 2 or not self.range[0] < self.range[1]
+                    or not all(map(math.isfinite, (*self.range, self.range[1] - self.range[0])))):
+                raise ValueError("an estimate's range is [low, high], two finite numbers with low below high")
+            if self.step is not None:
+                n = (self.range[1] - self.range[0]) / self.step if self.step > 0 else -1
+                if n <= 0 or not math.isfinite(n) or not math.isclose(n, round(n)):
+                    raise ValueError(f"an estimate's step, above 0, divides its range: not {self.range} in steps of "
+                                     f"{self.step}")
+        return self
+
+
+class DateQuestion(_Lenient):
+    """A date read from the state."""
+
+    type: Literal["date"]
+    instructions: Entry = None
+
+
+class BoxQuestion(_Lenient):
+    """Where one object is in the request's picture: its four edges, or nothing."""
+
+    type: Literal["box"]
+    instructions: Entry = None
+
+
+class BoxesQuestion(_Lenient):
+    """Every instance of something in the request's picture, in reading order; `max`, the most read."""
+
+    type: Literal["boxes"]
+    instructions: Entry = None
+    max: int | None = Field(default=None, ge=1)
+
+
+Question = Union[NoulQuestion, ChoiceQuestion, ScoreQuestion, TextQuestion, NumberQuestion, DateQuestion, BoxQuestion,
+                 BoxesQuestion]
+# the types every family answers; the others only where a family says so (formats.base.Format.question_types)
+BASIC_TYPES = frozenset({"noul", "choice", "score"})
 
 
 class SystemOneRequest(_Lenient):
@@ -120,7 +181,97 @@ class ScoreAnswer(BaseModel):
     confidence: float
 
 
-Answer = Union[NoulAnswer, ChoiceAnswer, ScoreAnswer]
+class ChoicesAnswer(BaseModel):
+    """A choice with `multiple` true: `choices`, the options whose probability is at least one half; `probabilities`,
+    each option's own probability of applying."""
+
+    type: Literal["choice"] = "choice"
+    choices: list[str]
+    probabilities: dict[str, float]
+
+
+class TextAnswer(BaseModel):
+    """`text`: what was read (None when not found); `span`: its [start, end) characters in the state as the family
+    renders it; `found`: the probability it is there; `path`: the JSON pointer of the string it sits in, if any."""
+
+    type: Literal["text"] = "text"
+    text: str | None
+    span: list[int] | None = None
+    found: float
+    path: str | None = None
+
+
+class NumberAnswer(BaseModel):
+    """A number read from the state: `number`, the value written (None when not found or not one value), `unit`, the
+    `text` it was read from, `span`, `found` and `path` as for text."""
+
+    type: Literal["number"] = "number"
+    number: int | float | None
+    unit: str | None = None
+    text: str | None
+    span: list[int] | None = None
+    found: float
+    path: str | None = None
+
+
+class EstimateAnswer(BaseModel):
+    """A number with a `range`: `number`, the median estimate, and `interval`, its 10th and 90th percentiles."""
+
+    type: Literal["number"] = "number"
+    number: float
+    interval: list[float]
+    unit: str | None = None
+
+
+class DateAnswer(BaseModel):
+    """`date`: ISO 8601, read from the state (`text`, `span`, `found`, `path` as for text)."""
+
+    type: Literal["date"] = "date"
+    date: str | None
+    text: str | None = None
+    span: list[int] | None = None
+    found: float
+    path: str | None = None
+
+
+class Box(BaseModel):
+    """Edges as fractions of the picture: top and bottom from its top edge, left and right from its left edge."""
+
+    top: float
+    bottom: float
+    left: float
+    right: float
+
+
+class BoxAnswer(BaseModel):
+    """`box`: the object's edges (None when not found); `found`: the probability it is there; `confidence`: how
+    likely the box overlaps it."""
+
+    type: Literal["box"] = "box"
+    box: Box | None
+    found: float
+    confidence: float
+
+
+class FoundBox(BaseModel):
+    box: Box
+    found: float
+    confidence: float
+
+
+class BoxesAnswer(BaseModel):
+    """`boxes`: every instance found, in reading order; `count`: how many; `at_least`: every block read was found, so
+    there may be more; `presence`: the probability of at least k instances, k = 1, 2, ..."""
+
+    type: Literal["boxes"] = "boxes"
+    boxes: list[FoundBox]
+    count: int
+    at_least: bool
+    presence: list[float]
+
+
+Answer = Union[NoulAnswer, ChoiceAnswer, ScoreAnswer, ChoicesAnswer, TextAnswer, NumberAnswer, EstimateAnswer,
+               DateAnswer, BoxAnswer, BoxesAnswer]
 
 
 class Usage(BaseModel):

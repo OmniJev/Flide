@@ -1,6 +1,8 @@
-"""flide run reads its rows as it goes and plans at most --max-pending of them ahead, in input order, on the CPU."""
+"""flide run reads its rows as it goes and plans at most --max-pending of them ahead, in input order, on the CPU;
+its summary gives the session cache's hits."""
 import gzip
 import json
+import pickle
 import threading
 
 import pytest
@@ -51,7 +53,7 @@ class _Pool:
             def get(self):
                 with pool.lock:
                     pool.out -= len(args[0])
-                return [("ok", r * 10, None) for r in args[0]]
+                return pickle.dumps([("ok", r * 10, None) for r in args[0]])   # as _plan_rows_sent sends them
         return Res()
 
 
@@ -101,5 +103,39 @@ def test_dtype_is_the_engines():
     eng = types.SimpleNamespace(backbone=types.SimpleNamespace(dtype=torch.bfloat16))
     assert offline._dtype(eng) == "bfloat16"
     assert offline._dtype(types.SimpleNamespace(backbone=types.SimpleNamespace())) is None
+
+
+def test_summary_gives_session_hits():
+    rep = {"sessions": {"hits": 3, "misses": 1, "saved_tokens": 4096}}
+    assert "session cache hits 75% of lookups (4096 tokens not recomputed)" in offline.summary(4, 1.0, 10, 1.0, 1.0, rep)
+    for none in (None, {"hits": 0, "misses": 0, "saved_tokens": 0}):
+        assert "session" not in offline.summary(4, 1.0, 10, 1.0, 1.0, {"sessions": none})
+
+
+def test_merge_shards_interleaves_a_line_at_a_time(tmp_path):
+    rows = [json.dumps({"i": i, "text": "a\u2028b"}, ensure_ascii=False) + "\n" for i in range(7)]
+    files = [tmp_path / f"shard_{k}.jsonl" for k in range(3)]
+    for k, f in enumerate(files):
+        f.write_text("".join(rows[k::3]), encoding="utf-8")
+    offline.merge_shards(files, 7, tmp_path / "all.jsonl")
+    assert (tmp_path / "all.jsonl").read_text(encoding="utf-8") == "".join(rows)
+    files[2].write_text("".join(rows[2::3][:1]), encoding="utf-8")   # one row short
+    with pytest.raises(SystemExit, match="6 results for 7 rows"):
+        offline.merge_shards(files, 7, tmp_path / "all.jsonl")
+
+
+def test_merge_shards_with_an_empty_shard(tmp_path):
+    files = [tmp_path / "shard_0.jsonl", tmp_path / "shard_1.jsonl"]
+    files[0].write_text('{"i": 0}\n')
+    offline.merge_shards(files, 1, tmp_path / "all.jsonl")
+    assert (tmp_path / "all.jsonl").read_text() == '{"i": 0}\n'
+
+
+def test_complete_rows_drops_a_cut_last_row(tmp_path):
+    f = tmp_path / "results.jsonl"
+    f.write_bytes(b'{"i": 0}\n{"i": 1}\n{"i": 2, "te')
+    assert offline.complete_rows(f) == 2
+    assert f.read_bytes() == b'{"i": 0}\n{"i": 1}\n'
+    assert offline.complete_rows(f) == 2 and offline.complete_rows(tmp_path / "none.jsonl") == 0
 
 # SPDX-License-Identifier: Apache-2.0

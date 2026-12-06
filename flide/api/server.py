@@ -367,10 +367,11 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         payload = remote() if remote is not None else {}
         if isinstance(payload, cf.Future):
             payload = await asyncio.wrap_future(payload)
-        payload = dict(payload)
+        # several replicas: one dict each
+        payload = {"replicas": payload} if isinstance(payload, list) else dict(payload)
         if admission is not None and admission is not batcher:
             payload.update(admission.stats())
-        if "sessions" not in payload:
+        if "sessions" not in payload and "replicas" not in payload:
             sessions = getattr(engine, "sessions", None)
             payload["sessions"] = sessions.stats() if sessions is not None else None
         payload.update(model=model_name, format=family.name, engine="flide", version=__version__,
