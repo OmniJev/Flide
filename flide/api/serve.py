@@ -6,6 +6,7 @@ command line serves every family.
 from __future__ import annotations
 
 import argparse
+import functools
 import inspect
 import logging
 import os
@@ -80,6 +81,39 @@ def freeze_heap() -> None:
     gc.freeze()
 
 
+def build_batcher(engine_options: dict, batcher_options: dict):
+    """Load the model and start its batcher (in the GPU process of a replica)."""
+    from ..runtime.engine import Engine
+    from ..runtime.online import Batcher
+
+    batcher = Batcher(Engine(**engine_options), **batcher_options)
+    freeze_heap()
+    return batcher
+
+
+def _gpus(replicas: int, tp: int, device: str) -> list[str]:
+    """CUDA_VISIBLE_DEVICES of each replica: `tp` consecutive GPUs of those visible, from `device` (cuda:N) on."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    ids = [x.strip() for x in visible.split(",") if x.strip()] if visible is not None else None
+    if ids is None:
+        import shutil
+        import subprocess
+
+        out = (subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True,
+                              text=True) if shutil.which("nvidia-smi") else None)
+        ids = out.stdout.split() if out is not None and out.returncode == 0 else None
+    if ids is None:   # no nvidia-smi (ROCm) or it failed: torch's count, which needs no context on the GPU
+        import torch
+
+        ids = [str(i) for i in range(torch.cuda.device_count())]
+    first = int(device.partition(":")[2] or 0)
+    ids = ids[first:]
+    if len(ids) < replicas * tp:
+        raise SystemExit(f"--replicas {replicas} with --tp {tp} needs {replicas * tp} GPUs from {device} on; "
+                         f"{len(ids)} visible")
+    return [",".join(ids[i * tp:(i + 1) * tp]) for i in range(replicas)]
+
+
 def run(args) -> None:
     import uvicorn
 
@@ -112,9 +146,15 @@ def run(args) -> None:
             args.session_min_tokens = 256
     model_dir = resolve_model(args.model)
     family = formats.detect(model_dir, model_config(model_dir), args.format)
+    if args.replicas > 1:
+        refused = [flag for on, flag in ((not args.device.startswith("cuda"), f"--device {args.device}"),
+                                         (args.vllm_kv, "--vllm-kv")) if on]
+        if refused:
+            raise SystemExit(f"--replicas does not run with {', '.join(refused)}")
     loras = {}
     if args.lora:
-        refused = [flag for on, flag in ((args.frontends > 0, "--frontends"), (args.tp > 1, "--tp"),
+        refused = [flag for on, flag in ((args.frontends > 0, "--frontends"), (args.replicas > 1, "--replicas"),
+                                         (args.tp > 1, "--tp"),
                                          (args.vllm_kv, "--vllm-kv"), (args.quantize == "int8", "--quantize int8"),
                                          (args.session_cache_gb, "--session-cache-gb")) if on]
         if refused:
@@ -129,6 +169,24 @@ def run(args) -> None:
                **parse_kv(args.format_arg)}
     options = {k: v for k, v in options.items() if v is not None}
     name = args.name or default_name(args.model)
+    if args.replicas > 1:   # one GPU process per replica, each loading the model on its own GPUs
+        from . import frontend
+
+        gpus = _gpus(args.replicas, args.tp, args.device)
+        fronts = frontend.start(args.frontends or 2 * args.replicas, model_dir, family.name,
+                                _family_options(family, options), name, args.host, args.port, args.planners,
+                                args.access_log, replicas=args.replicas, slack=args.route_slack,
+                                admission=admission is not None)
+        engine_options = dict(model=model_dir, format=family.name, device="cuda:0", dtype=args.dtype, budget=args.budget,
+                              backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize,
+                                                "tp": args.tp},
+                              session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
+                              prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant,
+                              **_family_options(family, options))
+        batcher_options = dict(planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+        limits = (args.max_running_requests, args.max_queued_requests) if admission is not None else None
+        return frontend.serve_replicas(functools.partial(build_batcher, engine_options, batcher_options), gpus, fronts,
+                                       limits)
     fronts = None
     if args.frontends > 0:   # the front ends load their tokenizers while the GPU process loads the model
         from . import frontend
@@ -158,7 +216,8 @@ def run(args) -> None:
                     backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize, "tp": args.tp,
                                       **shared},
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
-                    batch_invariant=args.batch_invariant, adapters=union, **_family_options(family, options))
+                    prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant, adapters=union,
+                    **_family_options(family, options))
     from ..runtime.online import Batcher
 
     batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
@@ -217,7 +276,15 @@ def add_parser(sub) -> None:
                         "8.9+) or int8 (8.0+); on a Mac, int8 is 8-bit weights in groups of 64; changes the numbers a "
                         "little")
     s.add_argument("--tp", type=int, default=1,
-                   help="tensor parallel over this many GPUs, --device and the ones after it (Qwen2, Qwen3 and Qwen3.5 dense models)")
+                   help="tensor parallel over this many GPUs, --device and the ones after it (Qwen2, Qwen3, Qwen3.5 and "
+                        "Gemma 4 dense models)")
+    s.add_argument("--replicas", type=_positive_int, default=1,
+                   help="one copy of the model on each of this many GPUs, --device and the ones after it (--tp GPUs "
+                        "each); a request goes to the replica that served the start of its state, so an agent's next "
+                        "step resumes from its saved state (front ends default to 2 per replica)")
+    s.add_argument("--route-slack", type=_nonnegative_int, default=8,
+                   help="with --replicas: send a request to the replica that served the start of its state unless "
+                        "that one holds this many more requests in flight than the least busy")
     s.add_argument("--budget", type=_positive_int, default=None,
                    help="tokens per micro-batch (default 65536, or 16384 on a card of 24 GB or less)")
     s.add_argument("--max-branch-tokens", type=int, default=None)
@@ -226,6 +293,8 @@ def add_parser(sub) -> None:
                    help="GPU memory for saved prefix states; a request that extends an earlier prefix resumes from it; auto: the memory left once the model is up")
     s.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
+    s.add_argument("--prefill-chunk", type=int, default=0,
+                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5 without --tp; with CUDA graphs on, the packed path takes prefixes past 16384 tokens")
     s.add_argument("--vllm-kv", default=None, metavar="DIR",
                    help="the directory of a vLLM server's FlideConnector on this GPU: a request's vllm_ref asks its "
                         "questions after that vLLM request's conversation, from vLLM's keys and values; Qwen2.5 and "

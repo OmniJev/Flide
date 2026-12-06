@@ -19,8 +19,11 @@ import dataclasses
 import itertools
 import logging
 import queue
+import signal
 import socket
+import sys
 import threading
+import time
 import types
 from multiprocessing.connection import wait
 
@@ -211,8 +214,10 @@ class RemoteBatcher:
         self.requests[0].put(("release", self.fid, rid))
 
     def flush_sessions(self) -> cf.Future:
-        """Empty the session cache of every replica; its stats after (a list with several replicas), or None without
-        one."""
+        """Empty the session cache of every replica, and the routing table that sent states to them; its stats after
+        (a list with several replicas), or None without one."""
+        if self.router is not None:
+            self.router.forget()
         return self._control("flush")
 
     def stats(self) -> cf.Future:
@@ -260,13 +265,12 @@ class RemoteBatcher:
             with self._lock:
                 fut = self._waiting.pop(rid, None)
                 sent = self._sent.pop(fut, None)
+            if sent is not None and self.router is not None:
+                self.router.done(sent[1])
             if fut is None or not fut.set_running_or_notify_cancel():
                 continue
-            if sent is not None and self.router is not None:
-                _, r = sent
-                self.router.done(r)
-                if error is None:
-                    result[1]["replica"] = r
+            if sent is not None and self.router is not None and error is None:
+                result[1]["replica"] = sent[1]
             if error is None:
                 fut.set_result(result)
             else:
@@ -429,12 +433,15 @@ def _dispatch_channels(batcher, channels, admission=None) -> None:
 def start(n: int, model_dir: str, family_name: str, family_options: dict, model_name: str, host: str, port: int,
           planners: int, access_log: bool, replicas: int = 1, slack: int = 8, admission: bool = False):
     """Start n front ends for `replicas` GPU processes (they serve /health as "loading" until every replica is up);
-    returns what `serve` or `serve_replicas` needs."""
+    returns what `serve` or `serve_replicas` needs (the routing arrays last, None with one replica)."""
     import multiprocessing as mp
 
     from .route import shared
 
+    import atexit
+
     ctx = mp.get_context("spawn")
+    _exit_on_sigterm()   # from here on SIGTERM exits as Ctrl-C does, and at exit the front ends stop (below)
     channels = [[] for _ in range(replicas)]
     ready = [ctx.Event() for _ in range(replicas)]
     route = (*shared(ctx, replicas, n), n, slack) if replicas > 1 else None
@@ -454,63 +461,111 @@ def start(n: int, model_dir: str, family_name: str, family_options: dict, model_
         procs.append(proc)
         for connection in requests + replies:
             connection.close()
+    atexit.register(_stop, procs)   # also when the model fails to load, or SIGTERM comes, before `serve` runs
     log.info("%d front ends for %d replica%s on %s:%d", n, replicas, "s" if replicas > 1 else "", host, port)
-    return procs, channels, ready
+    return procs, channels, ready, route
+
+
+def _exit_on_sigterm() -> None:
+    """SIGTERM (kill, docker stop) ends this process as Ctrl-C does, so the `finally` that stops its front ends and
+    replicas runs."""
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+
+
+def _stop(procs, grace: float = 30.0) -> None:
+    """Terminate the processes and wait until they have exited (a front end frees the port as it does); kill those
+    still running after `grace` seconds. A second SIGTERM meanwhile is ignored, so it cannot cut the waiting short."""
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for p in procs:
+        p.terminate()
+    deadline = time.monotonic() + grace
+    for p in procs:
+        p.join(max(0.0, deadline - time.monotonic()))
+    for p in procs:
+        if p.is_alive():
+            p.kill()
+            p.join(5)
 
 
 def serve(batcher, fronts, admission=None) -> None:
     """Feed the batcher from the front ends `start` made until stopped."""
-    procs, channels, ready = fronts
+    procs, channels, ready = fronts[:3]
+    _exit_on_sigterm()
     ready[0].set()
     try:
         _dispatch_channels(batcher, channels[0], admission)
     finally:
-        for p in procs:
-            p.terminate()
+        _stop(procs)
     raise SystemExit("all HTTP front ends exited")
 
 
-def run_replica(i: int, build, channels, ready) -> None:
-    """One replica's GPU process: build its batcher (`build()`, which loads the model), then feed it."""
+def run_replica(i: int, build, channels, ready, limits=None) -> None:
+    """One replica's GPU process: build its batcher (`build()`, which loads the model), then feed it. `limits`
+    (max running, max queued): this replica keeps the admission slots of the whole server."""
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s replica {i} %(name)s %(levelname)s %(message)s")
+    _exit_on_sigterm()   # `_stop` ends a replica with SIGTERM: exiting through Python stops its --tp workers too
+    admission = None
+    if limits is not None:
+        from .admission import Admission
+
+        admission = Admission(*limits)
     batcher = build()
     ready.set()
     log.info("replica %d ready", i)
-    _dispatch_channels(batcher, channels)
+    _dispatch_channels(batcher, channels, admission)
     raise SystemExit("all HTTP front ends exited")
 
 
-def serve_replicas(build, gpus: list[str], fronts) -> None:
+def serve_replicas(build, gpus: list[str], fronts, limits=None) -> None:
     """One GPU process per entry of `gpus` (the CUDA_VISIBLE_DEVICES it sees), each running `build` and serving the
-    front ends `start` made, until one of them stops."""
+    front ends `start` made, until one of them stops (exit code 1). The first replica keeps the admission slots
+    (`limits`): the front ends ask it for them. A front end that exits takes its requests in flight out of the
+    routing counts."""
     import multiprocessing as mp
     import os
-    procs, channels, ready = fronts
+
+    from .route import drop
+    procs, channels, ready = fronts[:3]
+    route = fronts[3] if len(fronts) > 3 else None
     ctx = mp.get_context("spawn")
     workers = []
+    _exit_on_sigterm()
     before = os.environ.get("CUDA_VISIBLE_DEVICES")
-    try:
-        for i, devices in enumerate(gpus):
-            os.environ["CUDA_VISIBLE_DEVICES"] = devices   # a spawned process takes the environment of its start
-            w = ctx.Process(target=run_replica, name=f"flide-replica-{i}", args=(i, build, channels[i], ready[i]))
-            w.start()
-            workers.append(w)
-            for channel in channels[i]:
-                for connection in channel:
-                    connection.close()
-    finally:
-        if before is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = before
-    log.info("%d replicas on GPUs %s", len(gpus), " | ".join(gpus))
-    try:
-        wait([w.sentinel for w in workers])
+    try:   # the replicas started so far stop too when SIGTERM or an error comes while the others start
+        try:
+            for i, devices in enumerate(gpus):
+                os.environ["CUDA_VISIBLE_DEVICES"] = devices   # a spawned process takes the environment of its start
+                w = ctx.Process(target=run_replica, name=f"flide-replica-{i}",
+                                args=(i, build, channels[i], ready[i], limits if i == 0 else None))
+                w.start()
+                workers.append(w)
+                for channel in channels[i]:
+                    for connection in channel:
+                        connection.close()
+        finally:
+            if before is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = before
+        log.info("%d replicas on GPUs %s", len(gpus), " | ".join(gpus))
+        stops = [w.sentinel for w in workers]
+        fronts_up = {p.sentinel: fid for fid, p in enumerate(procs)}
+        while True:
+            ended = wait(stops + list(fronts_up))
+            if any(s in stops for s in ended):
+                break
+            for s in ended:
+                fid = fronts_up.pop(s)
+                log.error("front end %d stopped (exit code %s)", fid, procs[fid].exitcode)
+                if route is not None:
+                    drop(route[1], fid, len(workers))
         for i, w in enumerate(workers):
             if w.exitcode is not None:
                 log.error("replica %d stopped (exit code %s)", i, w.exitcode)
     finally:
-        for p in workers + procs:
-            p.terminate()
+        _stop(procs + workers)
+    raise SystemExit(1)
 
 # SPDX-License-Identifier: Apache-2.0

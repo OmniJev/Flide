@@ -14,7 +14,7 @@ from ..formats.base import FINAL, Plan, check_limits, rooted as _rooted
 from ..formats.checkpoint import FileConfig, model_config, resolve_model
 from ..backbones.pack import pack
 from .env import async_copies, copies_done, empty_cache, synchronize
-from .schedule import schedule
+from .schedule import group as group_pieces, schedule, split_plan
 
 log = logging.getLogger("flide.engine")
 
@@ -83,6 +83,19 @@ def _flag(plan: Plan):
     return "prefix" if plan.attention == "prefix" else True
 
 
+def _check_media(plan: Plan, backbone) -> None:
+    """ValueError for media inside branches (formats.base.Plan.branch_media) that this backbone or plan cannot take."""
+    if not getattr(backbone, "branch_media", False):
+        raise ValueError("this backbone does not take media inside branches")
+    if (not plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
+            or plan.offset or len(plan.branch_media) != len(plan.suffixes)):
+        raise ValueError("media inside branches needs a causal plan with a text prefix and one entry per branch")
+    for s, entry in zip(plan.suffixes, plan.branch_media):   # every path writes the rows; pack checks only its own
+        for a, rows in (entry[0] if entry is not None else ()):
+            if a < 0 or rows < 1 or a + rows > len(s):
+                raise ValueError(f"media rows {a} to {a + rows} outside a branch of {len(s)} tokens")
+
+
 def _split(rows: list, counts: list[int] | None) -> list:
     """Graph head outputs laid out per branch and read: a row per branch, or `counts[b]` rows in branch b's one read."""
     if counts is None:
@@ -143,18 +156,19 @@ def session_floor(backbone) -> int:
     return max(256, min(2048, int(2048 * 2e9 / params) // 256 * 256))
 
 
-def _gib() -> tuple[float, float, float]:
+def _gib(device) -> tuple[float, float, float]:
     """GPU memory in GiB: allocated by torch, reserved by its caching allocator (graph pools included), used on the
-    device by every process."""
+    device by every process; zeros for an engine off CUDA, which never starts CUDA for this."""
     import torch
 
-    if not torch.cuda.is_available():
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
         return 0.0, 0.0, 0.0
-    torch.cuda.synchronize()
+    torch.cuda.synchronize(device)
     torch.cuda.empty_cache()   # cached free blocks would make the differences between snapshots meaningless
-    free, total = torch.cuda.mem_get_info()
+    free, total = torch.cuda.mem_get_info(device)
     g = 2 ** 30
-    return torch.cuda.memory_allocated() / g, torch.cuda.memory_reserved() / g, (total - free) / g
+    return torch.cuda.memory_allocated(device) / g, torch.cuda.memory_reserved(device) / g, (total - free) / g
 
 
 INVARIANT_QUANTIZE = ("fp8", "int8")   # fp8: kernels/fp8_invariant.py; int8: exact int32 sums
@@ -219,13 +233,18 @@ class Engine:
     def __init__(self, model: str, format: str | None = None, device: str | None = None, dtype: str | None = None,
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
-                 adapters=None, share: "Engine | None" = None, adapter: str | None = None, **format_options):
+                 adapters=None, share: "Engine | None" = None, adapter: str | None = None, prefill_chunk: int = 0,
+                 **format_options):
         """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`).
         `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
         a lora.Union of LoRA adapters to serve beside this checkpoint (serve --lora); this engine runs the base model.
         `share`: run on that engine's backbone as its adapter named `adapter`. `dtype`: None is the family's
-        (Format.dtype), else bfloat16."""
+        (Format.dtype), else bfloat16. `prefill_chunk`: tokens a long prefix runs in at a time on the packed path
+        (`_prefill`), a multiple of 64; 0 runs every prefix whole."""
         device = device or "cuda:0"
+        if prefill_chunk < 0 or prefill_chunk % 64:
+            raise ValueError(f"prefill_chunk {prefill_chunk}: a multiple of 64 tokens, or 0 to run prefixes whole")
+        self.prefill_chunk = prefill_chunk
         refuse_invariant_quantized(batch_invariant, backbone_options)
         if batch_invariant:
             settings.batch_invariant = True
@@ -290,6 +309,9 @@ class Engine:
             if adapters is not None:   # the adapters' slots, zero for this engine: the base model
                 self._slots = lora.Slots(adapters)
         tune()   # autotuner picks from the kernel bundles, now that the kernels' modules are loaded
+        if self.prefill_chunk and not getattr(self.backbone, "chunked_prefill", False):
+            log.warning("--prefill-chunk: the %s backbone runs every prefix whole%s", config.model_type,
+                        " under tensor parallelism" if tp_size > 1 else "")
         needs = getattr(self.format, "attention", "causal")
         if needs != "causal" and not getattr(self.backbone, "prefix_attention" if needs == "prefix" else "block_attention",
                                              False):
@@ -303,7 +325,7 @@ class Engine:
             self.backbone.set_midloop(midloop)
         self.heads = self.format.load_heads(self.backbone)
         self.eager_tokens = eager_tokens(config.model_type, self.backbone) if tp_size == 1 else None
-        mem = _gib()
+        mem = _gib(self.backbone.device)
         self.budget = budget or default_budget(_total_memory(device))
         self._budget_given = budget is not None
         if budget is None and self.budget != 65536:
@@ -342,7 +364,7 @@ class Engine:
             if self.sessions is not None and hasattr(graphs, "capture_sflat"):
                 graphs.capture_sflat()
         n_graphs = len(getattr(graphs, "graphs", None) or {}) if graphs is not None else 0
-        mem_graphs = _gib()
+        mem_graphs = _gib(self.backbone.device)
         self._capture_on = capture is not False
         if self.sessions is not None and not auto:
             from .session import reserve
@@ -359,7 +381,7 @@ class Engine:
         progress(False)
         log.info("loaded %s as %s on %s in %.1fs", self.model_dir, family.name, config.model_type,
                  time.perf_counter() - t0)
-        end = _gib()
+        end = _gib(self.backbone.device)
         log.info("memory: model %.2f GiB, graphs %.2f GiB (%d), sessions and work space %.2f GiB, reserved %.2f GiB, "
                  "device used %.2f GiB",
                  mem[0], mem_graphs[1] - mem[1], n_graphs, end[1] - mem_graphs[1], end[1], end[2])
@@ -394,6 +416,7 @@ class Engine:
         self.eager_tokens = share.eager_tokens
         self.budget = budget or share.budget
         self._budget_given = budget is not None or share._budget_given
+        self.prefill_chunk = self.prefill_chunk or share.prefill_chunk
         self.sessions = None
         self._capture_on = share._capture_on
         log.info("loaded %s as %s, LoRA adapter %s on the backbone of %s", self.model_dir, family.name, self.adapter,
@@ -511,14 +534,17 @@ class Engine:
         for p in plans:
             if p is not None and _blocks(p) and not getattr(self.backbone, _capability(p), False):
                 raise ValueError(f"this backbone does not run attention {p.attention!r}")
+            if p is not None and p.branch_media is not None:
+                _check_media(p, self.backbone)
             if p is not None and p.vision is not None and p.positions is None:
                 p.positions, p.offset = self._media_positions(p)
         outputs: list[Any] = [None if p is None else [None] * len(p.suffixes) for p in plans]
         sessions = self._sessions_for(plans)
-        if sessions and self.sessions.store is not None:   # no save of this call evicts what another of its jobs reads
+        long = self._long(plans) if self.prefill_chunk and getattr(self.backbone, "chunked_prefill", False) else ()
+        if sessions and self.sessions is not None and self.sessions.store is not None:   # no save of this call evicts what another of its jobs reads
             self.sessions.pinned.update(id(s["resume"]) for s in sessions.values() if s["resume"] is not None)
-        batches = schedule(plans, budget, sessions)
-        tokens = sum(b.tokens for b in batches)
+        batches = schedule([None if i in long else p for i, p in enumerate(plans)] if long else plans, budget, sessions)
+        tokens = sum(b.tokens for b in batches) + sum(plans[i].tokens for i in long)
         if log_fn:
             log_fn(f"forward: {len(batches)} micro-batches, {tokens} tokens, budget {budget}")
 
@@ -554,16 +580,20 @@ class Engine:
                     pre = mb.pieces[j].job.prefix
                     if self.sessions.store is not None:   # the tokens it keeps, so an agent's next save replaces it
                         pre = pre[:max(saved["states"])]
-                    self.sessions.insert(Entry(pre, saved["states"], saved["kv"]), parent=mb.pieces[j].job.resume)
+                    resume = mb.pieces[j].job.resume   # a chunk's state stands for the entry its plan resumed from
+                    self.sessions.insert(Entry(pre, saved["states"], saved["kv"]),
+                                         parent=getattr(resume, "origin", resume))
             ys = []
             for g in batch.groups:
                 h = hidden[g.layer][g.start: g.end]
                 y = self.heads[g.head](h) if g.head is not None else h
                 ys.append(self._host(y, g.head))
-            return mb, batch.groups, ys, copies_done(self.backbone.device)
+            # what collect needs: where each piece's branches go, not its jobs (a resumed job holds its state)
+            owners = [(q.request, q.branches) for q in mb.pieces]
+            return owners, batch.groups, ys, copies_done(self.backbone.device)
 
         def collect(item):
-            mb, groups, ys, done_ev = item
+            owners, groups, ys, done_ev = item
             if done_ev is not None:
                 done_ev.synchronize()
             branch_rows: dict[int, dict[int, list]] = {}
@@ -574,10 +604,10 @@ class Engine:
                     branch_rows.setdefault(br, {})[r] = rows[at: at + n]
                     at += n
             br = 0
-            for piece in mb.pieces:
-                for b in piece.branches:
+            for request, branches in owners:
+                for b in branches:
                     reads = branch_rows.get(br, {})
-                    outputs[piece.request][b] = [reads[r] for r in range(len(reads))]
+                    outputs[request][b] = [reads[r] for r in range(len(reads))]
                     br += 1
 
         if warmup:
@@ -587,25 +617,41 @@ class Engine:
             synchronize(self.backbone.device)
             if log_fn:
                 log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
+        chunks = [0]   # tokens the chunks of the long prefixes ran
+
+        def work():
+            """The micro-batches, then each long prefix in turn: its chunks, then its own micro-batches, so one
+            prefix's chunk states are held at a time."""
+            yield from batches
+            for i in long:
+                s, ran = self._prefill(plans[i], (sessions or {}).get(i))
+                chunks[0] += ran
+                yield from group_pieces(split_plan(i, plans[i], budget, s), budget)
+                s = None   # this prefix's state goes before the next prefix's chunks run
+
         t_start = time.perf_counter()
-        step = max(1, len(batches) // 10)
-        done = 0
+        step = max(1, (len(batches) + len(long)) // 10)
+        done = n = 0
         pending = None
-        # the next micro-batch is queued before the last one's outputs are read, so the GPU never waits for the host
-        for k, mb in enumerate(batches):
-            item = launch(mb)
+        try:
+            # the next micro-batch is queued before the last one's outputs are read, so the GPU never waits for the host
+            for mb in work():
+                item = launch(mb)
+                done += mb.tokens
+                n += 1
+                mb = None   # its jobs (and a resumed one's state) go once launched
+                if pending is not None:
+                    collect(pending)
+                pending = item
+                if log_fn and n % step == 0:
+                    log_fn(f"forward {n} micro-batches, {(done + chunks[0]) / max(tokens, 1):.0%} of tokens")
             if pending is not None:
                 collect(pending)
-            pending = item
-            done += mb.tokens
-            if log_fn and (k + 1) % step == 0:
-                log_fn(f"forward {k + 1}/{len(batches)} micro-batches, {done / max(tokens, 1):.0%} of tokens")
-        if pending is not None:
-            collect(pending)
-        if self.sessions is not None:
-            self.sessions.pinned.clear()
+        finally:
+            if self.sessions is not None:
+                self.sessions.pinned.clear()
         synchronize(self.backbone.device)
-        stats = {"tokens": tokens, "micro_batches": len(batches), "forward_s": time.perf_counter() - t_start}
+        stats = {"tokens": done + chunks[0], "micro_batches": n, "forward_s": time.perf_counter() - t_start}
         return outputs, stats
 
     def _kept(self, head) -> bool:
@@ -674,7 +720,12 @@ class Engine:
 
     def _session_ok(self, plan: Plan) -> bool:
         """Sessions take text-only plans whose reads all fall inside the branches."""
-        if self.sessions is None or plan.vision is not None or plan.positions is not None or plan.offset:
+        return self.sessions is not None and self._resumable(plan)
+
+    def _resumable(self, plan: Plan) -> bool:
+        """A plan whose prefix may resume from a saved state: text only, causal, every read inside the branches, on a
+        backbone that saves and resumes states."""
+        if plan.vision is not None or plan.positions is not None or plan.offset or plan.branch_media is not None:
             return False
         if not getattr(self.backbone, "session_states", True):
             return False
@@ -713,6 +764,43 @@ class Engine:
         if self.sessions is None or not self._session_ok(plan):
             return plan.tokens
         return plan.tokens - self.sessions.peek(plan.prefix)
+
+    def _long(self, plans) -> frozenset:
+        """Indices of the plans whose prefix runs a chunk at a time (`_prefill`)."""
+        return frozenset(i for i, p in enumerate(plans)
+                         if p is not None and len(p.prefix) > self.prefill_chunk and self._resumable(p))
+
+    def _prefill(self, p, session: dict | None) -> tuple[dict | None, int]:
+        """A long prefix a chunk at a time (`prefill_chunk` tokens): computed up to its last chunk boundary one chunk
+        per forward, each resuming from the state the one before saved, so a forward's activations are bounded by the
+        chunk; the plan's own forward then resumes from that boundary. Boundaries are multiples of the chunk, itself
+        a multiple of Gated DeltaNet's 64-token chunks, so with the batch-invariant products the answers are the bits
+        a whole prefill gives. A chunk's forward carries a branch of one token, read at the last layer so every layer
+        runs and saves, and dropped. The session cache's save points stay in the plan's own forward: the last
+        boundary moves back to the one before the first of them, so that forward runs at most a chunk and two strides
+        of the cache. Returns the plan's session (where it resumes from) and the tokens the chunks ran."""
+        from ..backbones.pack import Job
+        from ..formats.base import Read
+        from .session import Entry
+
+        C = self.prefill_chunk
+        s = dict(session or {"start": 0, "resume": None, "marks": ()})
+        at, entry, last = s["start"], s["resume"], (len(p.prefix) - 1) // C * C
+        if s["marks"]:
+            last = min(last, (min(s["marks"]) - 1) // C * C)
+        ran = 0
+        while (at // C + 1) * C <= last:
+            nxt = (at // C + 1) * C
+            job = Job(p.prefix[: nxt + 1], [[p.prefix[nxt]]], [(Read(None),)], start=at, resume=entry, marks=(nxt,))
+            batch = pack([job], self.backbone.device)
+            self.backbone.forward(batch)
+            ran += job.tokens
+            saved = batch.saved[0]
+            entry, at = Entry(p.prefix[:nxt], saved["states"], saved["kv"]), nxt
+            entry.origin = s["resume"]   # the cached entry the plan resumed from, if any
+        if at == s["start"]:
+            return session, ran
+        return {**s, "start": at, "resume": entry}, ran
 
     def _sessions_for(self, plans) -> dict | None:
         """Per plan index: where its prefix resumes from and where to save states."""
@@ -769,6 +857,13 @@ class Engine:
         set_media = plan.attention == "set" and getattr(graphs, "set_media", False)   # pictures heading set sequences
         if graphs is None or (plan.vision is not None and not graphs.media and not set_media) or self._eager(plan):
             return None
+        if plan.branch_media is not None:   # flat graphs only
+            item = self._flat_item(plan, graphs) if hasattr(graphs, "run_flat") else None
+            hidden = None if item is None else graphs.run_flat([item], media=[plan.branch_media])
+            if hidden is None:
+                return None
+            head = plan.branch_reads(0)[0].head
+            return self.heads[head](hidden) if head is not None else hidden
         if plan.attention == "set":   # one replay of all its sequences, read at every slot, on graphs that run "set"
             reads = [plan.branch_reads(b) for b in range(len(plan.suffixes))]
             if (not getattr(graphs, "set_attention", False) or (plan.vision is not None and not set_media)
@@ -865,6 +960,8 @@ class Engine:
         fourth (block attention) and a fifth (the positions)."""
         if not plan.suffixes or not plan.prefix or self._eager(plan):
             return None
+        if plan.branch_media is not None and not self._media_graphs(plan, graphs):
+            return None
         blocks = _blocks(plan)
         if blocks and not getattr(graphs, _capability(plan), False):
             return None
@@ -896,11 +993,20 @@ class Engine:
             plan.positions, plan.offset = self.backbone.vision_positions(plan.prefix, plan.vision)
         return (plan.prefix, plan.suffixes, (plan.vision, plan.positions, plan.offset)) + tail
 
+    def _media_graphs(self, plan: Plan, graphs) -> bool:
+        """Whether the flat graphs take a plan with media inside its branches: a valid one, on graphs that write media
+        rows (`branch_media`) of a backbone that embeds them."""
+        try:
+            _check_media(plan, self.backbone)
+        except ValueError:
+            return False
+        return getattr(graphs, "branch_media", False)
+
     def _alone_items(self, plan: Plan, graphs):
         """Flat graph items of a plan without a prefix under block attention, one per branch: its whole sequence as the
         prefix, a copy of its last token as the branch, read at the sequence's last token (on graphs with
         `read_spots` or `alone_reads`); None when the plan is not one of those or reads elsewhere."""
-        if plan.prefix or not _blocks(plan) or plan.attention == "set" or settings.batch_invariant:
+        if plan.prefix or not _blocks(plan) or plan.attention == "set" or settings.batch_invariant or plan.branch_media:
             return None
         if not ((getattr(graphs, "read_spots", False) or getattr(graphs, "alone_reads", False))
                 and getattr(graphs, "block_attention", False)):
@@ -973,7 +1079,8 @@ class Engine:
                 entries.extend((i, it) for it in self._alone_items(p, graphs) or ())
         parts, failed = {}, set()
         for sel in self._flat_rounds(graphs, [it for _, it in entries]):
-            h = graphs.run_flat([entries[k][1] for k in sel])
+            media = [plans[entries[k][0]].branch_media for k in sel]
+            h = graphs.run_flat([entries[k][1] for k in sel], **({"media": media} if any(media) else {}))
             if h is None:
                 failed.update(entries[k][0] for k in sel)
                 continue

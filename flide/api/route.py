@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import threading
 
 STRIDE = 1024       # characters, about 256 tokens: the stride of the session cache's marks
 SLOTS = 1 << 20     # entries of the shared table
@@ -43,12 +44,19 @@ def shared(ctx, replicas: int, fronts: int):
     return ctx.Array("q", SLOTS, lock=False), ctx.Array("i", replicas * fronts, lock=False)
 
 
+def drop(loads, fid: int, replicas: int) -> None:
+    """Zero the in-flight counts of a front end that exited: its requests will never be done."""
+    for r in range(replicas):
+        loads[fid * replicas + r] = 0
+
+
 class Router:
     def __init__(self, table, loads, fid: int, replicas: int, fronts: int, slack: int = 8, stride: int = STRIDE):
         self.table, self.loads = table, loads
         self.fid, self.n, self.fronts = fid, replicas, fronts
         self.slack, self.stride = slack, stride
         self._turn = itertools.count(fid)   # ties among the least busy rotate, so lone requests spread
+        self._lock = threading.Lock()       # the event loop, planner threads and the reply reader all count
 
     def _get(self, key: int) -> tuple[int, bool] | None:
         """(replica, whether a request went on past this prefix), or None when no replica served it."""
@@ -64,6 +72,10 @@ class Router:
     def pick(self, state) -> int:
         """The replica for a request with this state, counted in flight until `done`."""
         keys = marks(state, self.stride)
+        with self._lock:
+            return self._pick(keys)
+
+    def _pick(self, keys: list[int]) -> int:
         load = self.load()
         t = next(self._turn)
         r = min(range(self.n), key=lambda i: (load[i], (i - t) % self.n))
@@ -84,6 +96,13 @@ class Router:
         return r
 
     def done(self, r: int) -> None:
-        self.loads[self.fid * self.n + r] -= 1
+        with self._lock:
+            self.loads[self.fid * self.n + r] -= 1
+
+    def forget(self) -> None:
+        """Empty the shared table (the replicas' session caches were flushed): every state routes as new."""
+        import ctypes
+
+        ctypes.memset(ctypes.addressof(self.table), 0, ctypes.sizeof(self.table))
 
 # SPDX-License-Identifier: Apache-2.0
