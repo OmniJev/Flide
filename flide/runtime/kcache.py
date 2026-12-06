@@ -216,6 +216,9 @@ def seed(bundle: str | None = None, target: dict | None = None) -> int:
         import triton
         from triton.runtime.cache import get_cache_manager, triton_key
 
+        from ..kernels import launcher
+
+        launcher.install()   # Triton's driver module prebuilt (`flide kernels seed` on a machine with no compiler)
         target = target or _target()
     except Exception as e:   # no GPU or no Triton: nothing to seed
         log.debug("no kernel seeding: %s", e)
@@ -489,24 +492,33 @@ def warm_requests(eng) -> None:
     every path a served round takes, at token counts of both parities, so a family's own attention layouts and the
     lengths its plans reach go into the bundle as well as the engine's causal warm-up; each one-question request also runs
     alone on the packed path, a micro-batch of one read (the last of an offline run often is), where backbones that
-    compute their last layers only at the read rows run them on a single row. Requests the family turns down are
-    skipped."""
+    compute their last layers only at the read rows run them on a single row. A backbone whose attention changes past a
+    length (`causal_len`, Qwen4's sparse attention) also gets requests beyond it. Requests the family turns down are
+    skipped; a family that turns down every text state (one that only hears clips) gets requests of a short and a long
+    clip instead."""
     from ..formats.schema import SystemOneRequest
 
     choice = {"type": "choice", "instructions": "Pick one.", "criteria": {"a": "first", "b": "second", "c": "third"}}
     asks = [{"q": choice}, {"q": choice, "n": {"type": "noul", "instructions": "Is it so?"},
                             "s": {"type": "score", "instructions": "How much?", "criteria": ["none", "some", "much"]}}]
     plans, alone = [], []
-    for words in (61, 250, 1200):
-        for questions in asks:
-            try:
-                req = SystemOneRequest.model_validate({"state": "word " * words, "questions": questions})
-                eng.decide(req)
-                plans.append(eng.format.plan(req))
-            except ValueError:
-                continue
-            if questions is asks[0]:
-                alone.append(plans[-1])
+    far = getattr(eng.backbone, "causal_len", None)
+
+    def ask(inputs):
+        for given in inputs:
+            for questions in asks:
+                try:
+                    req = SystemOneRequest.model_validate({**given, "questions": questions})
+                    eng.decide(req)
+                    plans.append(eng.format.plan(req))
+                except ValueError:
+                    continue
+                if questions is asks[0]:
+                    alone.append(plans[-1])
+
+    ask({"state": "word " * words} for words in (61, 250, 1200) + ((far + 300,) if far else ()))
+    if not plans:
+        ask({"state": None, "audio": [_clip(seconds)]} for seconds in (2, 30))
     if plans:
         for mode in ("batch", "graphs", "packed"):
             eng.forward(plans, mode=mode)
@@ -514,18 +526,36 @@ def warm_requests(eng) -> None:
         eng.forward([p], mode="packed")
 
 
+def _clip(seconds: float) -> str:
+    """Quiet noise as a 16-bit mono 16 kHz WAV, base64: the clip of the warm-up requests for families that hear audio."""
+    import base64
+    import random
+    import struct
+    import wave
+
+    rng, n, buf = random.Random(seconds), int(16000 * seconds), io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(struct.pack(f"<{n}h", *(rng.randrange(-300, 300) for _ in range(n))))
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 class _Calls:
     """Notes how the backbones call the kernels whose compiled forms follow a round's counts while models warm: the
-    attention tile scan (`attention.block_ranges`) and the grouped expert products (kernels/moe.py), for `warm_counts`."""
+    attention tile scan (`attention.block_ranges`), the grouped expert products (kernels/moe.py) and Hopper's Gluon
+    ones (kernels/moe_sm90.py), for `warm_counts`."""
 
     def __enter__(self):
         from .. import settings
         from ..kernels import attention, moe
 
-        self.tiles, self.experts, ids = set(), {}, [None]
-        self.real = [(attention, "block_ranges"), (moe, "align"), (moe, "grouped"), (moe, "grouped_fp8")]
+        self.tiles, self.experts, self.sm90, ids = set(), {}, {}, [None]
+        self.real = [(attention, "block_ranges"), (moe, "align"), (moe, "grouped"), (moe, "grouped_fp8"),
+                     (moe, "_experts_sm90")]
         self.real = [(m, name, getattr(m, name)) for m, name in self.real]
-        block_ranges, align, grouped, grouped_fp8 = (f for _, _, f in self.real)
+        block_ranges, align, grouped, grouped_fp8, experts_sm90 = (f for _, _, f in self.real)
 
         def held(x):   # rows of one tensor, columns of one, or vectors of their own
             own = x[0].untyped_storage().data_ptr() != x[1].untyped_storage().data_ptr()
@@ -559,7 +589,12 @@ class _Calls:
             note(a, w, w_scale, out, topk, by_token, weights)
             return grouped_fp8(a, w, w_scale, out, rows, blocks, used, topk, by_token, weights, tile)
 
-        for (m, name, _), f in zip(self.real, (noted_ranges, noted_align, noted_grouped, noted_fp8)):
+        def noted_sm90(x, w, top, ids, act):
+            self.sm90.setdefault(id(w["experts"]), (x.dtype, x.shape[1], x.stride(0), x.device, w, top.dtype,
+                                                    ids.dtype, ids.shape[1], act))
+            return experts_sm90(x, w, top, ids, act)
+
+        for (m, name, _), f in zip(self.real, (noted_ranges, noted_align, noted_grouped, noted_fp8, noted_sm90)):
             setattr(m, name, f)
         return self
 
@@ -616,6 +651,17 @@ def warm_counts(calls: _Calls) -> None:
                 moe.grouped_fp8(a, w, scale, out, rows, blocks, used, K, by_token, weights, tile=t)
             else:
                 moe.grouped(a, w, out, rows, blocks, used, K, by_token, weights, tile=t)
+    sm90 = moe._gluon()
+    for x_dtype, width, sx, device, w, top_dtype, ids_dtype, K, act in calls.sm90.values() if sm90 else ():
+        done = set()   # from the fewest pairs the Gluon products take: each block size, pairs a multiple of 16 or not
+        for T in range(-(-sm90.MIN_PAIRS // K), 28000 // K + 1200):
+            kind = (sm90.tile(T * K), T * K % 16 == 0)
+            if kind in done:
+                continue
+            done.add(kind)
+            x = torch.zeros((T, sx), dtype=x_dtype, device=device)[:, :width]
+            moe._experts_sm90(x, w, torch.zeros((T, K), dtype=top_dtype, device=device),
+                              torch.zeros((T, K), dtype=ids_dtype, device=device), act)
 
 
 def merge(args) -> None:
