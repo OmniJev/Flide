@@ -121,7 +121,7 @@ def torch_install(have: tuple[int, int] | None) -> str:
 
 
 def torch_spec() -> str:
-    """This package's PyTorch requirement ("torch>=2.12.1,<2.15"), or "torch" when the package is not installed."""
+    """This package's PyTorch requirement ("torch>=2.14,<2.15"), or "torch" when the package is not installed."""
     try:
         deps = requires(__name__.split(".")[0]) or []
     except PackageNotFoundError:
@@ -130,7 +130,7 @@ def torch_spec() -> str:
 
 
 def torch_outside(version: str, spec: str) -> bool:
-    """Whether a PyTorch version falls outside a requirement such as "torch>=2.12.1,<2.15". A local tag (+cu126) and a
+    """Whether a PyTorch version falls outside a requirement such as "torch>=2.14,<2.15". A local tag (+cu126) and a
     pre-release (2.15.0a0, as NGC containers carry) count by their release."""
     try:
         from packaging.requirements import Requirement

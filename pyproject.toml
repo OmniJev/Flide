@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flide"
-version = "0.2.2.1"
+version = "0.2.3"
 description = "Accelerating decision inference with exact state forking"
 readme = "README.md"
-license = "Apache-2.0"
+license = "Apache-2.0 AND MIT AND BSD-3-Clause"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 requires-python = ">=3.10"
 dependencies = [
-    "torch>=2.12.1,<2.15",
+    "torch>=2.14,<2.15",
     "transformers>=5.0",
     "accelerate",
     "huggingface_hub",
@@ -61,6 +61,7 @@ karpo = "flide_karpo:Karpo"
 liquamen = "flide_liquamen:Liquamen"
 decision2 = "flide_decision2:Decision2"
 strands = "flide_strands:Strands"
+qwen_audio_jev = "flide_qwen_audio_jev:QwenAudioJev"
 
 [tool.setuptools]
 package-dir = {"" = "plugins", "flide" = "flide"}
@@ -71,4 +72,4 @@ flide = ["api/playground/*.html", "kernels/prebuilt/cuda_utils/*/*", "kernels/pr
 
 [tool.setuptools.packages.find]
 where = [".", "plugins"]
-include = ["flide", "flide.*", "flide_d1*", "flide_jeff*", "flide_onejev*", "flide_open_jev*"]
+include = ["flide", "flide.*", "flide_d1*", "flide_jeff*", "flide_onejev*", "flide_open_jev*", "flide_qwen_audio_jev*"]
