@@ -5,6 +5,9 @@ from the prefix's keys, values and recurrent states (stream.Stack, which qwen35 
 host, and the family's heads (torch, on the CPU, in float32) turn them into outputs, so a family's code is the same
 on every device. Rounds take their plans one after another.
 
+For GLiDE, Qwen3.5 alone runs empty-prefix plans under attention "blocks" (each prompt reads both ways in full
+attention; DeltaNet stays causal) and repeats the checkpoint's "midloop" layers (stream.Midloop).
+
 LFM3 (d1-2B) runs its plans under attention "set" instead: each sequence, a state and its questions, whole
 (lfm3.Model.whole). Not on a Mac yet: images, other attention, LoRA adapters, the session cache, CUDA graphs and the
 batch-invariant products; each is refused at load or per request with what to do instead."""
@@ -100,6 +103,7 @@ class Engine:
         import mlx.core as mx
 
         from . import check, default_dtype, lfm2, lfm3, qwen35
+        from .stream import Midloop
 
         check()
         refused = [what for on, what in (
@@ -141,9 +145,15 @@ class Engine:
         if family.merge_lora:
             raise ValueError(f"the {family.name} release merges a LoRA adapter, which flide does not run on a Mac yet")
         self.format = _text_only(family)(self.model_dir, **format_options)
-        if getattr(self.format, "attention", "causal") != "causal" or getattr(self.format, "midloop", None):
-            raise ValueError(f"{self.model_dir} reads with block attention or runs layers again, which flide does "
-                             "not run on a Mac yet")
+        self.blocks_ok = arch is qwen35
+        attention = getattr(self.format, "attention", "causal")
+        if attention != "causal" and not (self.blocks_ok and attention == "blocks"):
+            raise ValueError(f"attention {attention!r} is not run on a Mac yet for this model")
+        midloop = getattr(self.format, "midloop", None)
+        if midloop:
+            if arch is not qwen35:
+                raise ValueError(f"{self.model_dir}: midloop on a Mac requires Qwen3.5")
+            midloop = Midloop.parse(midloop, text.num_hidden_layers)
         bits = 8 if quantize == "int8" else None
         need = arch.checkpoint_bytes(self.model_dir) * (0.53 if bits else 1.0)
         if mx.metal.is_available():
@@ -157,6 +167,8 @@ class Engine:
             mx.set_cache_limit(int(room // 4))
         self.dtype = dtype
         model_mx = arch.load(self.model_dir, config, dtype=getattr(mx, dtype), bits=bits)
+        if midloop:
+            model_mx.midloop = midloop
         self.backbone = Backbone(model_mx, self.model_dir, arch.Config.of(config).tied)
         self.heads = self.format.load_heads(self.backbone)
         self.budget = budget or BUDGET
@@ -172,7 +184,12 @@ class Engine:
         if plan.vision is not None or plan.branch_media is not None:
             raise ValueError("images and audio: flide reads text only on a Mac so far")
         whole = hasattr(self.backbone.model, "whole")   # a backbone that runs "set" sequences whole (lfm3)
-        if plan.attention != ("set" if whole else "causal") or plan.positions is not None or plan.offset:
+        supported = self.blocks_ok if plan.attention == "blocks" else plan.attention == ("set" if whole else "causal")
+        if getattr(self.backbone.model, "midloop", None) and plan.prefix:
+            raise ValueError("midloop on a Mac requires an empty prefix")
+        if plan.attention == "blocks" and plan.prefix:
+            raise ValueError("block attention on a Mac requires an empty prefix")
+        if not supported or plan.positions is not None or plan.offset:
             raise ValueError(f"attention {plan.attention!r} is not run on a Mac yet for this model")
 
     def _chunks(self, plan: Plan) -> list[list[int]]:
@@ -204,7 +221,7 @@ class Engine:
         self._check(plan)
         if plan.attention == "set":
             return self._run_set(plan)
-        plan = rooted(plan)
+        plan = self._rooted(plan)
         model = self.backbone.model
         P = len(plan.prefix)
         # a read's positions index its branch, the prefix and then its suffix (backbones/pack.py), negative from the end
@@ -243,7 +260,8 @@ class Engine:
                     lst.extend(at + p - P for p in pos if p >= P)
                 at += len(s)
             taps = {k: v for k, v in taps.items() if v}
-            hidden = model.stream(prefix, [plan.suffixes[b] for b in chunk], taps) if taps else {}
+            hidden = model.stream(prefix, [plan.suffixes[b] for b in chunk], taps,
+                                  bidirectional=(plan.attention == "blocks")) if taps else {}
             mx.eval(list(hidden.values()))
             rows = {k: torch.from_numpy(np.array(v.astype(mx.float32))) for k, v in hidden.items()}
             for b, r, key, src in owners:
@@ -308,8 +326,11 @@ class Engine:
     def forward_collect(self, launched) -> tuple[list, list[str]]:
         return launched
 
+    def _rooted(self, plan: Plan) -> Plan:
+        return plan if getattr(self.backbone.model, "midloop", None) else rooted(plan)
+
     def cost(self, plan: Plan) -> int:
-        return rooted(plan).tokens
+        return self._rooted(plan).tokens
 
     def warmup(self) -> None:
         """One small plan, so the kernels compile before the first request."""
@@ -323,6 +344,9 @@ class Engine:
         if hasattr(self.backbone.model, "whole"):   # "set": one sequence, a state and two questions
             self.run_plans([Plan([], [tok(300)], [(Read(None, positions=(249, 299)),)], attention="set",
                                  segments=[(200, 250, 300)])])
+        elif getattr(self.backbone.model, "midloop", None):
+            attention = getattr(self.format, "attention", "causal")
+            self.run_plans([Plan([], [tok(40), tok(25)], (Read(None),), attention=attention)])
         else:
             self.run_plans([Plan(tok(300), [tok(40), tok(25), tok(60)], (Read(None),)),
                             Plan([], [tok(20)], (Read(None),))])
