@@ -2,8 +2,10 @@
 
 An agent asks about a growing state step after step, so most of each prefix is the previous step's prefix.
 After a forward, a job's state is saved at a few positions of its prefix (marks): the last stride multiple a
-margin before its end, and its next-to-last token. A later request whose prefix starts with the same tokens
-resumes from the furthest saved position it matches and computes only the rest.
+margin before its end, and the stride multiple before it. A later request whose prefix starts with the same tokens
+resumes from the furthest saved position it matches and computes only the rest. Stride multiples are multiples of
+Gated DeltaNet's 64-token chunks, so on qwen3_5 with the batch-invariant products a resumed request gets the same
+bits as a fresh one (a cut elsewhere would move the chunk boundaries after it).
 
 For qwen3_5 a saved state is exact: the Gated DeltaNet recurrent state in float32 and the convolution window
 at the position, plus the full-attention keys and values before it. Nothing is approximated, so a resumed
