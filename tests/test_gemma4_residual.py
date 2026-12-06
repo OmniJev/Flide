@@ -41,7 +41,9 @@ def tiny(device):
     model = Gemma4ForCausalLM(cfg).to(device=device, dtype=torch.float32).eval()
     with torch.no_grad():
         for name, p in model.named_parameters():
-            if "norm" in name:
+            if name.endswith("k_norm.weight"):   # a trained Gemma 4's key norm (about 0.12): attention runs at scaling
+                p.normal_(0.12, 0.012)               # 1.0, and keys near unit norm make it pick single keys by rounding
+            elif "norm" in name:
                 p.normal_(1.0, 0.1)
             elif p.dim() >= 2:
                 p.normal_(0.0, 0.08)
