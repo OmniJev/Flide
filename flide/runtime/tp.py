@@ -134,7 +134,10 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
     objs = {"bb": bb}
     with torch.inference_mode():
         while True:
-            msg = conn.recv()
+            try:
+                msg = conn.recv()
+            except EOFError:   # rank 0 exited without closing
+                break
             if msg is None:
                 break
             target, name, args, kwargs = msg
