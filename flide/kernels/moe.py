@@ -215,10 +215,14 @@ def _count_kernel(IDS, COUNTS, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _place_kernel(IDS, ENDS, PADDED, ROWS, BLK_E, n, BM: tl.constexpr, BLOCK: tl.constexpr):
+def _place_kernel(IDS, COUNTS, USED, ROWS, BLK_E, n, E, BM: tl.constexpr, BLOCK: tl.constexpr, BE: tl.constexpr):
     e = tl.program_id(0)
-    end = tl.load(ENDS + e)
-    start = end - tl.load(PADDED + e)
+    j = tl.arange(0, BE)   # every expert's group padded to whole blocks; this one ends after those up to it
+    padded = (tl.load(COUNTS + j, mask=j < E, other=0) + BM - 1) // BM * BM
+    end = tl.sum(tl.where(j <= e, padded, 0), 0)
+    start = end - tl.sum(tl.where(j == e, padded, 0), 0)
+    if e == E - 1:
+        tl.store(USED, end)
     at = start
     for i0 in range(0, n, BLOCK):   # the expert's pairs in pair order
         i = i0 + tl.arange(0, BLOCK)
@@ -242,15 +246,14 @@ def align(ids: torch.Tensor, experts: int, bm: int = BM):
     n = T * K
     dev = ids.device
     flat = ids.reshape(-1)
-    counts = torch.empty(experts, dtype=torch.int32, device=dev)
+    counts = torch.empty(experts + 1, dtype=torch.int32, device=dev)
     _count_kernel[(experts,)](flat, counts, n, BLOCK=1024, num_warps=4)
-    padded = (counts + bm - 1) // bm * bm
-    ends = torch.cumsum(padded, 0, dtype=torch.int32)
     total = -(-(n + experts * (bm - 1)) // bm) * bm
     rows = torch.empty(total, dtype=torch.int32, device=dev)
     blocks = torch.empty(total // bm, dtype=torch.int32, device=dev)
-    _place_kernel[(experts,)](flat, ends, padded, rows, blocks, n, BM=bm, BLOCK=1024, num_warps=4)
-    return rows, blocks, ends[-1:]
+    _place_kernel[(experts,)](flat, counts, counts[experts:], rows, blocks, n, experts, BM=bm, BLOCK=1024,
+                              BE=triton.next_power_of_2(experts), num_warps=4)
+    return rows, blocks, counts[experts:]
 
 
 @triton.jit
@@ -336,10 +339,14 @@ def quantize_experts(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def experts(x: torch.Tensor, w: dict, top: torch.Tensor, ids: torch.Tensor, act) -> torch.Tensor:
     """The routed experts' rows for x [T, hidden] on the routing (top, ids) [T, k]: [T * k, hidden], each the expert's
     output times its weight, in float32 for 16-bit experts and in the activation dtype for float8 ones (kernels/fp8.py
-    rounds far more). `act(gu, inter)` is the activation of the gate and up halves."""
+    rounds far more). `act(gu, inter)` is the activation of the gate and up halves. On Hopper, 16-bit SwiGLU experts
+    over enough pairs run the Gluon kernels (kernels/moe_sm90.py), with the same bits."""
     T, H = x.shape
     K, I = top.shape[1], w["inter"]
     fp8 = "experts_scale" in w
+    y = None if fp8 else _experts_sm90(x, w, top, ids, act)
+    if y is not None:
+        return y
     t = tile(T * K, fp8, x.device)
     rows, blocks, used = align(ids, w["experts"].shape[0], t[0])
     if fp8:   # float8 experts, a SwiGLU's rows scaled to float8 as they are computed (down_rows)
@@ -383,7 +390,36 @@ def _combine_norm_kernel(Y, D, W1, W2, OUT, H, sd, so, eps, K: tl.constexpr, BH:
     tl.store(OUT + t * so + c, (a + b).to(OUT.dtype.element_ty), mask=m)
 
 
+import os  # noqa: E402
+
 from . import gpu   # below the kernels: Triton keys a compiled kernel by the line it starts on
+
+
+@functools.lru_cache(maxsize=None)
+def _gluon():
+    """kernels/moe_sm90.py, or None where Triton has no Gluon for Hopper or FLIDE_MOE=triton."""
+    if os.environ.get("FLIDE_MOE", "") == "triton":
+        return None
+    try:
+        from . import moe_sm90
+    except ImportError:
+        return None
+    return moe_sm90
+
+
+def _experts_sm90(x: torch.Tensor, w: dict, top: torch.Tensor, ids: torch.Tensor, act) -> torch.Tensor | None:
+    """`experts` through the Gluon kernels for Hopper (16-bit SwiGLU experts over enough pairs), else None."""
+    from .pointwise import swiglu
+
+    sm90 = _gluon() if act is swiglu and x.is_cuda else None
+    T, K = ids.shape
+    if sm90 is None or not (sm90.usable(x, w["experts"], T * K) and sm90.usable(x, w["experts_down"], T * K)):
+        return None
+    bm = sm90.tile(T * K)
+    rows, blocks, used = align(ids, w["experts"].shape[0], bm)
+    a = sm90.act(x, w["experts"], rows, blocks, used, K, bm)
+    return sm90.down(a, w["experts_down"], x.new_empty(T * K, x.shape[1], dtype=torch.float32), rows, blocks, used,
+                     top.reshape(-1), bm)
 
 
 def _fit(tile: tuple, device) -> tuple:
