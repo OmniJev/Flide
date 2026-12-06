@@ -82,4 +82,4 @@ def encode_prompt(tokenizer, row: dict, max_tokens: int) -> list[int]:
                          "no truncation allowed")
     return ids
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

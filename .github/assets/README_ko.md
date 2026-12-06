@@ -18,7 +18,7 @@
   <a href="https://docs.flide.org/install/#amd-gpus"><img alt="AMD" src="https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white"></a>
   <a href="https://docs.flide.org/install/#macs"><img alt="Apple silicon" src="https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white"></a>
   <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white"></a>
-  <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.12%2B-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
+  <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.14-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
 </p>
 
 <p align="center"><a href="#-뉴스">뉴스</a> · <a href="#빠른-시작">빠른 시작</a> · <a href="#모델">모델</a> · <a href="#옵션">옵션</a></p>
@@ -36,6 +36,7 @@
 
 ## 🔥 뉴스
 
+- 🧩 **2026-12-07** Flide 0.2.3에서 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb)와 FunAudioLLM의 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)를 지원해 vLLM보다 각각 최대 7.2배, 5.5배 빠릅니다.
 - 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
 - 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다.
 - 🚀 **2026-11-27** Flide 0.2.0에서 AMD Instinct GPU를 지원하며, MI210 한 장에서 vLLM보다 최대 6.9배 빠르게 답합니다.
@@ -55,7 +56,7 @@
 - ⚡ **2026-11-10** Flide 0.1.12에 [GLiDE](https://huggingface.co/collections/fastino/glide-6ada5467fb7eb6ac014fcc4b), [Nimble-v4-max](https://huggingface.co/bespokelabs/Nimble-v4-max), [clef-flash](https://huggingface.co/Cloudflare/clef-flash)를 추가하고, RTX 50 시리즈와 RTX PRO 6000 GPU용 사전 컴파일 커널을 넣었습니다.
 - 📬 **2026-11-10** Flide 0.1.11에 [이메일 분류 데모](https://github.com/OmniJev/Flide/tree/main/examples)를 추가했습니다. H200 한 장으로 이메일 10,000통에 각각 8개의 질문을 28초 만에 답합니다.
 - 🖼️ **2026-11-09** Flide 0.1.10에 [Ainvest-Decision](https://huggingface.co/Ainvest-World/Ainvest-Decision-27b-v1.0), [Darwin-27B-RSI-Decision](https://huggingface.co/FINAL-Bench/Darwin-27B-RSI-Decision), [KnowLine-31B-Gen1.5](https://huggingface.co/PelaAI/KnowLine-31B-Gen1.5)를 추가했고, KnowLine 계열이 이제 이미지를 읽습니다.
-- 🔌 **2026-11-09** Flide 0.1.9에 [pplx-decider-v1.1-27b](https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b)와 [JEV-35B](https://huggingface.co/autotrust/JEV-35B)를 추가했고, `/v1/systemone`이 이제 하나의 본문에 여러 요청을 받습니다.
+- 🔌 **2026-11-09** Flide 0.1.9에 [pplx-decider-v1.1-27b](https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b)와 [AutoTrust-Decider-Pro-35B](https://huggingface.co/autotrust/AutoTrust-Decider-Pro-35B)를 추가했고, `/v1/systemone`이 이제 하나의 본문에 여러 요청을 받습니다.
 - 🧩 **2026-11-08** Flide 0.1.8에 [AutoTrust](https://huggingface.co/collections/autotrust/autotrust-decision-models-6ada7050d1462de6733b7f98), [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6)를 포함한 두 의사결정 모델 계열과 [drex-max-v1](https://huggingface.co/nace-ai/drex-max-v1)를 추가했습니다.
 - 📄 **2026-11-02** 논문 [Flide: Accelerating Decision Inference with Exact State Forking](https://arxiv.org/abs/2610.42148)을 arXiv에 공개했습니다.
 - 🧩 **2026-10-29** Flide 0.1.7에 [SynACK Decide](https://huggingface.co/SkyPanther/synack-decide-26b-a4b), [Wald](https://huggingface.co/collections/org2ai/wald), [Xor](https://huggingface.co/juspay/Xor-26B-A4B)를 포함한 세 의사결정 모델 계열과, [KnowLine-26B-A4B](https://huggingface.co/PelaAI/KnowLine-26B-A4B-Gen2.5) 같은 Gemma 4 전문가 혼합 모델을 추가했습니다.
@@ -98,7 +99,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 
 ## 모델
 
-마지막 세 열은 Flide가 각 모델의 릴리스에 포함된 엔진보다 한 요청에 몇 배 빨리 답하는지를 보여 줍니다. H200 한 장에서 각 워크로드 요청들의 중앙값 지연 시간으로 측정했으며, DI는 Decision Index입니다. 채팅 모델은 vLLM과 SGLang 중 더 빠른 쪽과(vLLM이 받지 않는 Qwen2.5는 SGLang과), OneJev는 Flide 이전에 쓰던 엔진인 qev와 비교했습니다. KnowLine 4B, KnowLine 35B와 Turion은 릴리스가 FP8로 서빙하므로 `--quantize fp8`로 실행했습니다. ~가 붙은 값은 테스트한 크기들의 평균입니다.
+마지막 세 열은 Flide가 각 모델의 릴리스에 포함된 엔진보다 한 요청에 몇 배 빨리 답하는지를 보여 줍니다. H200 한 장에서 각 워크로드 요청들의 중앙값 지연 시간으로 측정했으며, DI는 Decision Index입니다. 채팅 모델은 vLLM과 SGLang 중 더 빠른 쪽과(vLLM이 받지 않는 Qwen2.5는 SGLang과, Qwen4는 vLLM과), OneJev는 Flide 이전에 쓰던 엔진인 qev와 비교했습니다. KnowLine 4B, KnowLine 35B와 Turion은 릴리스가 FP8로 서빙하므로 `--quantize fp8`로 실행했습니다. ~가 붙은 값은 테스트한 크기들의 평균입니다. Qwen-Audio-Jev는 오디오만 받으며, 공식 테스트 세트와 FLEURS에서 Flide가 vLLM 백엔드보다 3.8배에서 5.5배 빠르게 답합니다.
 
 | 모델 | 입력 | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -133,14 +134,16 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [Logits Sigma](https://huggingface.co/logitshq/Logits-Sigma-1) | 텍스트 | 1.1× | 1.4× | 1.0× |
 | [Lumma](https://huggingface.co/collections/FrontiersMind/lumma-decision-models-6ab6356434b3db6856ec7ae6) | 텍스트, 이미지 | 1.7× | 7.1× | 1.2× |
 | [Lychee](https://huggingface.co/LycheeAI/Lychee-27B) | 텍스트 | 1.4× | 1.5× | 1.4× |
-| [mammoth](https://huggingface.co/baselabs/mammoth-1) | 텍스트, 이미지 | ~6.4× | ~4.5× | ~2.6× |
+| [mammoth](https://huggingface.co/baselabs/mammoth-1) | 텍스트, 이미지 | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | 텍스트 | 1.6× | 8.5× | 1.8× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | 텍스트, 이미지, 동영상 | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | 텍스트 | 4.2× | 5.0× | ~1.5× |
 | [pplx-decider](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) | 텍스트, 이미지 | ~2.2× | ~1.4× | ~1.3× |
 | [Quyet](https://huggingface.co/collections/chinhnc/quyet-10-6ac1b597a9a6a6806bb01fa6) | 텍스트 | ~3.9× | ~7.1× | ~1.6× |
+| [Qwen-Audio-3.1-Jev](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev), [Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) | 오디오 | | | |
 | [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e), [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) | 텍스트 | ~1.5× | ~4.4× | ~1.3× |
 | [Qwen3.5](https://huggingface.co/collections/Qwen/qwen35-6992e3053c019221cf2d725f) | 텍스트, 이미지 | ~2.1× | ~4.8× | ~1.3× |
+| [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) | 텍스트 | 1.3× | 7.2× | 1.2× |
 | [SearchJev](https://huggingface.co/SearchJev/SearchJev-0.8B) | 텍스트 | 5.7× | 3.8× | 2.7× |
 | [Senova](https://huggingface.co/WangSenQWQ/Senova-4B) | 텍스트 | 3.1× | 28.1× | 1.2× |
 | [Sieve](https://huggingface.co/collections/sthanika-ai/sieve-6abb93a61dd495f69811c586) | 텍스트 | ~2.3× | ~8.1× | ~2.3× |

@@ -114,4 +114,4 @@ def apply_rule(qtype: str, probs: dict, rule: dict) -> dict:
         return dict(zip(keys, score_temperature([probs[k] for k in keys], rule["score_t"])))
     return probs
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

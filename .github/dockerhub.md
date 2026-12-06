@@ -1,18 +1,19 @@
-![Flide: Extremely Fast Decision Inference with Exact State Forking](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/.github/assets/banner.svg)
+![Flide: Extremely Fast Decision Inference with Exact State Forking](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.3/.github/assets/banner.svg)
 
 | [![GitHub](https://img.shields.io/github/stars/OmniJev/Flide?style=flat-square&logo=github&logoColor=white&color=181717)](https://github.com/OmniJev/Flide) | [![arXiv](https://img.shields.io/badge/arXiv-Paper-B31B1B?style=flat-square&logo=arxiv&logoColor=white)](https://arxiv.org/abs/2610.42148) | [![PyPI](https://img.shields.io/pypi/v/flide?style=flat-square&logo=pypi&logoColor=white&color=3A86FF)](https://pypi.org/project/flide/) | [![Docker](https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED)](https://hub.docker.com/r/omnijev/flide) |
 |---|---|---|---|
 | [![Website](https://img.shields.io/badge/Website-flide.org-00A890?style=flat-square&logo=googlechrome&logoColor=white)](https://flide.org) | [![Docs](https://img.shields.io/badge/Docs-latest-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white)](https://docs.flide.org) | [![License](https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white)](https://github.com/OmniJev/Flide/blob/main/LICENSE) | [![Python](https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white)](https://www.python.org) |
-| [![NVIDIA](https://img.shields.io/badge/NVIDIA-CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://docs.flide.org/install/) | [![AMD](https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white)](https://docs.flide.org/install/#amd-gpus) | [![Apple silicon](https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white)](https://docs.flide.org/install/#macs) | [![PyTorch](https://img.shields.io/badge/PyTorch-2.12%2B-5B6680?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org) |
+| [![NVIDIA](https://img.shields.io/badge/NVIDIA-CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://docs.flide.org/install/) | [![AMD](https://img.shields.io/badge/AMD-ROCm-ED1C24?style=flat-square&logo=amd&logoColor=white)](https://docs.flide.org/install/#amd-gpus) | [![Apple silicon](https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white)](https://docs.flide.org/install/#macs) | [![PyTorch](https://img.shields.io/badge/PyTorch-2.14-5B6680?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org) |
 
 [Flide](https://docs.flide.org) is fast inference infrastructure for Jev-style decision models. With exact state forking it is up to 9.5 times faster than vLLM and SGLang, and every answer is the one the model gives the question alone. It serves the Jev `/v1/systemone` API.
 
-![9.5 times faster than vLLM and SGLang; exact state forking; extremely fast](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/.github/assets/highlights.svg)
+![9.5 times faster than vLLM and SGLang; exact state forking; extremely fast](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.3/.github/assets/highlights.svg)
 
-![One state forked into three questions, each answered in one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/.github/assets/answers.svg)
+![One state forked into three questions, each answered in one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.3/.github/assets/answers.svg)
 
 ## 🔥 News
 
+- 🧩 **2026-12-07** We added [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) and FunAudioLLM's [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) in Flide 0.2.3, up to 7.2 and 5.5 times as fast as vLLM.
 - 🎧 **2026-12-01** We added audio in Flide 0.2.2 with LiquidAI's [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) and [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), and the [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) models.
 - 🍎 **2026-11-29** We added [Macs with Apple silicon](https://docs.flide.org/install/#macs) in Flide 0.2.1, through MLX.
 - 🚀 **2026-11-27** We added AMD Instinct GPUs in Flide 0.2.0, where Flide answers up to 6.9 times as fast as vLLM on one MI210.
@@ -25,9 +26,9 @@ The image holds Flide, PyTorch and torchvision, and no model. The host needs onl
 
 | Tag | PyTorch | Platforms |
 |---|---|---|
-| `latest`, and each release by number (`0.2.2.1`) | CUDA 13 build, NVIDIA driver 580 or newer | linux/amd64, linux/arm64 |
-| `cu126`, and each release by number (`0.2.2.1-cu126`) | CUDA 12.6 build, older NVIDIA drivers | linux/amd64 |
-| `rocm`, and each release by number (`0.2.2.1-rocm`) | ROCm 7.2 build, AMD Instinct GPUs (MI210) | linux/amd64 |
+| `latest`, and each release by number (`0.2.3`) | CUDA 13 build, NVIDIA driver 580 or newer | linux/amd64, linux/arm64 |
+| `cu126`, and each release by number (`0.2.3-cu126`) | CUDA 12.6 build, older NVIDIA drivers | linux/amd64 |
+| `rocm`, and each release by number (`0.2.3-rocm`) | ROCm 7.2 build, AMD Instinct GPUs (MI210) | linux/amd64 |
 
 ```bash
 mkdir -p ~/.cache/huggingface
@@ -58,15 +59,15 @@ On a cluster without Docker, Apptainer runs the same image: see [Installation](h
 
 Flide answers eight questions for each of 10,000 emails in only 28 s. The [email triage demo](https://github.com/OmniJev/Flide/tree/main/examples) has the code to run it yourself.
 
-![An email and its eight answers, all from one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/examples/answers.gif)
+![An email and its eight answers, all from one forward pass](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.3/examples/answers.gif)
 
-![Time for one email and for 10,000 emails, Flide against three other engines](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.2.1/examples/chart.png)
+![Time for one email and for 10,000 emails, Flide against three other engines](https://raw.githubusercontent.com/OmniJev/Flide/v0.2.3/examples/chart.png)
 
 On one H200 with OneJev1.6-0.8B, Flide answers one email in 10.0 ms and all 10,000 in 28 seconds, 3.5 times as fast as the fastest other engine for one email and 4.1 times for all of them.
 
 ## Models
 
-The last three columns say how much faster Flide answers one request than the engine its release ships, as the median latency over the requests of each workload on one H200, where DI is the Decision Index. The chat models run against the faster of vLLM and SGLang (Qwen2.5 against SGLang, as vLLM refuses it), and OneJev against qev, the engine it used before Flide. KnowLine 4B, KnowLine 35B and Turion run with `--quantize fp8`, as their releases serve them in FP8. A value marked ~ is the average over the sizes tested.
+The last three columns say how much faster Flide answers one request than the engine its release ships, as the median latency over the requests of each workload on one H200, where DI is the Decision Index. The chat models run against the faster of vLLM and SGLang (Qwen2.5 against SGLang, as vLLM refuses it, and Qwen4 against vLLM), and OneJev against qev, the engine it used before Flide. KnowLine 4B, KnowLine 35B and Turion run with `--quantize fp8`, as their releases serve them in FP8. A value marked ~ is the average over the sizes tested. Qwen-Audio-Jev takes audio only, and on its official test sets and FLEURS Flide answers it 3.8 to 5.5 times as fast as its vLLM backend.
 
 | Model | Inputs | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -101,14 +102,16 @@ The last three columns say how much faster Flide answers one request than the en
 | [Logits Sigma](https://huggingface.co/logitshq/Logits-Sigma-1) | text | 1.1× | 1.4× | 1.0× |
 | [Lumma](https://huggingface.co/collections/FrontiersMind/lumma-decision-models-6ab6356434b3db6856ec7ae6) | text, images | 1.7× | 7.1× | 1.2× |
 | [Lychee](https://huggingface.co/LycheeAI/Lychee-27B) | text | 1.4× | 1.5× | 1.4× |
-| [mammoth](https://huggingface.co/baselabs/mammoth-1) | text, images | ~6.4× | ~4.5× | ~2.6× |
+| [mammoth](https://huggingface.co/baselabs/mammoth-1) | text, images | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | text | 1.6× | 8.5× | 1.8× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | text, images, video | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | text | 4.2× | 5.0× | ~1.5× |
 | [pplx-decider](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) | text, images | ~2.2× | ~1.4× | ~1.3× |
 | [Quyet](https://huggingface.co/collections/chinhnc/quyet-10-6ac1b597a9a6a6806bb01fa6) | text | ~3.9× | ~7.1× | ~1.6× |
+| [Qwen-Audio-3.1-Jev](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev), [Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) | audio | | | |
 | [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) and [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) | text | ~1.5× | ~4.4× | ~1.3× |
 | [Qwen3.5](https://huggingface.co/collections/Qwen/qwen35-6992e3053c019221cf2d725f) | text, images | ~2.1× | ~4.8× | ~1.3× |
+| [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) | text | 1.3× | 7.2× | 1.2× |
 | [SearchJev](https://huggingface.co/SearchJev/SearchJev-0.8B) | text | 5.7× | 3.8× | 2.7× |
 | [Senova](https://huggingface.co/WangSenQWQ/Senova-4B) | text | 3.1× | 28.1× | 1.2× |
 | [Sieve](https://huggingface.co/collections/sthanika-ai/sieve-6abb93a61dd495f69811c586) | text | ~2.3× | ~8.1× | ~2.3× |
