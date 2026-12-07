@@ -49,11 +49,53 @@ class Prefix:
     rows: dict = field(default_factory=dict)   # the hidden rows `prefix` was asked for: {layer: [len(positions), hidden]}
 
 
+@dataclass
+class Midloop:
+    passes: int
+    blocks: list[tuple[int, int]]
+
+    @classmethod
+    def parse(cls, cfg, layers: int) -> Midloop | None:
+        c = dict(cfg or {})
+        if c.get("strategy", "euler") != "euler" or c.get("conv", "A") != "A":
+            raise ValueError(f"midloop {c}: only the damped Euler form (strategy euler, conv A)")
+        if int(c.get("n_gate") or 0) or int(c.get("n_lora") or 0):
+            raise ValueError("midloop: only the parameter-free form (n_gate = n_lora = 0)")
+        if float(c.get("gamma", 1.0)) != 1.0:
+            raise ValueError(f"midloop gamma {c['gamma']}: only 1")
+        blocks = sorted(((int(a), int(b)) for a, b in (c.get("blocks") or [[c["a"], c["b"]]])), key=lambda w: w[1])
+        passes = int(c.get("passes") or 1)
+        if passes < 1 or any(not 0 <= a <= b < layers for a, b in blocks) or \
+                any(a <= prev for (_, prev), (a, _) in zip(blocks, blocks[1:])):
+            raise ValueError(f"midloop {c}: blocks apart and inside the {layers} layers, passes >= 1")
+        return cls(passes, blocks) if passes > 1 else None
+
+
+def _layer_order(layers: int, taps: dict, midloop: Midloop | None):
+    """(layer, pass starts, pass ends) through the deepest tap. Tap j + 1 reads after zero-based layer j."""
+    indices = range(layers)[:layers if None in taps else max(taps, default=0)]
+    out, i = [], 0
+    if midloop is not None:
+        for a, b in midloop.blocks:
+            if a >= len(indices):
+                break
+            if any(k is not None and a < k <= b for k in taps):
+                raise ValueError(f"midloop: a read inside the block of layers {a} to {b}")
+            out += [(j, False, False) for j in range(i, a)]
+            out += [(j, j == a, j == b) for _ in range(midloop.passes) for j in range(a, b + 1)]
+            i = b + 1
+    return out + [(j, False, False) for j in indices[i:]]
+
+
 class Stack(nn.Module):
+    midloop = None
+
     def prefix(self, tokens: list[int], taps: dict | None = None) -> Prefix:
         """The prefix in chunks of CHUNK tokens, evaluated layer by layer (a whole chunk's graph at once holds several
         layers' work: 4.1 against 2.6 GiB at 6.7k tokens on 0.8B, the same time). `taps` maps a layer as `stream`'s
         does to prefix positions in rising order; their rows land in the Prefix's `rows`."""
+        if self.midloop is not None:
+            raise ValueError("midloop on a Mac requires an empty prefix")
         p = Prefix(len(tokens), [None] * len(self.layers))
         taps = taps or {}
         got: dict = {k: [] for k in taps}
@@ -78,16 +120,21 @@ class Stack(nn.Module):
         p.rows = {k: mx.concatenate(v) for k, v in got.items() if v}
         return p
 
-    def stream(self, p: Prefix, suffixes: list[list[int]], taps: dict) -> dict:
+    def stream(self, p: Prefix, suffixes: list[list[int]], taps: dict, *, bidirectional: bool = False) -> dict:
         """Hidden states of the questions `suffixes`, all in one stream after the prefix: `taps` maps a layer (None:
         after the final norm, k: the residual after decoder layer k, 0 the embeddings) to stream positions; returns
         the rows [len(positions), hidden] for each."""
+        if self.midloop is not None and p.length:
+            raise ValueError("midloop on a Mac requires an empty prefix")
+        order = _layer_order(len(self.layers), taps, self.midloop)
         lens = [len(s) for s in suffixes]
         starts = [sum(lens[:i]) for i in range(len(lens))]
         N = sum(lens)
         seg = mx.concatenate([mx.full((n,), i, dtype=mx.int32) for i, n in enumerate(lens)])
         own = mx.concatenate([mx.arange(n, dtype=mx.int32) for n in lens])
-        mask = (seg[:, None] == seg[None, :]) & (own[:, None] >= own[None, :])
+        mask = seg[:, None] == seg[None, :]
+        if not bidirectional:
+            mask = mask & (own[:, None] >= own[None, :])
         if p.length:
             mask = mx.concatenate([mx.ones((N, p.length), dtype=mx.bool_), mask], axis=1)
         mask = mask[None, None]
@@ -96,14 +143,20 @@ class Stack(nn.Module):
         h = self.embed_tokens(mx.array([[t for s in suffixes for t in s]]))
         if 0 in taps:
             out[0] = h[0, mx.array(taps[0])]
-        last = max([k for k in taps if k is not None] + ([len(self.layers)] if None in taps else [0]))
-        for i, layer in enumerate(self.layers[:last]):
+        for i, first, end in order:
+            layer = self.layers[i]
+            if first:
+                start = h
             x = layer.input_layernorm(h)
             if layer.full:
                 r = layer.self_attn.stream(x, p.layers[i], positions, mask)
             else:
                 r = layer.linear_attn.stream(x, p.layers[i], starts, lens)
             h = layer.finish(h, r)
+            if end:
+                xf = start.astype(mx.float32)
+                h = (xf + (1.0 / self.midloop.passes) * (h.astype(mx.float32) - xf)).astype(h.dtype)
+                del start, xf
             if i + 1 in taps:
                 out[i + 1] = h[0, mx.array(taps[i + 1])]
         if None in taps:
