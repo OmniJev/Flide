@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HF_HOM
     TRITON_CACHE_DIR=/data/triton HOME=/tmp USER=flide
 
 COPY dist/flide-*.whl /wheels/
-RUN if [ -n "$TORCH_INDEX" ]; then pip install "torch>=2.14,<2.15" torchvision --index-url "$TORCH_INDEX"; fi \
+RUN if [ -n "$TORCH_INDEX" ]; then pip install "torch>=2.14,<2.16" torchvision --index-url "$TORCH_INDEX"; fi \
     && pip install /wheels/flide-*.whl torchvision \
     && rm -r /wheels \
     && useradd --create-home --uid 1000 --shell /usr/sbin/nologin flide \

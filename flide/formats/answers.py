@@ -73,4 +73,4 @@ def make_score(levels: Sequence[Any], probs: Sequence[float]) -> ScoreAnswer:
         confidence=_round(score_confidence(p)),
     )
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT
