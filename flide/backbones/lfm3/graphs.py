@@ -15,6 +15,7 @@ import torch
 
 from ..gemma4 import _Meta, window_ranges
 from ..lfm2.graphs import Lfm2Graphs, log
+from ..parallel import capturing
 
 
 class Lfm3Graphs(Lfm2Graphs):
@@ -71,7 +72,7 @@ class Lfm3Graphs(Lfm2Graphs):
             self._body(L, wide=True)
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool):
+            with capturing(g, self.pool):
                 self._body(L, wide=True)
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:

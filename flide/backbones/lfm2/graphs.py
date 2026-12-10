@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from ..base import capture_progress
+from ..parallel import capturing
 from .meta import _Meta
 
 log = logging.getLogger("flide.graphs")
@@ -110,7 +111,7 @@ class Lfm2Graphs:
             self._body(L)
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool):
+            with capturing(g, self.pool):
                 self._body(L)
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:

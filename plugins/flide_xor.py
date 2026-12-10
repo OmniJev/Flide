@@ -1,5 +1,6 @@
 """Xor family (juspay/Xor-26B-A4B on Gemma 4 26B-A4B): the release's own front end, serving/xn_base_server.py, as its
-serving bundle runs it (two-order scoring on; temperatures choice 1.95, noul 1, score 1).
+serving bundle runs it, in the settings its serving/docker-compose.yml gives the front end (Xor-26B-A4B: two-order
+scoring on; temperatures choice 1.95, noul 1, score 1).
 
 Every question is its own chat prompt, thinking off, its pieces encoded one by one and joined: the template's head,
 "Context:\n", the state (a string as it is, anything else as compact JSON), "\n\nQuestion: <instructions>\nOptions:",
@@ -27,6 +28,11 @@ import string
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+import yaml
+from PIL import Image
+
 from flide import settings
 from flide.api.answers import _round, make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
@@ -39,7 +45,7 @@ MAX_IMAGES = 8
 SLOT = "@@XN_USER@@"
 ANSWER = "Answer: ("
 NOUL_DEFAULT = "Which answer fits the context?"
-TEMPERATURES = {"choice": 1.95, "noul": 1.0, "score": 1.0}
+TEMPERATURES = {"choice": 1.0, "noul": 1.0, "score": 1.0}   # the front end's own, which XN_TEMP_JSON updates
 TEMPLATE_KW = {"tokenize": False, "add_generation_prompt": True, "enable_thinking": False}
 READ = (Read("labels"),)
 
@@ -111,7 +117,6 @@ def _image(raw: bytes, device):
     jpeg = raw.startswith(b"\xff\xd8") and raw.endswith(b"\xff\xd9")
     if device is not None and jpeg:
         try:
-            import torch
             from torchvision.io import ImageReadMode, decode_jpeg
 
             data = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
@@ -119,7 +124,6 @@ def _image(raw: bytes, device):
             return t if t.shape[0] == 3 else decode_jpeg(data, mode=ImageReadMode.RGB, device=device)
         except Exception:
             pass
-    from PIL import Image
 
     try:
         im = Image.open(io.BytesIO(raw))
@@ -132,8 +136,6 @@ def _image(raw: bytes, device):
 def _frames(ref: Any, n: int):
     """A video's frames as its SGLang reads them: torchcodec on the CPU, every frame when there are at most n, else n
     at torch.arange(0, total, total / n), as a [frames, 3, H, W] uint8 tensor."""
-    import torch
-
     raw = _data_url(ref, "video")
     try:
         from torchcodec.decoders import VideoDecoder
@@ -148,6 +150,20 @@ def _frames(ref: Any, n: int):
     return torch.from_numpy(dec.get_frames_at(idx).data.numpy()).permute(0, 3, 1, 2).contiguous()
 
 
+def _compose_env(model_dir: str) -> dict[str, str]:
+    """The XN_ environment serving/docker-compose.yml sets for the front end, as the release's run.sh starts it (none
+    without the file)."""
+    p = Path(model_dir) / "serving" / "docker-compose.yml"
+    services = ((yaml.safe_load(p.read_text()) or {}).get("services") or {}) if p.is_file() else {}
+    for svc in services.values():
+        env = (svc or {}).get("environment") or {}
+        # an entry without a value ("KEY" in a list, KEY: with nothing in a map) comes from the host at start: unset here
+        env = dict(x.split("=", 1) for x in env if "=" in x) if isinstance(env, list) else env
+        if any(str(k).startswith("XN_") for k in env):
+            return {str(k): str(v) for k, v in env.items() if v is not None}
+    return {}
+
+
 @register("xor")
 class Xor(Format):
     backbones = ("gemma4", "gemma4_text", "gemma4_unified")
@@ -156,15 +172,16 @@ class Xor(Format):
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
         return (Path(model_dir) / "serving" / "xn_base_server.py").is_file()
 
-    def __init__(self, model_dir: str, tokenizer=None, max_context: int = 131072, two_order: bool = True,
+    def __init__(self, model_dir: str, tokenizer=None, max_context: int | None = None, two_order: bool | None = None,
                  temperatures: dict | None = None):
-        import transformers
-
+        """The settings serving/docker-compose.yml gives the front end, unless given here."""
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-        self.max_context = int(max_context)
-        self.two_order = bool(two_order)
-        self.temperatures = {**TEMPERATURES, **(temperatures or {})}
+        env = _compose_env(model_dir)
+        self.max_context = int(max_context if max_context is not None else env.get("XN_MAX_CONTEXT", 131072))
+        self.two_order = bool(two_order) if two_order is not None else env.get("XN_TWO_ORDER", "0") == "1"
+        own = {k: float(v) for k, v in json.loads(env.get("XN_TEMP_JSON") or "{}").items()}
+        self.temperatures = {**TEMPERATURES, **own, **(temperatures or {})}
         head, tail = self.tokenizer.apply_chat_template([{"role": "user", "content": SLOT}], **TEMPLATE_KW).split(SLOT)
         self.head, self.tail = self._e(head), self._e(tail)
         self.answer = self._e(ANSWER)
@@ -204,8 +221,6 @@ class Xor(Format):
     def processor(self):
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:

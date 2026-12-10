@@ -11,7 +11,7 @@ import torch
 
 from ... import settings
 from ...formats.base import FINAL
-from ..parallel import capture_mode
+from ..parallel import capture_mode, capturing
 from ..base import capture_progress
 
 log = logging.getLogger("flide.graphs")
@@ -172,7 +172,7 @@ class Qwen2Graphs:
             stage()
             body()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self.pool, capture_error_mode=capture_mode()):
+            with capturing(graph, self.pool, capture_mode()):
                 output = body()
         except RuntimeError as exc:
             log.warning("CUDA graph (%s, shape %s) not captured: %s", self.backbone.config.model_type, key,
@@ -219,12 +219,16 @@ class Qwen2Graphs:
             self.failed.discard(key)
             self.done.record()
 
-    @torch.inference_mode()
-    def run_flat(self, items):
+    def flat_shape(self, items):
+        """(size, full) of the flat graph that runs `items` together, or None when none takes them."""
         if not items or any(not item[0] or not item[1] or not all(item[1]) or item[2] is not None for item in items):
             return None
         tokens, reads = map(sum, zip(*(self.flat_cost(item) for item in items)))
-        rung = self._rung(len(items), tokens, reads, branches=sum(len(item[1]) for item in items))
+        return self._rung(len(items), tokens, reads, branches=sum(len(item[1]) for item in items))
+
+    @torch.inference_mode()
+    def run_flat(self, items):
+        rung = self.flat_shape(items)
         if rung is None:
             return None
         size, full = rung

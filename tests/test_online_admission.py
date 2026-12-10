@@ -769,4 +769,46 @@ def test_sigterm_stops_every_process_before_exit(replicas):
             proc.kill()
         proc.join(5)
 
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_front_ends_answer_the_errors_one_process_answers(remote):
+    """A forward the GPU process fails answers through a front end as it does in one process: a ValueError of any
+    subclass a 422 with its message, a missing package a 500 that names it."""
+
+    class Refused(ValueError):
+        pass
+
+    failures = {"refused": Refused("a part out of order"), "lacks": ModuleNotFoundError("No module named 'torchvision'")}
+    engine = _Engine()
+    engine.forward_collect = lambda plans: ([failures.get(plan.state) for plan in plans], ["packed"] * len(plans))
+    batcher = Batcher(engine, planners=1, gather_ms=0)
+    admission = Admission(4, 4)
+    if remote:
+        requests, replies = queue.Queue(), queue.Queue()
+        threading.Thread(target=dispatch, args=(batcher, requests, [replies], admission), daemon=True).start()
+        bridge = RemoteBatcher(engine, 0, [requests], replies, planners=1)
+        app = create_app(engine, "fake", batcher=bridge, admission=bridge)
+    else:
+        app = create_app(engine, "fake", batcher=batcher, admission=admission)
+
+    async def answer(state):
+        messages = asyncio.Queue()
+        messages.put_nowait({"type": "http.request", "body": json.dumps(_body(state)).encode()})
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/v1/systemone", "headers": (), "query_string": b""}
+        await app(scope, messages.get, send)
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+        return sent[0]["status"], body.decode()
+
+    async def check():
+        return await answer("refused"), await answer("lacks")
+
+    (refused, refused_body), (lacks, lacks_body) = asyncio.run(asyncio.wait_for(check(), timeout=3))
+    assert refused == 422 and "a part out of order" in refused_body, (refused, refused_body)
+    assert lacks == 500 and "torchvision" in lacks_body, (lacks, lacks_body)
+
 # SPDX-License-Identifier: Apache-2.0

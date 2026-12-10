@@ -26,12 +26,13 @@ import bisect
 import logging
 import time
 
+import numpy as np
 import torch
 
 from ... import settings
 from ..base import capture_progress
-from ..parallel import capture_mode, world
-from .meta import _Meta, window_ranges
+from ..parallel import capture_mode, capturing, world
+from .meta import _Meta, vision_runs, window_ranges
 
 log = logging.getLogger("flide.graphs")
 
@@ -67,8 +68,6 @@ def session_layout(reqs, saves, T: int, C: int):
     branch order, and per (kind) the context rows filled from the store and the store rows they come from (resumes)
     and the context rows written back to the store and where (saves). `saves`: per request (mark, ArenaRows) or
     (None, None)."""
-    import numpy as np
-
     ids, pos = np.zeros(T, np.int64), np.zeros(T, np.int64)
     job, br, r = np.empty(T, np.int64), np.empty(T, np.int64), np.zeros((T, 4), np.int64)
     s_row, s_ctx = np.zeros(T, np.int64), np.full(T, C - 1, np.int64)
@@ -369,7 +368,7 @@ class GemmaGraphs:
             self._body(L, blocks, images=images)
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
+            with capturing(g, self.pool, capture_mode()):
                 self._body(L, blocks, images=images)
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
@@ -444,11 +443,7 @@ class GemmaGraphs:
         return self.out[: sum(max(1, len(r[1])) for r in reqs)].clone()
 
     def _stage(self, reqs, L: int) -> None:
-        import numpy as np
-
         self.staged.synchronize()
-        from .meta import vision_runs
-
         bb = self.bb
         h = self.host.numpy()[:, :L]
         ids, pos, job, br, mpos, blk = h[0], h[1], h[2], h[3], h[4], h[5]
@@ -672,7 +667,7 @@ class GemmaGraphs:
             body()
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
+            with capturing(g, self.pool, capture_mode()):
                 body()
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
@@ -702,8 +697,6 @@ class GemmaGraphs:
 
     def _put(self, name: str, values, n: int, pad: int) -> None:
         """Index buffer `name`: `values` (concatenated arrays), then `pad` up to `n` entries."""
-        import numpy as np
-
         v = np.concatenate(values) if values else np.zeros(0, np.int64)
         a = np.full(n, pad, np.int64)
         a[: len(v)] = v
@@ -711,8 +704,6 @@ class GemmaGraphs:
 
     def _stage_fs(self, reqs, saves, L: int, S: int) -> None:
         """A flat round that saves: the flat staging, then each save point's stream rows and store rows."""
-        import numpy as np
-
         starts = self._stage([(r[0], r[1]) for r in reqs], L)
         rows = {"full": [], "sliding": []}
         dst = {"full": [], "sliding": []}
@@ -728,8 +719,6 @@ class GemmaGraphs:
 
     def _stage_s(self, reqs, saves, T: int, C: int, S: int) -> None:
         """A session round: `session_layout` staged into the graph's buffers, the embeddings of its stream."""
-        import numpy as np
-
         st = self.store
         lay = session_layout(reqs, saves, T, C)
         ids, pos, job, br, r, idx = lay["ids"], lay["pos"], lay["job"], lay["branch"], lay["ranges"], lay["idx"]

@@ -10,11 +10,16 @@ model.audio_projector.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+import transformers
 from torch import nn
+from transformers.masking_utils import create_sliding_window_causal_mask
+
+from ..parallel import capturing
 
 
 def audio_config(model_dir: str) -> SimpleNamespace:
@@ -58,8 +63,6 @@ class Downsampler(nn.Module):
 
 class Encoder(nn.Module):
     def __init__(self, cfg):
-        import transformers
-
         super().__init__()
         self.config = cfg
         self.downsample = Downsampler(cfg)
@@ -79,8 +82,6 @@ class Encoder(nn.Module):
 
     def mask(self, h: torch.Tensor):
         """The attention mask of `h`'s length: causal within the sliding window, as transformers builds it."""
-        from transformers.masking_utils import create_sliding_window_causal_mask
-
         return create_sliding_window_causal_mask(config=self.lfm.config, inputs_embeds=h, attention_mask=None,
                                                  past_key_values=None, position_ids=None)
 
@@ -176,8 +177,6 @@ class Audio(nn.Module):
     def _capture(self, batch: int, rows: int) -> dict | None:
         """The graph of a shape, or None when it will not capture (that shape then runs eagerly). The capture holds
         only this thread to its rules: the server's other threads finish requests on the GPU meanwhile."""
-        import logging
-
         if (batch, rows) in self._failed:
             return None
         try:
@@ -203,7 +202,7 @@ class Audio(nn.Module):
         torch.cuda.current_stream(dev).wait_stream(side)
         pool = next((g["graph"].pool() for g in self._graphs.values()), None)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
+        with capturing(graph, pool, "thread_local"):
             out = run()
         # every tensor the graph reads stays referenced here (the mask was built outside it)
         self._graphs[(batch, rows)] = {"graph": graph, "x": x, "n": n, "mask": mask, "out": out}

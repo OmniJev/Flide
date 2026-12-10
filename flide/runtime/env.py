@@ -1,11 +1,15 @@
 """Startup checks that turn the usual CUDA setup failures into one line the user can act on."""
 from __future__ import annotations
 
+import ctypes
 import os
+import platform
 import re
 import sys
 from importlib.metadata import PackageNotFoundError, requires
 from pathlib import Path
+
+from .. import platforms
 
 TORCH_INDEX = "https://download.pytorch.org/whl/"
 
@@ -102,8 +106,6 @@ def driver_version() -> str | None:
 
 def driver_cuda() -> tuple[int, int] | None:
     """The newest CUDA version the loaded driver runs (cuDriverGetVersion: 12090 -> (12, 9)), or None."""
-    import ctypes
-
     try:
         v = ctypes.c_int()
         if ctypes.CDLL("libcuda.so.1").cuDriverGetVersion(ctypes.byref(v)) != 0:
@@ -160,9 +162,36 @@ def check_torch() -> str | None:
 def default_device() -> str:
     """The device an engine runs on when none is named: the GPU through MLX on a Mac with Apple silicon, else the first
     CUDA (or ROCm) GPU."""
-    import platform
-
     return "mlx" if sys.platform == "darwin" and platform.machine() == "arm64" else "cuda:0"
+
+
+def _hip_mask() -> str | None:
+    """HIP_VISIBLE_DEVICES where the runtime reads it: on ROCm a non-empty one is taken in place of CUDA_VISIBLE_DEVICES
+    (the HIP runtime's device list, ROCm/clr rocdevice.cpp); CUDA does not read it."""
+    value = os.environ.get("HIP_VISIBLE_DEVICES")
+    if not value:
+        return None
+    import torch
+
+    return value if torch.version.hip else None
+
+
+def visible_devices() -> list[str] | None:
+    """The GPU ids the device mask shows, in its order, or None when no mask is set: HIP_VISIBLE_DEVICES on ROCm when it
+    is set, else CUDA_VISIBLE_DEVICES."""
+    mask = _hip_mask()
+    if mask is None:
+        mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    return None if mask is None else [d.strip() for d in mask.split(",") if d.strip()]
+
+
+def device_mask(devices: str) -> dict[str, str]:
+    """The environment that shows a child process only `devices` (ids from `visible_devices`): CUDA_VISIBLE_DEVICES, and
+    HIP_VISIBLE_DEVICES too where it is set and read, since the runtime would take it instead."""
+    mask = {"CUDA_VISIBLE_DEVICES": devices}
+    if _hip_mask() is not None:
+        mask["HIP_VISIBLE_DEVICES"] = devices
+    return mask
 
 
 def default_dtype(device: str, quantize: str | None = None) -> str | None:
@@ -176,13 +205,16 @@ def default_dtype(device: str, quantize: str | None = None) -> str | None:
 
 
 def check_device(device: str) -> None:
-    """The startup check of the device named (CUDA, or MLX on a Mac), before anything is downloaded or loaded."""
+    """The startup check of the device named (CUDA, MLX on a Mac, or a platform a package adds), before anything is
+    downloaded or loaded."""
     if str(device).startswith("cuda"):
         check_cuda()
     elif device == "mlx":
         from .. import apple
 
         apple.check()
+    elif (plat := platforms.get(device)) is not None:
+        plat.check_device(str(device))
 
 
 def accelerator(device):

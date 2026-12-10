@@ -23,7 +23,8 @@ Block attention (`blocks`): every prefix query's key range runs to the end of it
 the end of its branch, so full attention is bidirectional inside each block and causal across them.
 
 Media inside branches (`media`): the stream rows of every span become `media_rows`, in stream order, and the values
-`media`, in the same order; the backbone writes `embed_media(media)` over those rows.
+`media`, in the same order; the backbone writes `embed_media(media)` over those rows. Media in the prefix
+(`prefix_media`, a live stream's new part: Plan.stream) come first, at the stream rows of their prefix positions.
 
 Reads become gather indices into the stream, one index tensor per layer key, and a list of groups that
 say which rows of which layer go to which head and back to which branch and read.
@@ -33,7 +34,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Sequence
 
+import numpy as np
+import torch
+
 from ..formats.base import Read
+from ..ranges import runs
 
 if TYPE_CHECKING:
     import torch
@@ -58,6 +63,7 @@ class Job:
     prefix_two_way: bool = False   # the prefix alone read both ways, the branches one way (Plan.attention "prefix")
     segments: tuple[int, ...] = ()  # the prefix as a state then questions (Plan.attention "set"): their ends
     media: Any = None              # per branch None or (spans, value), as Plan.branch_media
+    prefix_media: Any = None       # None or (spans, value) at prefix positions, all at or after `start`
 
     @property
     def tokens(self) -> int:
@@ -121,13 +127,9 @@ class PackedBatch:
 
 def pack(jobs: Sequence[Job], device) -> PackedBatch:
     """`jobs` as one stream on `device`, in the order the module docstring shows. ValueError for a job it cannot
-    pack: an empty prefix or branch, a resume outside the prefix, a session with media or with block attention, set
-    segments that do not rise to the end of the prefix, or branch media outside its branch."""
-    import numpy as np
-    import torch
-
-    from ..ranges import runs
-
+    pack: an empty prefix or branch, a resume outside the prefix, a session with images or with block attention, set
+    segments that do not rise to the end of the prefix, branch media outside its branch, or prefix media outside the
+    part of the prefix it computes."""
     bounds = []
     for j, job in enumerate(jobs):
         if not job.prefix or not job.suffixes or any(len(s) == 0 for s in job.suffixes):
@@ -144,6 +146,9 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
             raise ValueError(f"job {j}: set segments {job.segments} must rise to its {P} prefix tokens, causal otherwise")
         if job.media is not None and len(job.media) != len(job.suffixes):
             raise ValueError(f"job {j}: {len(job.media)} branch media entries for {len(job.suffixes)} branches")
+        if job.prefix_media is not None and any(a < job.start or rows < 1 or a + rows > P
+                                                for a, rows in job.prefix_media[0]):
+            raise ValueError(f"job {j}: prefix media outside its prefix tokens {job.start} to {P}")
         bounds.append([job.start] + sorted({m for m in job.marks if job.start < m < P}) + [P])
     split = any(len(b) > 2 or b[0] > 0 for b in bounds)
     ctx_start, at = [], 0
@@ -204,6 +209,11 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
     pending: dict[tuple, list] = {}
     media_rows: list = []
     media: list = []
+    for j, job in enumerate(jobs):
+        if job.prefix_media is not None:
+            spans, value = job.prefix_media
+            media_rows.extend(stream_index(j, a + i) for a, rows in spans for i in range(rows))
+            media.append(value)
     b = 0
     for j, job in enumerate(jobs):
         P = len(job.prefix)
@@ -268,19 +278,15 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
                 set_ranges[lo + a: lo + e] = (lo, lo + S, lo + a, lo + e)
 
     pos3 = None
-    if any(j.positions is not None or j.offset for j in jobs):
-        cols = []
-        for job in jobs:
-            P = len(job.prefix)
+    if any(j.positions is not None or j.offset for j in jobs):   # by stream row, as `pos`: a resumed prefix leaves out
+        p3 = np.repeat(pos[None], 3, 0)                         # its first tokens and marks cut prefixes into levels
+        for j, job in enumerate(jobs):
             if job.positions is not None:
-                cols.append(torch.as_tensor(job.positions, dtype=torch.long).reshape(3, P).cpu())
-            else:
-                cols.append(torch.arange(P).expand(3, P))
-        for job in jobs:
-            P = len(job.prefix)
-            for s in job.suffixes:
-                cols.append(torch.arange(P + job.offset, P + job.offset + len(s)).expand(3, len(s)))
-        pos3 = torch.cat(cols, 1).to(device)
+                rope = torch.as_tensor(job.positions, dtype=torch.long).reshape(3, len(job.prefix)).cpu().numpy()
+                for a, e, st in segs[j]:
+                    p3[:, st: st + e - a] = rope[:, a:e]
+        p3[:, n_prefix:] += np.array([job.offset for job in jobs], np.int64)[job_of[n_prefix:]]
+        pos3 = arr(p3)
 
     for lv in levels:
         lv["cu_cpu"] = torch.tensor(lv["cu_list"], dtype=torch.long)

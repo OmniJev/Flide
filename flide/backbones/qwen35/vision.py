@@ -17,12 +17,15 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from transformers.models.qwen3_5 import modeling_qwen3_5 as M
 
 from ...kernels import attention as attn_kernel
 from ...kernels import vision as vk
-from ..parallel import capture_mode
+from ..parallel import capture_mode, capturing
 
 
 def patchify(img: torch.Tensor, patch: int, merge: int, temporal: int) -> torch.Tensor:
@@ -40,8 +43,6 @@ def mrope_positions(types, image_grid, video_grid, merge: int):
     of text count on from the current position; each run of vision tokens takes the next grid (videos one frame
     each) at (frame, row, column) of the merged grid plus the current position, which then moves on by the merged
     grid's longer side. Vectorized: transformers walks the tokens in Python (about 0.8 ms a screenshot request)."""
-    import numpy as np
-
     types = np.asarray(types)
     n = len(types)
     frames = []
@@ -102,8 +103,6 @@ def pixels(v: dict, pix: str, device) -> torch.Tensor:
 
 def _segment_attention(q, k, v, segs, scale: float) -> torch.Tensor:
     """[n, H, D] each; every token sees the tokens of its own segment. PyTorch's attention, cuDNN first."""
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
     order = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
     heads = lambda x: x.transpose(0, 1)[None]
     with sdpa_kernel(order, set_priority=True):
@@ -130,8 +129,6 @@ class VisionGraphs:
         self.graphs: OrderedDict = OrderedDict()
 
     def _grid_constants(self, grid: torch.Tensor):
-        from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-
         v = self.visual
         idx, w = M.get_vision_interpolation_indices_and_weights(
             grid, num_grid_per_side=v.num_grid_per_side, mode=v.interpolation_mode,
@@ -218,7 +215,7 @@ class VisionGraphs:
                     self._body(buf, consts)
                 torch.cuda.synchronize()
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
+                with capturing(g, self.pool, capture_mode()):
                     out = self._body(buf, consts)
                 torch.cuda.synchronize()
             finally:

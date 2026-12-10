@@ -14,10 +14,13 @@ request (`route.Router`): an agent's next step goes where its saved state is, un
 """
 from __future__ import annotations
 
+import atexit
 import concurrent.futures as cf
 import dataclasses
 import itertools
 import logging
+import multiprocessing as mp
+import os
 import queue
 import signal
 import socket
@@ -29,7 +32,11 @@ from multiprocessing.connection import wait
 
 from fastapi import HTTPException
 
+from ..runtime.env import device_mask
 from ..runtime.online import PlannerPool
+from .. import formats
+from .route import Router, drop, shared
+from .server import create_app
 
 log = logging.getLogger("flide.frontend")
 
@@ -82,6 +89,11 @@ class _ReplyInbox:
             for reader in self._readers:
                 reader.close()
             raise EOFError from exc
+
+
+def _stream_of(request) -> str | None:
+    """A live stream's name (its stream_id), or None."""
+    return getattr(request, "stream_id", None)
 
 
 class RemoteBatcher:
@@ -137,7 +149,7 @@ class RemoteBatcher:
 
     def plan(self, request, **options) -> cf.Future:
         self._check_connected()
-        r = self.router.pick(request.state) if self.router is not None else 0
+        r = self.router.pick(request.state, _stream_of(request)) if self.router is not None else 0
         self.requests[r].put(("begin", self.fid))
 
         def run():
@@ -160,7 +172,7 @@ class RemoteBatcher:
         def run():
             nxt = self._format().follow_up(request, plan, branches, **options)
             if nxt is not None:
-                r = self.router.pick(request.state) if self.router is not None else 0
+                r = self.router.pick(request.state, _stream_of(request)) if self.router is not None else 0
                 self.requests[r].put(("begin", self.fid))
                 with self._lock:
                     self._replica[id(nxt)] = r
@@ -273,17 +285,31 @@ class RemoteBatcher:
                 result[1]["replica"] = sent[1]
             if error is None:
                 fut.set_result(result)
-            else:
-                fut.set_exception(RuntimeError(error))
+            else:   # as one process answers it: a request the engine refuses (a live stream's part) a 422, a
+                fut.set_exception(_error_of(error))   # package it lacks a 500 that says which
+
+
+_PASSED = (ValueError, ImportError)   # the errors a front end answers as the server in one process does (server.py)
+
+
+def _error_line(exc: BaseException) -> str:
+    """An error of the GPU process as the line a front end gets: the class it answers by (a subclass of ValueError is
+    a ValueError) and the message."""
+    kind = next((k for k in _PASSED if isinstance(exc, k)), type(exc))
+    return f"{kind.__name__}: {exc}"
+
+
+def _error_of(line: str) -> BaseException:
+    """The exception a front end raises for an error line of the GPU process."""
+    for kind in _PASSED:
+        if line.startswith(f"{kind.__name__}: "):
+            return kind(line[len(kind.__name__) + 2:])
+    return RuntimeError(line)
 
 
 def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dict, model_name: str, requests, replies,
                  host: str, port: int, planners: int, access_log: bool, ready=(), route=None, admission=False) -> None:
     import uvicorn
-
-    from .. import formats
-    from .route import Router
-    from .server import create_app
 
     family = formats.get(family_name)(model_dir, **family_options)
     router = Router(*route[:2], fid, len(requests), *route[2:]) if route is not None else None
@@ -340,7 +366,7 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
             send(fid, (rid, None, "request cancelled"))
             return
         exc = f.exception()
-        send(fid, (rid, None, f"{type(exc).__name__}: {exc}") if exc is not None else (rid, f.result(), None))
+        send(fid, (rid, None, _error_line(exc)) if exc is not None else (rid, f.result(), None))
 
     while True:
         msg = requests.get()
@@ -400,6 +426,8 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
             sessions = batcher.engine.sessions
             if sessions is not None:
                 sessions.clear()
+            if getattr(batcher.engine, "streams", None) is not None:
+                batcher.engine.streams.clear()
             replies[fid].put((rid, sessions.stats() if sessions is not None else None, None))
         elif command == "plan":
             _, fid, rid, plan = msg
@@ -434,12 +462,6 @@ def start(n: int, model_dir: str, family_name: str, family_options: dict, model_
           planners: int, access_log: bool, replicas: int = 1, slack: int = 8, admission: bool = False):
     """Start n front ends for `replicas` GPU processes (they serve /health as "loading" until every replica is up);
     returns what `serve` or `serve_replicas` needs (the routing arrays last, None with one replica)."""
-    import multiprocessing as mp
-
-    from .route import shared
-
-    import atexit
-
     ctx = mp.get_context("spawn")
     _exit_on_sigterm()   # from here on SIGTERM exits as Ctrl-C does, and at exit the front ends stop (below)
     channels = [[] for _ in range(replicas)]
@@ -519,24 +541,20 @@ def run_replica(i: int, build, channels, ready, limits=None) -> None:
 
 
 def serve_replicas(build, gpus: list[str], fronts, limits=None) -> None:
-    """One GPU process per entry of `gpus` (the CUDA_VISIBLE_DEVICES it sees), each running `build` and serving the
+    """One GPU process per entry of `gpus` (the GPU ids its device mask shows), each running `build` and serving the
     front ends `start` made, until one of them stops (exit code 1). The first replica keeps the admission slots
     (`limits`): the front ends ask it for them. A front end that exits takes its requests in flight out of the
     routing counts."""
-    import multiprocessing as mp
-    import os
-
-    from .route import drop
     procs, channels, ready = fronts[:3]
     route = fronts[3] if len(fronts) > 3 else None
     ctx = mp.get_context("spawn")
     workers = []
     _exit_on_sigterm()
-    before = os.environ.get("CUDA_VISIBLE_DEVICES")
+    before = {name: os.environ.get(name) for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
     try:   # the replicas started so far stop too when SIGTERM or an error comes while the others start
         try:
             for i, devices in enumerate(gpus):
-                os.environ["CUDA_VISIBLE_DEVICES"] = devices   # a spawned process takes the environment of its start
+                os.environ.update(device_mask(devices))   # a spawned process takes the environment of its start
                 w = ctx.Process(target=run_replica, name=f"flide-replica-{i}",
                                 args=(i, build, channels[i], ready[i], limits if i == 0 else None))
                 w.start()
@@ -545,10 +563,11 @@ def serve_replicas(build, gpus: list[str], fronts, limits=None) -> None:
                     for connection in channel:
                         connection.close()
         finally:
-            if before is None:
-                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-            else:
-                os.environ["CUDA_VISIBLE_DEVICES"] = before
+            for name, value in before.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         log.info("%d replicas on GPUs %s", len(gpus), " | ".join(gpus))
         stops = [w.sentinel for w in workers]
         fronts_up = {p.sentinel: fid for fid, p in enumerate(procs)}

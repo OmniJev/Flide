@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import argparse
 import functools
+import gc
 import inspect
 import logging
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
-from ..runtime.env import default_device
+from ..runtime.env import default_device, visible_devices
 from ..runtime.session import cache_size as _cache_size
+from ..runtime.offline import parse_kv
 
 log = logging.getLogger("flide.serve")
 
@@ -75,8 +79,6 @@ def freeze_heap() -> None:
     """Collect once, then keep every object alive after loading (module wrappers, tokenizer tables, captured graphs)
     out of the collector's view. A full collection then visits only what requests make: a few milliseconds where it
     took close to 300 under load, all of it with the GPU thread waiting for the interpreter and the GPU idle."""
-    import gc
-
     gc.collect()
     gc.freeze()
 
@@ -92,12 +94,9 @@ def build_batcher(engine_options: dict, batcher_options: dict):
 
 
 def _gpus(replicas: int, tp: int, device: str) -> list[str]:
-    """CUDA_VISIBLE_DEVICES of each replica: `tp` consecutive GPUs of those visible, from `device` (cuda:N) on."""
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    ids = [x.strip() for x in visible.split(",") if x.strip()] if visible is not None else None
+    """The device mask of each replica: `tp` consecutive GPUs of those visible, from `device` (cuda:N) on."""
+    ids = visible_devices()
     if ids is None:
-        import shutil
-        import subprocess
 
         out = (subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True,
                               text=True) if shutil.which("nvidia-smi") else None)
@@ -119,7 +118,6 @@ def run(args) -> None:
 
     from .. import formats, settings
     from ..runtime.engine import Engine, model_config, resolve_model
-    from ..runtime.offline import parse_kv
     from .admission import Admission
     from .server import create_app
 
@@ -182,7 +180,7 @@ def run(args) -> None:
                                                 "tp": args.tp},
                               session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                               prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant,
-                              **_family_options(family, options))
+                              stream_cache_gb=args.stream_cache_gb, **_family_options(family, options))
         batcher_options = dict(planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
         limits = (args.max_running_requests, args.max_queued_requests) if admission is not None else None
         return frontend.serve_replicas(functools.partial(build_batcher, engine_options, batcher_options), gpus, fronts,
@@ -197,7 +195,8 @@ def run(args) -> None:
     if loras:   # the adapters' LoRA beside the base weights, read once, one adapter in their slots at a time
         from .. import lora
 
-        union = lora.Union({n: lora.Adapter(d, args.device) for n, d in loras.items()})
+        read_on = args.device if str(args.device).startswith("cuda") else "cpu"   # a platform's device: safetensors
+        union = lora.Union({n: lora.Adapter(d, read_on) for n, d in loras.items()})   # reads on torch's devices only
         log.info("serving %d LoRA adapters on %s: %s", len(loras), name, ", ".join(loras))
     shared = {}
     if args.vllm_kv:   # the vLLM process's weights too, where the backbone builds on them (backbones/load.share_into)
@@ -217,7 +216,7 @@ def run(args) -> None:
                                       **shared},
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                     prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant, adapters=union,
-                    **_family_options(family, options))
+                    stream_cache_gb=args.stream_cache_gb, **_family_options(family, options))
     from ..runtime.online import Batcher
 
     batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
@@ -260,7 +259,8 @@ def add_parser(sub) -> None:
                         "The base weights are read once and the adapters take turns: a GPU round runs one of them")
     s.add_argument("--calibration", default=None, help="calibration.json (default: the one next to the weights)")
     s.add_argument("--device", default=default_device(),
-                   help="cuda:N, or mlx: the GPU of a Mac with Apple silicon through MLX (the default there)")
+                   help="cuda:N, or mlx: the GPU of a Mac with Apple silicon through MLX (the default there), or "
+                        "NAME:N, the device of a platform a package registers as NAME")
     s.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16; float16 on a Mac with --quantize int8")
     s.add_argument("--media-root", default=None,
                    help="directory that local media paths in requests resolve against (without it, only base64)")
@@ -291,6 +291,8 @@ def add_parser(sub) -> None:
     s.add_argument("--max-request-tokens", type=int, default=None)
     s.add_argument("--session-cache-gb", type=_cache_size, default=0.0,
                    help="GPU memory for saved prefix states; a request that extends an earlier prefix resumes from it; auto: the memory left once the model is up")
+    s.add_argument("--stream-cache-gb", type=float, default=2.0,
+                   help="GPU memory for the states of live streams (stream_id); past it the streams fed least recently are let go")
     s.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
     s.add_argument("--prefill-chunk", type=int, default=0,

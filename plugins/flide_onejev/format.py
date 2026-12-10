@@ -12,14 +12,22 @@ of OneJev's train package). The learned "head" readout is not read.
 from __future__ import annotations
 
 import bisect
+import copy
 import hashlib
+import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import torch
+import transformers
 
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import Answer, ChoiceQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import Format, Plan, Read, register
+from flide.formats.checkpoint import load_tokenizer, model_config
 from flide.formats.tokens import SERIAL, Pieces, TokenCache, encode_offsets
 
 from . import media as mmedia
@@ -43,8 +51,6 @@ def readout_config(model_dir: str) -> dict | None:
     """The readout variant a checkpoint was trained with (readout.json, the attention also under `modeling_overrides`
     in config.json, or `baseten_modeling_overrides` as some checkpoints name it, which must agree), or None when it
     carries neither."""
-    import json
-
     path, cfg = Path(model_dir) / "readout.json", Path(model_dir) / "config.json"
     fields = json.loads(path.read_text()) if path.is_file() else None
     config = json.loads(cfg.read_text()) if cfg.is_file() else {}
@@ -74,8 +80,6 @@ def readout_config(model_dir: str) -> dict | None:
 def _deferrable(ip) -> bool:
     """Whether this transformers' image processor resizes and reshuffles the patches in methods of its own (the two
     `_DeferredResize` stands in for); older releases (5.12 and before) go through the processor whole."""
-    import sys
-
     return hasattr(type(ip), "patchify") and hasattr(sys.modules[type(ip).resize.__module__], "smart_resize")
 
 
@@ -85,8 +89,6 @@ class _DeferredResize:
     (kernels/vision.resize_u8) and reshuffles the patches (backbones/qwen35/vision.pixels)."""
 
     def __init__(self, ip):
-        import sys
-
         self.smart_resize = sys.modules[type(ip).resize.__module__].smart_resize
         self.sizes: list = []
 
@@ -105,8 +107,6 @@ class SlotHead:
     """The output-head rows of the answer slots, in float32: slot logits for final-norm hidden states."""
 
     def __init__(self, weight, slot_ids: list[int], bias=None, dtype=None, softcap: float | None = None):
-        import torch
-
         ids = torch.tensor(slot_ids, device=weight.device)
         dt = dtype or torch.float32
         self.weight = weight.detach().index_select(0, ids).to(dt).contiguous()
@@ -123,7 +123,8 @@ class SlotHead:
 
 @register("onejev", format_ids=("onejev-slot-v2",))
 class OneJev(Format):
-    backbones = ("qwen3_5", "qwen3_5_text", "gemma4", "gemma4_text", "gemma4_unified")
+    backbones = ("qwen3_5", "qwen3_5_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "gemma4", "gemma4_text",
+                 "gemma4_unified")
     meta_key = "onejev"
     aliases = ("jev-latest", "jev-preview")
     max_choice_options = 256
@@ -134,21 +135,23 @@ class OneJev(Format):
             return False
         if getattr(config, "model_type", None) not in cls.backbones:
             return False
-        path = str(Path(model_dir).resolve()).lower()
+        # the path names it (a local folder, or the repository's own name), the Hub organization does not: OmniJev
+        # publishes other models (PlayJev) under the same organization
+        parts = [p.split("--")[-1] if p.startswith("models--") else p for p in Path(model_dir).resolve().parts]
+        path = "/".join(parts).lower()
         if any(h in path for h in NAME_HINTS):
             return True
-        rc = readout_config(model_dir)
+        try:
+            rc = readout_config(model_dir)
+        except ValueError:   # overrides this family cannot read (T-Decision's "full_bidirectional"): another family's
+            return False
         return rc is not None and rc["readout"] in ("slot_lm", "head")
 
     def __init__(self, model_dir: str, tokenizer=None, calibration: Calibration | str | None = None,
                  style: PromptStyle = DEFAULT_STYLE, max_branch_tokens: int = 32768, max_request_tokens: int = 65536,
                  media_root: str | None = None, allow_local_paths: bool | None = None,
                  allow_media_urls: bool | str = False):
-        if tokenizer is None:
-            import transformers
-
-            tokenizer = transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-        self.tokenizer = tokenizer
+        self.tokenizer = tokenizer or load_tokenizer(model_dir)
         if calibration is None:
             found = Path(model_dir) / "calibration.json"
             calibration = Calibration.load(found) if found.is_file() else Calibration()
@@ -158,9 +161,7 @@ class OneJev(Format):
         self.style = style
         self.max_branch_tokens = max_branch_tokens
         self.max_request_tokens = max_request_tokens
-        import transformers
-
-        config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
+        config = model_config(model_dir)   # a FileConfig off config.json where transformers lacks the model type (Qwen4)
         self.template_kwargs = {"enable_thinking": False} if config.model_type.startswith(("qwen", "gemma4")) else {}
         self.slot_ids = self._verify_slots()
         self.max_score_levels = self.max_slots
@@ -196,8 +197,6 @@ class OneJev(Format):
     @property
     def processor(self):
         if self._processor is None:
-            import transformers
-
             try:
                 self._processor = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
@@ -333,8 +332,6 @@ class OneJev(Format):
         Gemma's begin / end tokens around each image): the processor on the first branch, whose tokens after the
         expanded prefix must equal its unexpanded suffix. `start_vision(vision)`, when given, gets the images' inputs
         before the prompts are tokenized (the engine queues the vision tower on the device then)."""
-        import torch
-
         proc = self.processor
         qwen_images = (all(m["type"] == "image" for m in items)
                        and type(proc.image_processor).__name__.startswith("Qwen2VL") and _deferrable(proc.image_processor))
@@ -404,8 +401,6 @@ class OneJev(Format):
         image it would resize, `_DeferredResize` keeps the size)."""
         raw = getattr(self, "_raw_ip", None)
         if raw is None:
-            import copy
-
             raw = self._raw_ip = copy.copy(self.processor.image_processor)
             raw.deferred = _DeferredResize(raw)
             raw.resize, raw.patchify = raw.deferred.resize, raw.deferred.patchify
@@ -414,8 +409,6 @@ class OneJev(Format):
     def _qwen_images(self, items: list[dict], raw) -> tuple:
         """(uint8 [3, h, w] per image as the processor would resize it, or None when it does not give uint8; the sizes
         it resizes them to; grids [n, 3]; the decoded images)."""
-        import torch
-
         images, _, _ = mmedia.load(items, self.media_root, self.allow_local_paths, self.allow_media_urls)
         imgs, grids, sizes = [], [], []
         for im in images:
@@ -446,8 +439,6 @@ class OneJev(Format):
         that size; None for other modes. About 1 ms less per image than the processor's conversions."""
         if getattr(im, "mode", None) != "RGB":
             return None
-        import numpy as np
-        import torch
 
         edge = lambda k: raw.size[k] if isinstance(raw.size, dict) else getattr(raw.size, k)
         w, h = im.size
@@ -462,8 +453,6 @@ class OneJev(Format):
         gives the processor's values bit for bit."""
         scale = getattr(self, "_scale", None)
         if scale is None:
-            import torch
-
             per = ip.temporal_patch_size * ip.patch_size ** 2
             mean = torch.tensor(ip.image_mean) * (1.0 / ip.rescale_factor)
             std = torch.tensor(ip.image_std) * (1.0 / ip.rescale_factor)
@@ -508,6 +497,10 @@ class OneJev(Format):
         if items:
             if not self.has_vision:
                 raise ValueError("this checkpoint has no vision tower; the request carries media")
+            text = json.dumps(request.state, ensure_ascii=False)
+            spelled = [t for t in self.tokenizer.convert_ids_to_tokens(sorted(self.vision_ids)) if t and t in text]
+            if spelled:   # the processor would pair the placeholders and the media wrongly
+                raise ValueError(f"the state spells the media token {spelled[0]} in its text")
             prefix_ids, suffixes, first_prompt, vision = self._prefix_and_suffix_media(request.state, rendered, items,
                                                                                        start_vision)
         else:
