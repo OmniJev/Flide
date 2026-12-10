@@ -259,4 +259,4 @@ def decay(A_log, a, dt_bias):
     """The per-token decay exp(-exp(A_log) * softplus(a + dt_bias)), float32."""
     return (_decay_c if COMPILE else _decay)(A_log, a, dt_bias)
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

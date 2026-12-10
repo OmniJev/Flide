@@ -30,7 +30,7 @@ def checkpoint(tmp_path_factory):
 
 
 def _load(d):
-    from flide.apple import qwen35
+    from flide.apple.backbones import qwen35
     from flide.formats.checkpoint import model_config
 
     return qwen35.load(d, model_config(d), dtype=mx.float32)
@@ -102,5 +102,7 @@ def test_blocks_plan_requires_empty_prefix():
     eng.blocks_ok = True
     with pytest.raises(ValueError, match="block attention.*empty prefix"):
         eng._check(Plan([1], [[2, 3]], (Read(None),), attention="blocks"))
+
+# SPDX-License-Identifier: Apache-2.0
 
 # SPDX-License-Identifier: Apache-2.0

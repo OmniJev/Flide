@@ -1,5 +1,5 @@
-"""What every MLX decoder of this package shares (qwen35.py, lfm2.py): a request's state (the prefix) once, in
-chunks, then its questions end to end in one stream after it, from what each layer kept of the prefix.
+"""What every MLX decoder of this package shares (backbones/qwen35.py, lfm2.py): a request's state (the prefix)
+once, in chunks, then its questions end to end in one stream after it, from what each layer kept of the prefix.
 
 A model built on `Stack` holds `embed_tokens`, `layers` and a final `norm`; each layer is a `Block` with
 `input_layernorm`, its mixer (`self_attn` when `full`, else `linear_attn`) and the feed-forward `mlp` behind
@@ -120,10 +120,12 @@ class Stack(nn.Module):
         p.rows = {k: mx.concatenate(v) for k, v in got.items() if v}
         return p
 
-    def stream(self, p: Prefix, suffixes: list[list[int]], taps: dict, *, bidirectional: bool = False) -> dict:
+    def stream(self, p: Prefix, suffixes: list[list[int]], taps: dict, *, bidirectional: bool = False,
+               media=None) -> dict:
         """Hidden states of the questions `suffixes`, all in one stream after the prefix: `taps` maps a layer (None:
         after the final norm, k: the residual after decoder layer k, 0 the embeddings) to stream positions; returns
-        the rows [len(positions), hidden] for each."""
+        the rows [len(positions), hidden] for each. `media` (stream positions, rows [n, hidden]): embeddings written
+        over those positions' tokens (a plan's media inside branches)."""
         if self.midloop is not None and p.length:
             raise ValueError("midloop on a Mac requires an empty prefix")
         order = _layer_order(len(self.layers), taps, self.midloop)
@@ -141,6 +143,8 @@ class Stack(nn.Module):
         positions = own + p.length
         out = {}
         h = self.embed_tokens(mx.array([[t for s in suffixes for t in s]]))
+        if media is not None:
+            h[0, media[0]] = media[1].astype(h.dtype)
         if 0 in taps:
             out[0] = h[0, mx.array(taps[0])]
         for i, first, end in order:
@@ -159,6 +163,7 @@ class Stack(nn.Module):
                 del start, xf
             if i + 1 in taps:
                 out[i + 1] = h[0, mx.array(taps[i + 1])]
+            mx.eval(h, list(out.values()))   # layer by layer, as the prefix: one graph of every layer holds them all
         if None in taps:
             out[None] = self.norm(h)[0, mx.array(taps[None])]
         return out

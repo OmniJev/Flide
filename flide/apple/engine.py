@@ -9,24 +9,40 @@ For GLiDE, Qwen3.5 alone runs empty-prefix plans under attention "blocks" (each 
 attention; DeltaNet stays causal) and repeats the checkpoint's "midloop" layers (stream.Midloop).
 
 LFM3 (d1-2B) runs its plans under attention "set" instead: each sequence, a state and its questions, whole
-(lfm3.Model.whole). Not on a Mac yet: images, other attention, LoRA adapters, the session cache, CUDA graphs and the
-batch-invariant products; each is refused at load or per request with what to do instead."""
+(lfm3.Model.whole). A family may bring a decoder of its own for a Mac, the module an entry point of the
+`flide.apple.backbones` group names under the checkpoint's model type (as backbones/qwen35.py: `Config`,
+`checkpoint_bytes`, `load`); one with `embed_media` takes the media inside a plan's branches (formats.base.Plan.
+branch_media), its rows written over the branch's spans in the stream. Not on a Mac yet: images, other attention, LoRA
+adapters, the session cache, CUDA graphs and the batch-invariant products; each is refused at load or per request with
+what to do instead."""
 from __future__ import annotations
 
 import logging
+import random
 import time
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, Sequence
 
+import mlx.core as mx
+import numpy as np
+import torch
+from safetensors import safe_open
+
 from .. import formats, lora
-from ..formats.base import FINAL, Plan, check_limits, rooted
+from ..backbones.load import checkpoint_files
+from ..formats.base import FINAL, Plan, Read, check_branch_media, check_limits, rooted
 from ..formats.checkpoint import model_config, resolve_model
+from . import default_dtype
+from .backbones import lfm2, lfm3, qwen35
+from .stream import CHUNK, Midloop, Prefix
 
 log = logging.getLogger("flide.engine")
 
 DTYPES = ("bfloat16", "float16", "float32")   # float32: the referee
 BUDGET = 16384   # tokens a server round takes (the batcher's cap), the default without --budget
 MASK_CELLS = 2 ** 26   # attention mask cells (queries x keys) a question stream holds: bounds its tokens past a long prefix
+GROUP = "flide.apple.backbones"   # a family's own decoder on a Mac, by model type (the module's docstring)
 
 
 class HeadRows:
@@ -34,8 +50,6 @@ class HeadRows:
     from the checkpoint's safetensors one by one instead of the whole vocabulary."""
 
     def __init__(self, path: str, key: str):
-        import torch
-
         self.path, self.key = path, key
         self.device = torch.device("cpu")
 
@@ -43,9 +57,6 @@ class HeadRows:
         return self
 
     def index_select(self, dim: int, idx):
-        import torch
-        from safetensors import safe_open
-
         assert dim == 0
         with safe_open(self.path, framework="pt") as f:
             sl = f.get_slice(self.key)
@@ -58,8 +69,6 @@ class Backbone:
     logit_softcap = None
 
     def __init__(self, model, model_dir: str, tied: bool):
-        import torch
-
         self.model = model
         self.num_layers = len(model.layers)
         self.device = torch.device("cpu")
@@ -67,9 +76,6 @@ class Backbone:
         self._dir, self._tied = model_dir, tied
 
     def output_head(self):
-        from ..backbones.load import checkpoint_files
-        from safetensors import safe_open
-
         want = ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight") if self._tied \
             else ("lm_head.weight",)
         for f in checkpoint_files(self._dir):
@@ -79,6 +85,14 @@ class Backbone:
                 if k in keys:
                     return HeadRows(str(f), k), None
         raise ValueError(f"{self._dir}: no output head ({' or '.join(want)})")
+
+
+def _family_arch(kind: str):
+    """The decoder module a family brings for model type `kind` (GROUP), None without one."""
+    for ep in entry_points(group=GROUP):
+        if ep.name == kind:
+            return ep.load()
+    return None
 
 
 def _text_only(family):
@@ -99,13 +113,9 @@ class Engine:
     def __init__(self, model: str, format: str | None = None, device: str = "mlx", dtype: str | None = None,
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
-                 adapters=None, share=None, adapter: str | None = None, prefill_chunk: int = 0, **format_options):
-        import mlx.core as mx
-
-        from . import check, default_dtype, lfm2, lfm3, qwen35
-        from .stream import Midloop
-
-        check()
+                 adapters=None, share=None, adapter: str | None = None, prefill_chunk: int = 0,
+                 stream_cache_gb: float = 2.0, **format_options):
+        # stream_cache_gb: the CUDA engine's room for live streams, which a Mac does not run (refused per request)
         refused = [what for on, what in (
             (batch_invariant, "--batch-invariant"), (adapters is not None or share is not None, "LoRA adapters"),
             (session_cache_gb == "auto" or (session_cache_gb or 0) > 0, "the session cache"),
@@ -125,10 +135,17 @@ class Engine:
         if (Path(self.model_dir) / lora.SUB / lora.CONFIG).is_file():   # an adapter runs from its view (lora.view)
             raise ValueError(f"{model} is a LoRA adapter, which flide does not run on a Mac yet")
         config = model_config(self.model_dir)
+        quant = getattr(config, "quantization_config", None)
+        if quant:
+            method = quant.get("quant_method", "") if isinstance(quant, dict) else getattr(quant, "quant_method", "")
+            raise ValueError(f"{model} stores quantized weights ({method}), which flide does not run on a Mac yet")
         family = formats.detect(self.model_dir, config, format)
         run_dir = family.run_dir(self.model_dir)
         if run_dir != self.model_dir:
             self.model_dir, config = run_dir, model_config(run_dir)
+            if (Path(run_dir) / lora.SUB / lora.CONFIG).is_file():
+                raise ValueError(f"the {family.name} release runs a LoRA adapter beside its weights, which "
+                                 "flide does not run on a Mac yet")
         text = config.get_text_config() if hasattr(config, "get_text_config") else config
         kind = getattr(config, "model_type", "")
         if kind in ("qwen3_5", "qwen3_5_text") and not getattr(text, "num_experts", 0):
@@ -137,7 +154,7 @@ class Engine:
             arch = lfm2
         elif kind in ("lfm3", "lfm3_vl", "lfm3_omni"):
             arch = lfm3
-        else:
+        elif (arch := _family_arch(kind)) is None:
             raise ValueError(f"{self.model_dir} is {kind}{' (MoE)' if getattr(text, 'num_experts', 0) else ''}; on a "
                              "Mac flide runs Qwen3.5 dense models (0.8B to 27B), LFM2 and LFM3 (d1) so far")
         if family.backbones and kind not in family.backbones:
@@ -155,11 +172,14 @@ class Engine:
                 raise ValueError(f"{self.model_dir}: midloop on a Mac requires Qwen3.5")
             midloop = Midloop.parse(midloop, text.num_hidden_layers)
         bits = 8 if quantize == "int8" else None
+        eight = getattr(arch, "EIGHT_BIT", True)   # whether the decoder module reads 8-bit weights
+        if bits and not eight:
+            raise ValueError(f"--quantize int8: {kind} runs in 16 bits on a Mac")
         need = arch.checkpoint_bytes(self.model_dir) * (0.53 if bits else 1.0)
         if mx.metal.is_available():
             room = mx.device_info()["max_recommended_working_set_size"]
             if need + 1.5 * 2 ** 30 > 0.9 * room:
-                hint = "a smaller model" if bits else "--quantize int8 (8-bit weights) or a smaller model"
+                hint = "a smaller model" if bits or not eight else "--quantize int8 (8-bit weights) or a smaller model"
                 raise ValueError(f"{self.model_dir} needs about {need / 2 ** 30:.1f} GiB for its weights and this Mac's "
                                  f"GPU can use {room / 2 ** 30:.1f} GiB: use {hint}")
             # MLX's own limit is 1.5x the GPU's working set, past which a Mac swaps instead of failing
@@ -181,8 +201,14 @@ class Engine:
     # ---- the forward of one plan ------------------------------------------------------------------
 
     def _check(self, plan: Plan) -> None:
-        if plan.vision is not None or plan.branch_media is not None:
-            raise ValueError("images and audio: flide reads text only on a Mac so far")
+        if plan.vision is not None:
+            raise ValueError("images: flide reads no images on a Mac so far")
+        if plan.stream is not None:
+            raise ValueError("live streams: not on a Mac so far")
+        if plan.branch_media is not None:
+            if not hasattr(self.backbone.model, "embed_media"):
+                raise ValueError("media: on a Mac this model reads text only")
+            check_branch_media(plan)
         whole = hasattr(self.backbone.model, "whole")   # a backbone that runs "set" sequences whole (lfm3)
         supported = self.blocks_ok if plan.attention == "blocks" else plan.attention == ("set" if whole else "causal")
         if getattr(self.backbone.model, "midloop", None) and plan.prefix:
@@ -195,8 +221,6 @@ class Engine:
     def _chunks(self, plan: Plan) -> list[list[int]]:
         """Branches of a plan cut into question streams of at most stream.CHUNK tokens, fewer past a long prefix so
         the stream's attention mask stays within MASK_CELLS (a branch longer than that runs alone)."""
-        from .stream import CHUNK
-
         P = len(plan.prefix)
         out, cur, n = [], [], 0
         for b, s in enumerate(plan.suffixes):
@@ -210,14 +234,25 @@ class Engine:
             out.append(cur)
         return out
 
+    def _media(self, plan: Plan) -> list:
+        """Per branch, the rows of its media inside the branch (formats.base.Plan.branch_media) or None: every
+        branch's values embedded in one call, so values the branches share are read once."""
+        out = [None] * len(plan.suffixes)
+        if plan.branch_media is None:
+            return out
+        have = [b for b, e in enumerate(plan.branch_media) if e is not None]
+        counts = [sum(n for _, n in plan.branch_media[b][0]) for b in have]
+        rows = self.backbone.model.embed_media([plan.branch_media[b][1] for b in have]) if have else None
+        if have and rows.shape[0] != sum(counts):
+            raise ValueError(f"media inside branches: {rows.shape[0]} rows for spans of {sum(counts)}")
+        at = 0
+        for b, n in zip(have, counts):
+            out[b] = rows[at: at + n]
+            at += n
+        return out
+
     def _run(self, plan: Plan) -> list:
         """Head outputs of one plan: per branch, per read, a row per position (lists of floats)."""
-        import mlx.core as mx
-        import numpy as np
-        import torch
-
-        from .stream import Prefix
-
         self._check(plan)
         if plan.attention == "set":
             return self._run_set(plan)
@@ -241,13 +276,18 @@ class Engine:
             mx.eval(list(prefix.rows.values()))
         prows = {k: torch.from_numpy(np.array(v.astype(mx.float32))) for k, v in prefix.rows.items()}
         pidx = {k: {p: i for i, p in enumerate(v)} for k, v in ptaps.items()}
+        media = self._media(plan)
         out: list[Any] = [None] * len(plan.suffixes)
         for chunk in self._chunks(plan):
             taps: dict = {}
             owners = []
             at = 0
+            where_media, rows_media = [], []
             for b in chunk:
                 s = plan.suffixes[b]
+                if media[b] is not None:
+                    where_media += [at + a + j for a, n in plan.branch_media[b][0] for j in range(n)]
+                    rows_media.append(media[b])
                 reads = plan.branch_reads(b)
                 out[b] = [None] * len(reads)
                 for r in range(len(reads)):
@@ -260,8 +300,9 @@ class Engine:
                     lst.extend(at + p - P for p in pos if p >= P)
                 at += len(s)
             taps = {k: v for k, v in taps.items() if v}
+            put = (mx.array(where_media), mx.concatenate(rows_media)) if rows_media else None
             hidden = model.stream(prefix, [plan.suffixes[b] for b in chunk], taps,
-                                  bidirectional=(plan.attention == "blocks")) if taps else {}
+                                  bidirectional=(plan.attention == "blocks"), media=put) if taps else {}
             mx.eval(list(hidden.values()))
             rows = {k: torch.from_numpy(np.array(v.astype(mx.float32))) for k, v in hidden.items()}
             for b, r, key, src in owners:
@@ -276,10 +317,6 @@ class Engine:
 
     def _run_set(self, plan: Plan) -> list:
         """Head outputs of a plan under attention "set": each sequence, a state and its questions, run whole."""
-        import mlx.core as mx
-        import numpy as np
-        import torch
-
         out: list[Any] = []
         for b, s in enumerate(plan.suffixes):
             if len(s) ** 2 > MASK_CELLS:
@@ -318,10 +355,23 @@ class Engine:
                       "forward_s": time.perf_counter() - t0}
 
     def forward(self, plans: Sequence[Plan], mode: str = "graphs") -> tuple[list, list[str]]:
-        return self.forward_collect(self.forward_launch(plans, mode))
+        outs, paths = self.forward_collect(self.forward_launch(plans, mode))
+        for out in outs:
+            if isinstance(out, Exception):
+                raise out
+        return outs, paths
 
     def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
-        return self.run_plans(plans)[0], ["mlx"] * len(plans)
+        """The plans one after another, each failing alone: the batcher answers an exception in a plan's place with
+        that error, and the other requests of the round go on."""
+        outs = []
+        for plan in plans:
+            try:
+                outs.append(self._run(plan))
+            except Exception as exc:
+                log.exception("a request of the round failed")
+                outs.append(exc)
+        return outs, ["mlx"] * len(plans)
 
     def forward_collect(self, launched) -> tuple[list, list[str]]:
         return launched
@@ -334,10 +384,6 @@ class Engine:
 
     def warmup(self) -> None:
         """One small plan, so the kernels compile before the first request."""
-        import random
-
-        from ..formats.base import Read
-
         t0 = time.perf_counter()
         rng = random.Random(0)
         tok = lambda n: [rng.randrange(100, 30000) for _ in range(n)]

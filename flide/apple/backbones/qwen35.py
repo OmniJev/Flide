@@ -3,7 +3,7 @@ question end to end in one stream from the prefix's keys, values and recurrent s
 
 Layers as in the checkpoint's reference: full attention every `full_attention_interval` layers (queries gated, partial
 rotary positions, per-head norms), Gated DeltaNet in the others (a causal depthwise convolution over q, k, v, then the
-gated delta recurrence, gdn.py), an MLP after each. Norm scales are kept in float32 (the checkpoint stores w and
+gated delta recurrence, kernels/gdn.py), an MLP after each. Norm scales are kept in float32 (the checkpoint stores w and
 scales by 1 + w), as are the recurrence's inputs and state.
 
 In the question stream, attention lets each token see the whole prefix and the tokens of its own question before it,
@@ -16,13 +16,13 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from . import gdn
-from .stream import Block, Norm, Stack, settle
+from ...backbones.load import checkpoint_files
+from ..kernels import gdn
+from ..stream import Block, Norm, Stack, settle
 
 CONV = "model"   # DeltaNet's convolution, SiLU, q/k norm and recurrence inputs in the model's dtype (state float32), as
 # mlx-lm and the CUDA kernels; "float32": all in float32, nearer a float32 referee and a fifth slower a layer
@@ -261,30 +261,26 @@ def _text_key(key: str) -> str | None:
     return None
 
 
-def checkpoint_bytes(model_dir: str) -> int:
-    """Bytes of the text decoder's tensors in the checkpoint (its stored dtype)."""
-    from ..backbones.load import checkpoint_files
-
+def checkpoint_bytes(model_dir: str, key=_text_key) -> int:
+    """Bytes of the tensors `key` names in the checkpoint (its stored dtype): the text decoder's by default."""
     total = 0
     for f in checkpoint_files(model_dir):
         with open(f, "rb") as h:
             n = int.from_bytes(h.read(8), "little")
             head = json.loads(h.read(n))
         for k, v in head.items():
-            if k != "__metadata__" and _text_key(k) is not None:
+            if k != "__metadata__" and key(k) is not None:
                 total += v["data_offsets"][1] - v["data_offsets"][0]
     return total
 
 
-def load(model_dir: str, config, dtype=mx.bfloat16, bits: int | None = None) -> Model:
-    from ..backbones.load import checkpoint_files
-
-    c = Config.of(config)
-    model = Model(c)
+def weights(model_dir: str, dtype=mx.bfloat16, key=_text_key) -> dict:
+    """The decoder's tensors of the checkpoint as Model holds them (lazy, as mx.load gives them), named by `key` (a
+    checkpoint name to Model's, None for a tensor it does not hold)."""
     params = {}
     for f in checkpoint_files(model_dir):
-        for key, w in mx.load(str(f)).items():
-            name = _text_key(key)
+        for name_, w in mx.load(str(f)).items():
+            name = key(name_)
             if name is None:
                 continue
             if name.endswith(".conv1d.weight"):   # [width, 1, conv] -> one row per tap
@@ -298,14 +294,16 @@ def load(model_dir: str, config, dtype=mx.bfloat16, bits: int | None = None) -> 
             else:
                 w = w.astype(dtype)
             params[name] = w
-    return settle(model, params, bits)
+    return params
+
+
+def load(model_dir: str, config, dtype=mx.bfloat16, bits: int | None = None) -> Model:
+    return settle(Model(Config.of(config)), weights(model_dir, dtype), bits)
 
 
 def head_rows(model_dir: str, tied: bool):
     """The output head's weight from the checkpoint as a torch CPU tensor, for the family's heads (formats)."""
     from safetensors import safe_open
-
-    from ..backbones.load import checkpoint_files
 
     want = ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight") if tied else ("lm_head.weight",)
     for f in checkpoint_files(model_dir):

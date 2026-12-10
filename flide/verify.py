@@ -19,7 +19,11 @@ import json
 import random
 from pathlib import Path
 
+from .runtime.env import default_device
 from .runtime.session import cache_size as _cache_size
+from . import formats
+from .api.serve import _family_options
+from .runtime.offline import parse_kv
 
 TIE = 0.05
 ROUNDS = (2, 8, 32)
@@ -81,12 +85,8 @@ def _answers(eng, request, plan, outputs) -> dict:
 
 
 def run(args) -> None:
-    from . import formats
     from .formats.schema import SystemOneRequest
-    from .api.serve import _family_options
     from .runtime.engine import Engine, model_config, resolve_model
-    from .runtime.offline import parse_kv
-
     model_dir = resolve_model(args.model)
     family = formats.detect(model_dir, model_config(model_dir), args.format)
     eng = Engine(model_dir, format=family.name, device=args.device,
@@ -197,7 +197,7 @@ def add_parser(sub) -> None:
     v.add_argument("--format", default=None, help="model family (default: detected from the checkpoint)")
     v.add_argument("--format-arg", action="append", metavar="KEY=VALUE", help="family option")
     v.add_argument("--limit", type=int, default=32, help="requests to read")
-    v.add_argument("--device", default="cuda:0")
+    v.add_argument("--device", default=default_device(), help="cuda:N, mlx on a Mac, or a platform's device")
     v.add_argument("--quantize", choices=("fp8", "int8"), default=None,
                    help="check the quantized model the server runs, as serve --quantize does")
     v.add_argument("--batch-invariant", action="store_true", help="check the batch-invariant mode, bit for bit")

@@ -39,7 +39,7 @@ def _reference(model, ids, layer=None):
 
 
 def _load(d, bits=None):
-    from flide.apple import qwen35
+    from flide.apple.backbones import qwen35
     from flide.formats.checkpoint import model_config
 
     return qwen35.load(d, model_config(d), dtype=mx.float32, bits=bits)
@@ -118,7 +118,7 @@ def test_packed_recurrence_matches_the_operations(dv):
     shared state, grouped value heads."""
     import numpy as np
 
-    from flide.apple import gdn
+    from flide.apple.kernels import gdn
 
     if not gdn.on_metal():
         pytest.skip("the Metal kernels need a Mac's GPU")
@@ -145,7 +145,7 @@ def test_recurrence_reads_the_models_dtype():
     float32), and the bfloat16 q/k norm stays within bfloat16 rounding of the float32 one."""
     import numpy as np
 
-    from flide.apple import gdn
+    from flide.apple.kernels import gdn
 
     rng = np.random.default_rng(11)
     lens, starts = [9, 30], [0, 9]
@@ -316,5 +316,20 @@ def test_serve_answers_on_mlx(chat_checkpoint):
         r = client.post("/v1/systemone", json={"model": "tiny", **REQUEST,
                                                "images": ["data:image/png;base64,iVBORw0KGgo="]})
         assert r.status_code in (400, 422), r.text
+
+
+def test_a_failing_plan_fails_alone():
+    """A round's plans run one after another; one that raises is answered with its error, the others as usual (the
+    batcher reads an exception in a plan's place)."""
+    from flide.apple.engine import Engine
+
+    class Stub:
+        def _run(self, plan):
+            if plan == "bad":
+                raise ValueError("bad plan")
+            return plan
+
+    outs, paths = Engine.forward_launch(Stub(), ["a", "bad", "b"])
+    assert outs[0] == "a" and isinstance(outs[1], ValueError) and outs[2] == "b" and paths == ["mlx"] * 3
 
 # SPDX-License-Identifier: Apache-2.0

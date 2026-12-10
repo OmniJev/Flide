@@ -1,6 +1,7 @@
-"""The MLX engine's LFM2 decoder (flide/apple/lfm2.py) on a small random checkpoint, on any machine MLX installs
-on (its CPU backend off a Mac): the question stream after a prefix gives each question the hidden states transformers
-gives the prefix and that question as one sequence, in float32, with the prefix whole, in chunks or absent."""
+"""The MLX engine's LFM2 decoder (flide/apple/backbones/lfm2.py) on a small random checkpoint, on any machine MLX
+installs on (its CPU backend off a Mac): the question stream after a prefix gives each question the hidden states
+transformers gives the prefix and that question as one sequence, in float32, with the prefix whole, in chunks or
+absent."""
 import pytest
 
 mx = pytest.importorskip("mlx.core")
@@ -34,7 +35,7 @@ def _reference(model, ids, layer=None):
 
 
 def _load(d):
-    from flide.apple import lfm2
+    from flide.apple.backbones import lfm2
     from flide.formats.checkpoint import model_config
 
     return lfm2.load(d, model_config(d), dtype=mx.float32)

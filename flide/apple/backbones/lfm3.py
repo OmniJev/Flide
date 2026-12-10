@@ -21,8 +21,9 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...backbones.load import checkpoint_files
+from ..stream import Norm, settle
 from . import lfm2
-from .stream import Norm, settle
 
 
 @dataclass
@@ -188,8 +189,6 @@ def _text_key(key: str) -> str | None:
 
 def checkpoint_bytes(model_dir: str) -> int:
     """Bytes of the text decoder's tensors in the checkpoint (its stored dtype)."""
-    from ..backbones.load import checkpoint_files
-
     total = 0
     for f in checkpoint_files(model_dir):
         with open(f, "rb") as h:
@@ -202,8 +201,6 @@ def checkpoint_bytes(model_dir: str) -> int:
 
 
 def load(model_dir: str, config, dtype=mx.bfloat16, bits: int | None = None) -> Model:
-    from ..backbones.load import checkpoint_files
-
     model = Model(Config.of(config))
     params = {}
     for f in checkpoint_files(model_dir):
