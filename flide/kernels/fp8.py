@@ -58,6 +58,7 @@ def _swiglu_quantize(GU, Q, S, N, sg, sq, BLOCK: tl.constexpr):
 
 
 from . import gpu   # below the kernels: Triton keys a compiled kernel by the line it starts on
+from .pointwise import swiglu
 
 FUSE_MAX = 4096   # the widest activation the fused SwiGLU and scaling holds in one block
 
@@ -89,7 +90,6 @@ def swiglu_mm(gu: torch.Tensor, n: int, w) -> torch.Tensor:
     rows are never written."""
     if isinstance(w, Fp8Weight) and w.tail is None and n <= FUSE_MAX and gu.stride(-1) == 1:
         return w.scaled(*swiglu_quantize(gu, n))
-    from .pointwise import swiglu
 
     return mm(swiglu(gu, n), w)
 

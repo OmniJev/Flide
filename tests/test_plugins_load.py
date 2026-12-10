@@ -1,5 +1,6 @@
 """Every installed plugin family and backbone loads: a broken one is only logged at serve time, and its models would
 then be read as plain chat models."""
+import importlib.util
 from importlib.metadata import entry_points
 
 import pytest
@@ -10,13 +11,27 @@ def test_every_plugin_loads(group):
     eps = list(entry_points(group=group))
     if not eps and group == "flide.formats":
         pytest.skip("flide is not installed with its plugins")
-    failed = []
+    failed, skipped = [], []
     for ep in eps:
         try:
             ep.load()
+        except ModuleNotFoundError as exc:
+            if exc.name == "triton" and group == "flide.backbones" and not _have("triton"):
+                skipped.append(ep.name)   # a CUDA backbone (a Mac runs the family through its own MLX code)
+            else:
+                failed.append(f"{ep.name} ({ep.value}): {type(exc).__name__}: {exc}")
         except Exception as exc:
             failed.append(f"{ep.name} ({ep.value}): {type(exc).__name__}: {exc}")
     assert not failed, failed
+    if skipped:
+        pytest.skip(f"no Triton here: backbones {', '.join(skipped)} not loaded")
+
+
+def _have(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def test_families_keep_the_base_attributes():

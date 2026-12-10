@@ -3,6 +3,8 @@ saved keys and values in (`KVArena`, `ArenaRows`). The session cache (runtime/se
 hookup (integrations/vllm_kv.py) share them."""
 from __future__ import annotations
 
+import math
+
 
 def _bytes(x) -> int:
     if hasattr(x, "arena_bytes"):
@@ -26,8 +28,6 @@ class KVArena:
 
     def __init__(self, layers: dict, nbytes: int, device, dtype, shares: dict):
         """`layers`: layer index -> (kind, key row shape, value row shape); `shares`: kind -> fraction of `nbytes`."""
-        import math
-
         import torch
 
         self.device = torch.device(device)

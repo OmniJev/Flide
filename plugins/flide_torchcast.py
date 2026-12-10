@@ -33,11 +33,14 @@ import string
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
-from flide.formats.next_token import TokenRows
+from flide.formats.next_token import NextToken, TokenRows
 from flide.formats.tokens import Pieces
 
 FORMAT = "StartLux-Decision-v1"
@@ -173,8 +176,6 @@ class Torchcast(Format):
         return bool(decision_config) and decision_config.get("format") == FORMAT
 
     def __init__(self, model_dir: str, tokenizer=None, max_length: int = 262144):
-        import transformers
-
         self.model_dir = model_dir
         self.config = json.loads((Path(model_dir) / "decision_config.json").read_text())
         self.noul_floor = noul_floor_of(self.config)
@@ -199,8 +200,6 @@ class Torchcast(Format):
     def image_processor(self):
         ip = getattr(self, "_image_processor", None)
         if ip is None:
-            import transformers
-
             try:
                 ip = transformers.AutoImageProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
@@ -333,10 +332,6 @@ class Torchcast(Format):
     def _media_plan(self, texts: list[str], refs: list, data: dict) -> Plan:
         """Prompts with images: each tokenized whole, every image token repeated once per merged patch, forked where
         the prompts part (the images sit in the evidence, before every question)."""
-        import torch
-
-        from flide.formats.next_token import NextToken
-
         ip = self.image_processor
         enc = ip(images=[NextToken._open(r) for r in refs], return_tensors="pt")
         counts = (enc["image_grid_thw"].prod(-1) // ip.merge_size ** 2).tolist()

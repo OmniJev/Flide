@@ -19,23 +19,30 @@ text` and a noul's `false: no`, `true: yes`, as they were trained.
 """
 from __future__ import annotations
 
+import bisect
 import io
 import json
+import logging
 import math
 import re
+import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers
 
-from flide import backbones
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.backbones.base import Backbone
 from flide.formats import register
-from flide.formats.base import FINAL, Format, Plan, Read
+from flide.formats.base import FINAL, Format, Plan, Read, media_bytes
+from flide.backbones.load import blank, build, load_into
+from flide.backbones.parallel import capturing
 
 QTYPES = {"choice": 0, "score": 1, "noul": 2}
 DELIM = {"state": "<|reserved_7|>", "q": "<|reserved_8|>", "opt": "<|reserved_9|>", "opt_end": "<|reserved_10|>",
@@ -183,12 +190,6 @@ def picture_rows(inputs: dict) -> int:
 def read_clip(ref: str) -> torch.Tensor:
     """A clip as the release's audio.waveform reads one: 16 kHz mono 16-bit samples over 32768 in float32 [1, N],
     cut to 30 s and padded with zeros to 0.5 s. The clip is a data URL or base64 string of a WAV file."""
-    import wave
-
-    import numpy as np
-
-    from flide.formats.base import media_bytes
-
     if not isinstance(ref, str):
         raise ValueError("audio: a data URL or base64 string of a WAV file")
     try:
@@ -278,8 +279,6 @@ class Vision(nn.Module):
 
 def slaney_filterbank(sr: int = SAMPLE_RATE, n_fft: int = 512, n_mels: int = 128):
     """librosa.filters.mel(sr, n_fft, n_mels, norm="slaney") in float32, computed as librosa computes it."""
-    import numpy as np
-
     f_sp, min_log_hz, logstep = 200.0 / 3, 1000.0, np.log(6.4) / 27.0
     min_log_mel = min_log_hz / f_sp
 
@@ -555,12 +554,6 @@ class D1OmniTrunk(Backbone):
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
              loader: str = "direct", merge_lora: bool = False, **options) -> "D1OmniTrunk":
-        import transformers
-
-        from flide.backbones.load import blank, build, load_into
-
-        from types import SimpleNamespace
-
         raw = json.loads((Path(model_dir) / "config.json").read_text())
         tc = dict(raw["text_config"])
         tc["rope_parameters"] = {"rope_type": "default", "rope_theta": tc.pop("rope_theta")}
@@ -710,8 +703,6 @@ class D1OmniTrunk(Backbone):
         g["taps"][T:L].fill_(L)
 
     def _capture(self, L: int) -> bool:
-        import logging
-
         if L in self._graphs:
             return True
         if L in self._failed:
@@ -722,7 +713,7 @@ class D1OmniTrunk(Backbone):
             self._body(L)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._bufs["pool"], capture_error_mode="thread_local"):
+            with capturing(graph, self._bufs["pool"], "thread_local"):
                 self._body(L)
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
@@ -739,8 +730,6 @@ class D1OmniTrunk(Backbone):
         """Every row's final-norm hidden state of the micro-batch from the graph of its rung, or None when it is
         longer than the ladder, holds more runs of one attention group than the rung's tiles (sequences shorter than
         `_groups` assumes), or the rung's graph would not capture."""
-        import bisect
-
         T = emb.shape[0]
         i = bisect.bisect_left(LADDER, T)
         if i == len(LADDER) or (b.attn_runs or 0) + (T < LADDER[i]) > self._groups(LADDER[i]) \
@@ -756,9 +745,6 @@ class D1OmniTrunk(Backbone):
         self._pad(T, L)
         self._graphs[L].replay()
         return g["out"][:T]
-
-
-backbones.register(D1OmniTrunk)
 
 
 # ---------------------------------------------------------------------------------------------------------- family
@@ -795,8 +781,6 @@ class D1Omni(Format):
     max_score_levels = 10
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 262144):
-        import transformers
-
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.PreTrainedTokenizerFast.from_pretrained(model_dir,
                                                                                          local_files_only=True)

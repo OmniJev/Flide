@@ -14,6 +14,7 @@ import pickle
 from pathlib import Path
 
 import torch
+from torch.multiprocessing.reductions import reduce_tensor
 
 log = logging.getLogger("flide.vllm_weights")
 FILE = "weights.pt"
@@ -34,8 +35,6 @@ def find_model():
 def export(model, path: Path) -> int:
     """Every parameter of `model` (tied ones under each name) by its CUDA IPC handle to `path`; returns the bytes the
     handles cover once."""
-    from torch.multiprocessing.reductions import reduce_tensor
-
     tensors, seen, nbytes = {}, set(), 0
     for name, p in model.named_parameters(remove_duplicate=False):
         t = p.data

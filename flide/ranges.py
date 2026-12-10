@@ -2,14 +2,14 @@
 brings (kernels.attention re-exports it beside the kernel that reads the ranges)."""
 from __future__ import annotations
 
+import numpy as np
+
 from . import settings
 
 
 def runs(ranges, by_row: bool = False) -> int:
     """Runs of consecutive rows of one group (see `kernels.attention.block_ranges`) in host key ranges: [4, T], or
     [T, 4] with `by_row`."""
-    import numpy as np
-
     r = np.asarray(ranges)
     if by_row:
         r = r.T

@@ -17,13 +17,16 @@ beside their weights (lora.attached).
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 
 from ... import lora, settings
 from ...kernels import attention as attn_kernel
 from ...kernels import moe as moe_kernel
 from ...kernels import pointwise as pw
-from ...kernels.fp8 import mm
+from ...kernels.fp8 import Fp8Weight, mm, mm as fp8_mm
 from ..base import norm_eps
+from ...kernels.invariant import mm as imm
+from ..quant import Slot, fp8
 
 
 def _geglu(a, b):
@@ -32,8 +35,6 @@ def _geglu(a, b):
 
 def _all_reduce(x: torch.Tensor) -> None:
     """The ranks' partial sums of a product added in place (tensor parallelism)."""
-    import torch.distributed as dist
-
     dist.all_reduce(x)
 
 
@@ -41,9 +42,6 @@ def rmm(x, w):
     """The products of the last layer at the read rows: the batch-invariant kernel, whose sums do not depend on the
     number of rows (a replay holds as many read rows as its length allows, so the count changes with the round).
     A quantized weight (float8, int8) runs its own product, as does int8 calibration's wrapper of a 16-bit weight."""
-    from ...kernels.fp8 import mm as fp8_mm
-    from ...kernels.invariant import mm as imm
-
     base = getattr(w, "base", w)
     if not isinstance(base, torch.Tensor):
         return fp8_mm(x, w)
@@ -74,8 +72,6 @@ def quantize_dense(weights: list[dict]) -> int:
     """Each layer's dense projections to float8 weights in place (backbones/quant.py), returning how many were
     converted. The per-layer input gate and projection stay in the model's dtype (the keys picked here), as do the
     embedding and the head."""
-    from ..quant import Slot, fp8
-
     return fp8([Slot((i, k), lambda w=w, k=k: w[k], lambda v, w=w, k=k: w.__setitem__(k, v))
                 for i, w in enumerate(weights) for k in DENSE_KEYS])
 
@@ -86,8 +82,6 @@ class FusedDecoder:
         modules' weights stay on the meta device); their merged weights are built from those copies. `reduce`: the
         weights are this rank's part under tensor parallelism (tp.py), so the output and down projections' partial sums
         are added across the ranks."""
-        from ...kernels.fp8 import Fp8Weight
-
         self.lm = lm
         self.cfg = lm.config
         self.ple = bool(self.cfg.hidden_size_per_layer_input)

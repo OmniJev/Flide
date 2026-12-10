@@ -17,6 +17,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import transformers
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -60,8 +62,6 @@ class InternDecision(Format):
     backbones = ("qwen3_5", "qwen3_5_text")
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None, max_length: int = 262144):
-        import transformers
-
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         if DECISION not in self.tokenizer.get_added_vocab():
@@ -90,8 +90,6 @@ class InternDecision(Format):
         """The checkpoint's processor with this family's tokenizer, as the release builds it (images only)."""
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import torch
+from transformers import Qwen3MoeForCausalLM, Qwen3MoeModel
 
 from ... import lora
 from ...kernels.fp8 import mm
@@ -23,8 +24,6 @@ class Qwen3Moe(Qwen3):
 
     @staticmethod
     def _architecture(config):
-        from transformers import Qwen3MoeForCausalLM, Qwen3MoeModel
-
         return Qwen3MoeModel if "Qwen3MoeModel" in (config.architectures or ()) else Qwen3MoeForCausalLM
 
     def _mlp_weights(self, mlp, tensor_parallel):

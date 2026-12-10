@@ -3,6 +3,8 @@ rotary embedding is the plain one on text (a token's three positions are the sam
 read."""
 from __future__ import annotations
 
+from transformers import AutoConfig, Qwen3MoeConfig
+
 from .moe import Qwen3Moe
 
 
@@ -12,8 +14,6 @@ class Qwen3OmniMoe(Qwen3Moe):
 
     @staticmethod
     def _config(model_dir: str):
-        from transformers import AutoConfig, Qwen3MoeConfig
-
         text = AutoConfig.from_pretrained(model_dir, local_files_only=True).thinker_config.text_config
         fields = {k: v for k, v in text.to_dict().items() if k not in ("model_type", "rope_parameters", "rope_scaling")}
         config = Qwen3MoeConfig(**fields, rope_parameters={"rope_type": "default",

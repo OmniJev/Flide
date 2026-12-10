@@ -26,6 +26,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+from PIL import Image, ImageOps
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -75,8 +80,6 @@ def resized(width: int, height: int) -> tuple[int, int]:
 
 def read_image(ref: Any):
     """(the image at the size the encoder takes, its placeholders): the release's checks, then its pixels."""
-    from PIL import Image, ImageOps
-
     if not isinstance(ref, str):
         raise ValueError("images: each image is a data URL or base64 string")
     try:
@@ -165,8 +168,6 @@ class Strands(Format):
     backbone_options = {"no_window": True}
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 262144):
-        import transformers
-
         self.model_dir = model_dir
         dc = json.loads((Path(model_dir) / "decision_config.json").read_text())
         self.codes = list(dc["codes"])
@@ -198,8 +199,6 @@ class Strands(Format):
     def processor(self):
         """The checkpoint's image processor (images only); the 12B's exists on torchvision alone."""
         if self._processor is None:
-            import transformers
-
             unified = json.loads((Path(self.model_dir) / "config.json").read_text()).get("model_type") == "gemma4_unified"
             cls = transformers.Gemma4UnifiedImageProcessor if unified else transformers.Gemma4ImageProcessorPil
             self._processor = cls.from_pretrained(self.model_dir, local_files_only=True)
@@ -226,8 +225,6 @@ class Strands(Format):
         return [*self._ids(body), self._close, *self._ids("\n"), self._open, *self._ids("model\n")]
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from safetensors.torch import load_file
-
         from flide import settings
 
         if settings.batch_invariant:
@@ -275,8 +272,6 @@ class Strands(Format):
     def probabilities(self, out, n: int) -> list[float]:
         """A branch's answer over its `n` codes: the readout in 16 bits, then in float32 the soft cap, the temperature and
         the softmax over the question's own codes."""
-        import torch
-
         h = torch.as_tensor(out[0][0], device=self.readout.device)
         z = (h.to(self.readout.dtype)[None] @ self.readout.T)[0].float()[:n]
         return torch.softmax(torch.tanh(z / self.softcap) * self.softcap / self.temperature, -1).tolist()

@@ -19,6 +19,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+import transformers
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -94,8 +96,6 @@ class Turion(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, max_len: int = 65536, order_avg_max: int = 2,
                  second_pass_max_questions: int = 1, repeat_max_questions: int = 1):
-        import transformers
-
         d = Path(model_dir)
         pcfg = {"repeat_max_chars": 0, "layout": "v1", "max_slots": 16,
                 **json.loads((d / "prompt_config.json").read_text())}

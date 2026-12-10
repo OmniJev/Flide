@@ -16,7 +16,10 @@ from __future__ import annotations
 import json
 import math
 import re
+from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+import transformers
 
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
@@ -209,8 +212,6 @@ class SearchJev(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None, style: str = "auto",
                  language: str = "bilingual", max_length: int = 2048, **_):
-        import transformers
-
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self._pieces = Pieces(self.tokenizer)
@@ -231,8 +232,6 @@ class SearchJev(Format):
         self.max_choice_options = len(self.labels)
 
     def _json(self, name: str) -> dict | None:
-        from pathlib import Path
-
         path = Path(self.model_dir) / name
         try:
             return json.loads(path.read_text()) if path.is_file() else None
@@ -241,8 +240,6 @@ class SearchJev(Format):
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        from pathlib import Path
-
         root = Path(model_dir)
         return (root / "label_space.json").is_file() and (root / "calibration.json").is_file()
 

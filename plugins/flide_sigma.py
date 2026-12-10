@@ -18,6 +18,8 @@ import string
 from pathlib import Path
 from typing import Any
 
+import transformers
+
 from flide.api.answers import make_choice, make_noul
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -98,8 +100,6 @@ class Sigma(Format):
     backbones = ("gemma4", "gemma4_text", "gemma4_unified")
 
     def __init__(self, model_dir: str, tokenizer=None, max_len: int = 131072, twice_max_tokens: int = TWICE_MAX_TOKENS):
-        import transformers
-
         merge = json.loads((Path(model_dir) / "merge.json").read_text())
         dc = merge.get("decision_config", {})
         if dc.get("bidirectional"):

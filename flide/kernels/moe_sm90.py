@@ -21,6 +21,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia.hopper import (fence_async_shared, mbarrier, tma, warpgroup_mma,
                                                               warpgroup_mma_wait)
+from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from . import gpu
 
@@ -193,8 +194,6 @@ def _down_kernel(a_desc, w_desc, C, WT, ROWS, BLK_E, USED, NT, N, KD, sc, n_pair
 
 
 def _desc(t: torch.Tensor, block):
-    from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
-
     return TensorDescriptor.from_tensor(t, block, gl.NVMMASharedLayout.get_default_for(block, gl.bfloat16))
 
 
@@ -238,5 +237,10 @@ def down(a: torch.Tensor, w: torch.Tensor, out: torch.Tensor, rows, blocks, used
                                        rows, blocks, used, triton.cdiv(N, bn), N, KD, out.stride(0), out.shape[0],
                                        STAGES=3 if bm == 128 else 4)
     return out
+
+
+from .gluon_names import with_old_names   # here at the end, so the kernels above keep their lines
+async_copy = with_old_names(async_copy)
+tma = with_old_names(tma)
 
 # SPDX-License-Identifier: Apache-2.0

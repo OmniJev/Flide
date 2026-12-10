@@ -19,6 +19,9 @@ import math
 from pathlib import Path
 from typing import Any
 
+import transformers
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -67,8 +70,6 @@ class Pplx(Format):
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None, max_length: int = 262144):
         """Reads decision_config.json (codes, temperature, max_pixels) and the tokenizer, whose marker must be one token;
         `temperature` overrides the checkpoint's, `max_length` caps a request's tokens."""
-        import transformers
-
         self.model_dir = model_dir
         cfg = json.loads((Path(model_dir) / "decision_config.json").read_text())
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
@@ -89,8 +90,6 @@ class Pplx(Format):
         """The checkpoint's processor with this family's tokenizer and the release's image bounds (images only)."""
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
@@ -116,8 +115,6 @@ class Pplx(Format):
 
     def load_heads(self, backbone) -> dict[str, Any]:
         """readout.safetensors, one row per code, as the head a question's marker is read through."""
-        from safetensors.torch import load_file
-
         rows = load_file(str(Path(self.model_dir) / "readout.safetensors"))["weight"]
         if rows.shape[0] != len(self.codes):
             raise ValueError(f"readout.safetensors: {rows.shape[0]} rows for {len(self.codes)} codes")

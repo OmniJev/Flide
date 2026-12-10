@@ -22,6 +22,10 @@ import os
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+from safetensors.torch import load_file
+
 from flide import settings
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
@@ -85,8 +89,6 @@ class Part:
         self.bias = t[f"{mlp}.bias"].float().to(device) if f"{mlp}.bias" in t else None
 
     def __call__(self, hidden):
-        import torch
-
         x = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], *self.norm, eps=1e-5)
         if settings.batch_invariant:
             from flide.kernels.invariant import mm
@@ -105,8 +107,6 @@ class Both:
         self.option, self.query = option, query
 
     def __call__(self, hidden):
-        import torch
-
         return torch.cat([self.option(hidden), self.query(hidden)], dim=-1)
 
 
@@ -117,8 +117,6 @@ class Decision2(Format):
     max_score_levels = 10
 
     def __init__(self, model_dir: str, tokenizer=None):
-        import transformers
-
         self.model_dir = model_dir
         d = Path(model_dir)
         self.spec = json.loads((d / "decision_config.json").read_text())
@@ -169,8 +167,6 @@ class Decision2(Format):
         return str(out)
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from safetensors.torch import load_file
-
         t = load_file(str(Path(self.model_dir) / HEAD))
         self._scalar = t["scalar.weight"].float().reshape(-1)
         return {READ: Both(Part(t, "candidate", "key", backbone.device), Part(t, "query", "query", backbone.device))}
@@ -230,8 +226,6 @@ class Decision2(Format):
 
     def logits(self, rows, kind: str) -> list[float]:
         """A question's option logits from its rows: an option's, then the question's own last."""
-        import torch
-
         x = torch.tensor(rows, dtype=torch.float32)
         k, q = x[:-1, : 2 * self.dim], x[-1, 2 * self.dim:]
         z = (k[:, : self.dim] * q[: self.dim]).sum(-1) / math.sqrt(self.dim)

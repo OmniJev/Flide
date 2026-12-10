@@ -13,6 +13,9 @@ import math
 from pathlib import Path
 from typing import Any
 
+import transformers
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneResponse, Usage
 from flide.formats import register
@@ -43,8 +46,6 @@ class OpenJev(Format):
     aliases = ("jev-latest",)
 
     def __init__(self, model_dir: str, tokenizer=None, max_length: int | None = None):
-        import transformers
-
         self.model_dir = model_dir
         self.config = json.loads((Path(model_dir) / "decision_config.json").read_text())
         self.temperature = float(self.config["temperature"])
@@ -54,8 +55,6 @@ class OpenJev(Format):
         self._wrap = None
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from safetensors.torch import load_file
-
         t = load_file(str(Path(self.model_dir) / "head.safetensors"), device=str(backbone.device))
         return {"score": ScalarHead(t["weight"], t["bias"])}
 
@@ -184,4 +183,4 @@ class OpenJev(Format):
             meta["scores"] = scores
         return SystemOneResponse(model="", answers=answers, usage=usage), meta
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

@@ -32,6 +32,10 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+from safetensors import safe_open
+
 from flide import lora
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneRequest, SystemOneResponse, Usage
@@ -124,7 +128,6 @@ class AutoTrust(Format):
             if link.is_symlink() or link.exists():
                 link.unlink()
             if name == lora.WEIGHTS and copies:
-                from safetensors import safe_open
                 from safetensors.torch import save_file
 
                 with safe_open(str(peft / name), framework="pt") as h:
@@ -144,8 +147,6 @@ class AutoTrust(Format):
         text = cfg.get("text_config") or cfg
         if not text.get("attention_k_eq_v"):
             return set()
-        import torch
-        from safetensors import safe_open
 
         full = {i for i, t in enumerate(text.get("layer_types") or []) if t == "full_attention"}
         copies = set()
@@ -163,8 +164,6 @@ class AutoTrust(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, strategy: str | None = None, calibration: str | None = None,
                  max_branch_tokens: int | None = None, max_request_tokens: int | None = None):
-        import transformers
-
         d = Path(model_dir)
         self.model_dir = model_dir
         self.head = json.loads((d / ADAPTER / HEAD).read_text())

@@ -6,8 +6,9 @@ from __future__ import annotations
 import torch
 
 from ... import settings
-from ...kernels import pointwise as pw
+from ...kernels import attention as attn_kernel, pointwise as pw
 from ..base import norm_eps
+from ...kernels.fp8 import mm, swiglu_mm
 
 
 def merge(linears) -> torch.Tensor:
@@ -53,8 +54,6 @@ swiglu = pw.swiglu   # the very function, so the float8 experts know it and scal
 
 def ffn(w: dict, x):
     """A layer's feed-forward on rows x: its dense MLP, or its mixture of experts (kernels/moe.py)."""
-    from ...kernels.fp8 import mm, swiglu_mm
-
     if "experts" in w:
         from ...kernels.moe import moe
 
@@ -91,8 +90,6 @@ def split_rows(w, n: int):
 def last_qkv(m, w, x, rows, cos, sin):
     """Merged attention projection of the last layer: q and gate [n, heads, hd] of `rows` (q normed and rotated),
     k (normed, rotated) and v [T, kv heads, hd] of every row."""
-    from ...kernels.fp8 import mm
-
     hd = m.head_dim
     nh, nkv = w["heads"]
     split = w.get("split")
@@ -111,8 +108,6 @@ def last_qkv(m, w, x, rows, cos, sin):
 def rows_ranges(r, rows, cfg: dict, exact: bool = True):
     """Tile table of the queries at `rows` from every query's key ranges r [4, T]; with `exact` also their ranges
     [4, n] for the kernel's masking (else None: it masks by metadata)."""
-    from ...kernels import attention as attn_kernel
-
     rr = r.index_select(1, rows)
     R = attn_kernel.block_ranges(rr[0], rr[1], rr[2], rr[3], cfg["BLOCK_M"], cfg["BLOCK_N"], exact=exact,
                                  groups=rows.shape[0])

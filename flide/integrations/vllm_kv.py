@@ -25,6 +25,10 @@ import threading
 from collections import OrderedDict, deque
 from pathlib import Path
 
+import torch
+
+from ..states import Entry
+
 ENV = "FLIDE_VLLM_KV"
 KEEP_LENT = 4096   # tokens of lent requests kept for questions asked again, newest first
 
@@ -68,8 +72,6 @@ class VllmKV:
     """The KV cache of a vLLM process on this GPU, by its connector's directory (`kv.pt`, `refs/`, `done/`)."""
 
     def __init__(self, dir: str | Path, views: dict | None = None, block_size: int | None = None):
-        import torch
-
         self.dir = Path(dir)
         (self.dir / "lent").mkdir(exist_ok=True)
         if views is None:
@@ -109,8 +111,6 @@ class VllmKV:
         """Per layer index, (K, V) of the request's `tokens`, each [tokens, key heads, head dim]: one gather per layer out
         of the blocks (each token's block and slot), K and V the two halves of it (views; `lend` writes them into the
         session cache's rows)."""
-        import torch
-
         n = len(ref["tokens"])
         if not n or not self.views:
             return {}
@@ -136,8 +136,6 @@ class VllmKV:
         """vLLM may free the request's blocks (at its next step); its record moves to lent/, the newest kept. On a GPU
         the copies out of the blocks queued on this thread's stream are marked by an event, and a thread of this source
         waits for it and then writes the files, so the request goes on without waiting for either."""
-        import torch
-
         view = next(iter(self.views.values()), None)
         if view is None or not view.is_cuda:
             return self._give_back(ref)
@@ -190,8 +188,6 @@ def lend(engine, src: VllmKV, ref: str) -> list[int]:
     """The request `ref`'s keys and values as an entry of `engine`'s session cache (its rows in the cache's store when
     it has one), and its blocks given back to vLLM; nothing to do for a ref already lent. Returns the conversation's
     tokens, the last sampled one included."""
-    from ..states import Entry
-
     sessions = getattr(engine, "sessions", None)
     r = src.ref(ref)
     if sessions is None:

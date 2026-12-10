@@ -17,11 +17,14 @@ import string
 from pathlib import Path
 from typing import Any
 
+import transformers
+
 from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
 from .base import Format, Plan, Read
 from .registry import register
 from .schema import SystemOneRequest, SystemOneResponse, Usage
+from .next_token import TokenRows
 
 HEADS = ("head.safetensors", "readout.safetensors")
 DEFAULT_LABELS = {"noul": ["Yes", "No"], "choice": list(string.ascii_uppercase), "score": list(string.ascii_uppercase)}
@@ -45,8 +48,6 @@ class Decision(Format):
         return (d / "decision.json").is_file() and not any((d / f).is_file() for f in HEADS)
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 65536):
-        import transformers
-
         DecisionConfig, label_token_ids, _ = _api()
         self.model_dir = model_dir
         self.config = DecisionConfig.from_pretrained(model_dir)
@@ -64,8 +65,6 @@ class Decision(Format):
         self.max_score_levels = len(self.labels["score"])
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from .next_token import TokenRows
-
         weight, bias = backbone.output_head()
         return {"labels": TokenRows(weight, self.row_ids, bias, softcap=getattr(backbone, "logit_softcap", None))}
 

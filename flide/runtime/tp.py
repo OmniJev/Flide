@@ -17,11 +17,17 @@ import logging
 import socket
 import threading
 import traceback
+from importlib import metadata
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
-from .. import settings
+from .. import backbones, settings
 from ..backbones.parallel import RowParallel, capture_mode, split, world  # noqa: F401
+from ..kernels import launcher
+from . import kcache
+from ..backbones.pack import pack
 
 log = logging.getLogger("flide.tp")
 GROUP = "flide.tp"   # entry points: a device type's tensor-parallel launcher, from its backbone plugin
@@ -105,28 +111,21 @@ def _free_port() -> int:
 
 
 def _init(rank: int, size: int, port: int, device: torch.device) -> None:
-    import torch.distributed as dist
-
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=size,
                             device_id=device)
 
 
 def _worker(rank, size, port, model_type, model_dir, device, dtype, options, batch_invariant, conn):
-    from .. import backbones
-    from ..kernels import launcher
-    from .kcache import seed, tune
-    from ..backbones.pack import pack
-
     settings.batch_invariant = batch_invariant
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s tp{rank} %(name)s %(message)s")
     launcher.install()
-    seed()
+    kcache.seed()
     try:
         device = torch.device(device)
         _init(rank, size, port, device)
         bb = backbones.get(model_type).load(model_dir, device=str(device), dtype=dtype, tp=(rank, size), **options)
-        tune()
+        kcache.tune()
         conn.send("ready")
     except Exception:
         conn.send(("error", traceback.format_exc()))
@@ -156,9 +155,7 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
 def plugin_launcher(kind: str):
     """The tensor-parallel launcher a package registers for a device type other than CUDA: the entry point of `GROUP`
     named after the type, called as `launch` is."""
-    from importlib.metadata import entry_points
-
-    for ep in entry_points(group=GROUP):
+    for ep in metadata.entry_points(group=GROUP):
         if ep.name == kind:
             return ep.load()
     raise ValueError(f"tensor parallel on {kind}: no package registers a {GROUP} entry point named {kind!r}")
@@ -167,10 +164,6 @@ def plugin_launcher(kind: str):
 def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
     """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard. On
     another accelerator, the launcher its plugin registers (`plugin_launcher`)."""
-    import torch.multiprocessing as mp
-
-    from .. import backbones
-
     dev0 = torch.device(device)
     if dev0.type != "cuda":
         return plugin_launcher(dev0.type)(model_type, model_dir, device, dtype, size, options)

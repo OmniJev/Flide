@@ -22,6 +22,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
 
+from PIL import Image
+
 from flide import settings
 from flide.formats.base import media_bytes
 
@@ -79,8 +81,6 @@ def check_items(media: Any) -> list[dict]:
 
 
 def _decode(raw: bytes):
-    from PIL import Image
-
     try:
         with Image.open(io.BytesIO(raw)) as im:
             return im.convert("RGB")

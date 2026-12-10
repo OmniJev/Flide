@@ -24,6 +24,10 @@ import math
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -93,8 +97,6 @@ class Karpo(Format):
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 262144):
         """Reads decision_config.json (codes, token ids, temperatures), checks each code is one token, and splits the
         chat template around the user turn's body into the token pieces every request reuses."""
-        import transformers
-
         self.model_dir = model_dir
         dc = json.loads((Path(model_dir) / "decision_config.json").read_text())
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True,
@@ -139,8 +141,6 @@ class Karpo(Format):
 
     def load_heads(self, backbone) -> dict[str, Any]:
         """readout.safetensors in float32 and the backbone's soft cap; the read row passes through as it is."""
-        from safetensors.torch import load_file
-
         from flide import settings
 
         if settings.batch_invariant:
@@ -192,8 +192,6 @@ class Karpo(Format):
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
         """The readout on each question's hidden state, soft-capped; a softmax over its codes at its type's
         temperature."""
-        import torch
-
         h = torch.stack([out[0][0] for out in outputs]).float()
         z = h @ self.readout.T
         if self.cap:

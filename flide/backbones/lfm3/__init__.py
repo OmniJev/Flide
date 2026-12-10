@@ -11,6 +11,9 @@ load into model.py's plain modules, and the config is read from config.json. The
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import torch
 
 from ... import lora
@@ -19,6 +22,11 @@ from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
 from ..base import Backbone
 from ..gemma4 import _Meta, window_ranges
+from ..load import blank, build, load_into
+from .model import Lfm3ForCausalLM, text_config
+from .. import quant
+from .fused import FusedDecoder
+from ..lfm2.fused import conv_prev
 
 
 class Lfm3(Backbone):
@@ -32,12 +40,6 @@ class Lfm3(Backbone):
         """The language model, and an lfm3_vl checkpoint's vision tower and projector (vision.py) and an lfm3_omni
         one's audio encoder and projector (audio.py) unless `vision` is False. `loader` "direct" reads the safetensors
         straight onto the device (flide.backbones.load), "none" reads no weights (zeros)."""
-        import json
-        from pathlib import Path
-
-        from ..load import blank, build, load_into
-        from .model import Lfm3ForCausalLM, text_config
-
         raw = json.loads((Path(model_dir) / "config.json").read_text())
         if vision is None:
             vision = "vision_config" in raw
@@ -73,8 +75,6 @@ class Lfm3(Backbone):
                  **_):
         """`quantize` "fp8": the decoder's products to float8 once read (backbones/quant.py); "int8": kept in 16 bits
         until the engine's `calibrate_int8` takes them to int8 smoothed by its calibration requests."""
-        from .. import quant
-
         if tp is not None and tp[1] > 1:
             raise NotImplementedError("lfm3: tensor parallel is not supported yet")
         self.model = model
@@ -103,8 +103,6 @@ class Lfm3(Backbone):
         the last rows, stays in 16 bits: one row a head, which also leaves the rest a multiple of 16 rows as float8
         products need) and output projection, a convolution layer's input and output projections (the vision tower
         stays in 16 bits)."""
-        from .. import quant
-
         mods = []
         for layer in self.lm.layers:
             ff = layer.feed_forward
@@ -123,13 +121,9 @@ class Lfm3(Backbone):
         return slots
 
     def quantize_fp8(self) -> int:
-        from .. import quant
-
         return quant.fp8(self._slots())
 
     def calibrate_int8(self, run, alpha: float = 0.75) -> int:
-        from .. import quant
-
         return quant.calibrate_int8(self._slots(), run, alpha)
 
     def vision_positions(self, ids, vision):
@@ -158,8 +152,6 @@ class Lfm3(Backbone):
         return h.masked_scatter(mask[:, None], feats.to(h.dtype))
 
     def decoder(self):
-        from .fused import FusedDecoder
-
         if self._fused is None or self._fused.dtype != self.lm.layers[0].feed_forward.w1.weight.dtype:
             self._fused = FusedDecoder(self.lm)
         return self._fused
@@ -180,8 +172,6 @@ class Lfm3(Backbone):
 
     @torch.inference_mode()
     def forward(self, b: PackedBatch, pad_to: int | None = None) -> dict:
-        from ..lfm2.fused import conv_prev
-
         if b.ctx is not None or b.resumes or b.marks:
             raise NotImplementedError("lfm3: the session cache is not supported yet")
         if any(j.blocks or j.prefix_two_way for j in b.jobs):

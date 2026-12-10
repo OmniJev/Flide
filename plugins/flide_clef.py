@@ -22,6 +22,12 @@ import math
 from pathlib import Path
 from typing import Any
 
+import torch
+import torch.nn.functional as F
+import transformers
+from safetensors.torch import load_file
+from torch import nn
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -60,9 +66,6 @@ def options(q) -> list[tuple[str, Any]]:
 
 
 def _head_module(cfg: dict):
-    import torch
-    from torch import nn
-
     class EvidenceRoutingLayer(nn.Module):
         def __init__(self, width, heads, feedforward):
             super().__init__()
@@ -127,8 +130,6 @@ class Clef(Format):
     max_score_levels = 256
 
     def __init__(self, model_dir: str, tokenizer=None, max_length: int | None = None):
-        import transformers
-
         self.model_dir = model_dir
         self.config = json.loads((Path(model_dir) / CONFIG).read_text())
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
@@ -149,8 +150,6 @@ class Clef(Format):
         """The checkpoint's processor with this family's tokenizer (images only)."""
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
@@ -162,8 +161,6 @@ class Clef(Format):
         return p
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from safetensors.torch import load_file
-
         head = _head_module(self.config)
         head.load_state_dict(load_file(str(Path(self.model_dir) / WEIGHTS)), strict=True)
         self.head = head.to(device=backbone.device, dtype=backbone.dtype).eval().requires_grad_(False)
@@ -217,7 +214,6 @@ class Clef(Format):
         if refs:
             from flide.formats.next_token import NextToken
 
-            import torch
 
             p = self.processor
             out = p(text=[IMAGE * len(refs) + "\n"], images=[NextToken._open(r) for r in refs], return_tensors="pt")
@@ -241,9 +237,6 @@ class Clef(Format):
 
     def logits(self, normed, data) -> list:
         """Every question's option logits (float32, on the device), as JointSchemaHead.forward gives them."""
-        import torch
-        import torch.nn.functional as F
-
         h, dev, dt = self.head, normed.device, normed.dtype
         fields = data["fields"]
         spans = [s for _, _, q, opts, _ in fields for s in [q, *opts]]
@@ -303,8 +296,6 @@ class Clef(Format):
         return list(torch.split(z.float(), counts))
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
-        import torch
-
         with torch.inference_mode():
             zs = self.logits(outputs[0][0], plan.data)
             probs = [p.tolist() for p in torch.split(torch.cat([z.softmax(-1) for z in zs]).cpu(),

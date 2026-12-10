@@ -11,15 +11,15 @@ import json
 import shutil
 from pathlib import Path
 
+import torch
+from huggingface_hub import snapshot_download
+from safetensors import safe_open
+from safetensors.torch import save_file
+
 FORMAT_ID = "open-jev-candidate-v1"
 
 
 def prepare(repo: str, out: str, revision: str | None = None) -> Path:
-    import torch
-    from huggingface_hub import snapshot_download
-    from safetensors import safe_open
-    from safetensors.torch import save_file
-
     src = Path(repo) if Path(repo).is_dir() else Path(snapshot_download(repo, revision=revision))
     ck = src / "package" / "checkpoint" if (src / "package" / "checkpoint").is_dir() else src
     model = json.loads((ck / "model.json").read_text())
@@ -91,4 +91,4 @@ def main():
 if __name__ == "__main__":
     main()
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

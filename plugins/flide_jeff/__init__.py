@@ -26,6 +26,10 @@ import math
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -65,16 +69,12 @@ class _Head:
     """The decision head on the backbone's device, float32: logits [rows, 16] from final-norm hidden rows."""
 
     def __init__(self, tensors: dict, softcap: float | None, device):
-        import torch
-
         t = {k: v.to(device=device, dtype=torch.float32) for k, v in tensors.items() if not k.startswith("abstain_net.")}
         self.w0, self.a, self.b, self.mu, self.sigma = (t["base_rows"], t["delta.weight"], t["delta.bias"], t["mu"],
                                                         t["sigma"])
         self.softcap = float(softcap) if softcap else None
 
     def __call__(self, h):
-        import torch
-
         h = h.to(torch.bfloat16).float()   # bfloat16 h, as the release evaluates (jeff.model.Decider.first)
         z = h @ self.w0.T
         if self.softcap is not None:
@@ -89,8 +89,6 @@ class Jeff(Format):
     max_score_levels = prompting.MAX_WIDE
 
     def __init__(self, model_dir: str, tokenizer=None, long_input: str = "filter", commit="on"):
-        import transformers
-
         d = Path(model_dir)
         self.model_dir = model_dir
         self.config = json.loads((d / "jeff_config.json").read_text())
@@ -122,8 +120,6 @@ class Jeff(Format):
                                                "serving_rule.json"))
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from safetensors.torch import load_file
-
         tensors = load_file(str(Path(self.model_dir) / "head.safetensors"))
         return {HEAD: _Head(tensors, self.head_config.get("softcap"), backbone.device)}
 

@@ -4,20 +4,18 @@ from __future__ import annotations
 import argparse
 import logging
 
+from . import formats, verify
+from .api import serve
+from .runtime import kernels_cli, offline
+
 
 def _formats(args) -> None:
-    from . import formats
-
     for name in formats.names():
         cls = formats.get(name)
         print(f"{name}\t{cls.__module__}\tbackbones: {', '.join(cls.backbones) or 'any'}")
 
 
 def main(argv=None) -> None:
-    from . import verify
-    from .api import serve
-    from .runtime import kernels_cli, offline
-
     p = argparse.ArgumentParser(prog="flide")
     sub = p.add_subparsers(dest="command", required=True)
     offline.add_parser(sub)

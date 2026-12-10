@@ -1,6 +1,7 @@
 """Every test of this directory, each in its own process: a module of test functions (it imports pytest, or it has no
 `__main__` block) under pytest, a script as a script. A test
-that cannot run here (a GPU test on a machine without one) prints a line starting SKIP and exits 0. With --coverage,
+that cannot run here (a GPU test on a machine without one) prints a line starting SKIP and exits 0; a check that needs
+arguments (a model, rows: one run by hand on a GPU) is skipped too. With --coverage,
 the line coverage of flide and its plugins over all of them, combined (needs the coverage package).
 
     python tests/run.py [--coverage] [--only PATTERN] [--timeout 1800] [--json OUT]
@@ -64,12 +65,16 @@ def main():
         try:
             p = subprocess.run(command(t, rcfile), cwd=HERE.parent, env=env, capture_output=True, text=True,
                                timeout=a.timeout)
-            out, rc = (p.stdout + p.stderr).strip(), p.returncode
+            out, rc, said = (p.stdout + p.stderr).strip(), p.returncode, p.stdout.strip()
         except subprocess.TimeoutExpired:
-            out, rc = f"timed out after {a.timeout} s", -1
+            out, rc, said = f"timed out after {a.timeout} s", -1, ""
         last = out.splitlines()[-1] if out else ""
+        if said.splitlines() and said.splitlines()[-1].startswith("SKIP"):   # what follows on stderr (Triton 3.9's
+            last = said.splitlines()[-1]                                     # nanobind notes at exit) is not the test's
         if rc == 5 and last.split(" in ")[0].endswith("skipped"):   # pytest: the module skipped itself at collection
             rc, last = 0, f"SKIP: {last}"
+        if rc == 2 and "the following arguments are required" in last:   # a check run by hand on a GPU with a model
+            rc, last = 0, f"SKIP: needs {last.split('required: ')[-1]}"
         status = "FAIL" if rc else "SKIP" if last.startswith("SKIP") else "PASS"
         results.append({"test": t.name, "status": status, "seconds": round(time.perf_counter() - t0, 1), "last": last})
         print(f"{status} {t.name} ({results[-1]['seconds']} s): {last[:160]}", flush=True)

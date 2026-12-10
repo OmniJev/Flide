@@ -15,7 +15,6 @@ from pathlib import Path
 
 import torch
 
-from flide import backbones
 from flide.backbones.qwen35 import Qwen35
 
 from .encoder import Audio
@@ -99,8 +98,5 @@ class QwenAudioJevTrunk(Qwen35):
                 done[id(v)] = self.audio.encode(v["speech"])
             out.append(done[id(v)])
         return torch.cat(out)
-
-
-backbones.register(QwenAudioJevTrunk)
 
 # SPDX-License-Identifier: Apache-2.0 AND MIT

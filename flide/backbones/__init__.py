@@ -6,6 +6,7 @@ Built in: qwen2, qwen3 and qwen3_5 (dense and MoE), qwen4 (dense and MoE), gemma
 """
 from __future__ import annotations
 
+import importlib
 import logging
 from importlib.metadata import entry_points
 
@@ -39,30 +40,43 @@ def register(cls: type[Backbone]) -> type[Backbone]:
 
 
 def _import(value: str):
-    import importlib
-
     mod, _, attr = value.partition(":")
     return getattr(importlib.import_module(mod), attr)
 
 
+def _load_one(ep) -> None:
+    try:
+        register(ep.load())
+    except Exception as exc:
+        log.warning("backbone plugin %s (%s) failed to load: %s: %s", ep.name, ep.value, type(exc).__name__, exc)
+
+
 def _load() -> None:
+    """Every plugin, once: for a model type no plugin names its entry point after."""
     global _loaded
     if _loaded:
         return
     _loaded = True
     for ep in entry_points(group=GROUP):
-        try:
-            register(ep.load())
-        except Exception as exc:
-            log.warning("backbone plugin %s (%s) failed to load: %s: %s", ep.name, ep.value, type(exc).__name__, exc)
+        _load_one(ep)
 
 
 def get(model_type: str) -> type[Backbone]:
-    _load()
+    """The backbone of `model_type`: the plugin whose entry point bears that name, loaded alone (a plugin names its
+    entry point after the model type it serves, so looking up one loads no other), else the built-in one, else any
+    plugin's."""
+    if model_type in _BACKBONES:
+        return _BACKBONES[model_type]
+    for ep in entry_points(group=GROUP):
+        if ep.name == model_type:
+            _load_one(ep)
     if model_type in _BACKBONES:
         return _BACKBONES[model_type]
     if model_type in _BUILTIN:
         return register(_import(_BUILTIN[model_type]))
+    _load()
+    if model_type in _BACKBONES:
+        return _BACKBONES[model_type]
     known = sorted(set(_BACKBONES) | set(_BUILTIN))
     raise ValueError(f"no backbone for model_type {model_type!r}; known: {', '.join(known)}")
 

@@ -18,6 +18,8 @@ import math
 import string
 from typing import Any, Sequence
 
+import transformers
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -160,8 +162,6 @@ class ThisThat(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None,
                  max_state_tokens: int = DEFAULT_MAX_STATE_TOKENS, layout: str = "state_first", **_):
-        import transformers
-
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self.labels, self.label_ids = label_table(self.tokenizer)
@@ -227,4 +227,4 @@ class ThisThat(Format):
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "thisthat",
                                                                           "tokens": plan.tokens}
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

@@ -31,6 +31,11 @@ import string
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import torch
+import transformers
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -90,8 +95,6 @@ def _seed(state_text: str, key: str, keys: list[str]) -> int:
 
 def _base_order(k: int, seed: int) -> list[int]:
     """A choice's order: the first permutation of a generator seeded by the question that is not the identity."""
-    import numpy as np
-
     if k < 2:
         return list(range(k))
     rng = np.random.default_rng(seed)
@@ -104,8 +107,6 @@ def _base_order(k: int, seed: int) -> list[int]:
 def _reletterings(k: int) -> list[list[int]]:
     """The three further letterings of a choice: fixed-seed permutations up to 4 options (repeats kept), cyclic shifts
     by round(j K / 4) from 5 options."""
-    import numpy as np
-
     if k <= 4:
         return [[int(x) for x in np.random.default_rng(SEED + 1000 * j + k).permutation(k)] for j in range(1, K_AVG)]
     used = []
@@ -136,8 +137,6 @@ def _noul_definitions(crit: Any) -> dict | None:
 
 
 def _combine(prob_lists, t: float):
-    import numpy as np
-
     p = np.asarray(prob_lists, dtype=np.float64).mean(0)
     q = np.where(p > 0, np.power(np.maximum(p, 1e-300), 1.0 / t), 0.0)
     return q / q.sum()
@@ -157,9 +156,6 @@ def _norm(d: dict) -> dict:
 # ---- the head (vbll_core's lloc_hperp, l01_extract, l01_probs and l01_ovr, float64 on the CPU)
 
 def _gauss_hermite():
-    import numpy as np
-    import torch
-
     x, w = np.polynomial.hermite.hermgauss(16)
     return torch.from_numpy(x * math.sqrt(2.0)).double(), torch.from_numpy(w / math.sqrt(math.pi)).double()
 
@@ -172,8 +168,6 @@ def _hperp(h, ve):
 def _extract(h, ell, ks, kinds, st, c):
     """l01_extract; the letter rows' term only when alpha weighs it and the residual norm only when sig does (both are
     multiplied by zero otherwise), the noul terms for the noul rows."""
-    import torch
-
     K = ell.shape[1]
     mask = torch.arange(K)[None] < ks[:, None]
     m = mask.double()
@@ -199,8 +193,6 @@ def _extract(h, ell, ks, kinds, st, c):
 
 
 def _ovr(mu_scaled, sigma, m, gz, gw):
-    import torch
-
     z = mu_scaled.masked_fill(~m, -1e9)
     lse = torch.logsumexp(z, dim=-1, keepdim=True)
     p0 = torch.softmax(z, dim=-1).masked_fill(~m, 0.0)
@@ -214,8 +206,6 @@ def _ovr(mu_scaled, sigma, m, gz, gw):
 
 def _probs(d, st, t, c, gh):
     """l01_probs: [n, K] float64 (the score-interval step never runs: score questions are refused)."""
-    import torch
-
     m, kinds = d["mask"], d["kinds"]
     mu = (d["ell_c"] + c["alpha"] * d["dz_c"]).clone()
     is_noul = kinds == KIND["noul"]
@@ -248,8 +238,6 @@ class _Letters:
         self.rows = rows
 
     def __call__(self, hidden):
-        import torch
-
         return torch.cat([self.rows(hidden), hidden.float()], -1)
 
 
@@ -260,10 +248,6 @@ class Liquamen(Format):
     backbone_options = {"vision": False}
 
     def __init__(self, model_dir: str, tokenizer=None):
-        import torch
-        import transformers
-        from safetensors.torch import load_file
-
         self.model_dir = model_dir
         root = Path(model_dir)
         meta = json.loads((root / HEAD_META).read_text())
@@ -416,9 +400,6 @@ class Liquamen(Format):
 
     def _read(self, plan: Plan, outputs) -> list[list[float]]:
         """Every unit's probabilities over its options, in their order."""
-        import numpy as np
-        import torch
-
         d = plan.data
         y = torch.stack([out[0][0] for out in outputs]).double().cpu()
         ell, h = y[:, :MAX_K], y[:, MAX_K:]
@@ -448,9 +429,6 @@ class Liquamen(Format):
     def _noul_averaged(self, h, ell, rs) -> list[float]:
         """The release's V4: the native probabilities of both orders averaged at T_NOUL, plus the head's log-odds
         correction (shift and variance on, against both off) on the base prompt's state and the averaged logits."""
-        import numpy as np
-        import torch
-
         (b, order, _, _), nats = rs[0], [r[3] for r in rs]
         p_len = _combine(nats, T_NOUL)
         avg = np.asarray(nats, dtype=np.float64).mean(0)

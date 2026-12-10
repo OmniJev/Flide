@@ -27,8 +27,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (KVConnectorBase_V1, KVConnectorMetadata,
-                                                               KVConnectorRole)
+from torch.multiprocessing.reductions import reduce_tensor
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorMetadata, KVConnectorRole
 
 log = logging.getLogger("flide.vllm_connector")
 
@@ -92,8 +92,6 @@ class FlideConnector(KVConnectorBase_V1):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Exports the memory under every layer's cache by CUDA IPC, with each layer's view of it, to kv.pt."""
-        from torch.multiprocessing.reductions import reduce_tensor
-
         first = next(iter(kv_caches.values()))
         storage = first.untyped_storage()
         base = torch.empty(0, dtype=torch.uint8, device=first.device).set_(storage)
