@@ -54,7 +54,7 @@ def rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, norm=None, k_n
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["C"], do_not_specialize_on_alignment=["DST"])   # both follow the context length
 def _cached_kv(K, V, ARENA_K, ARENA_V, CK, CV, SRC, DST, C, WIDTH, sk, sv,
                ROWS: tl.constexpr, COLS: tl.constexpr):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)

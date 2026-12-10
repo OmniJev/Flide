@@ -21,7 +21,7 @@ _sms = None
 _local = threading.local()   # Triton keeps its allocator per thread; the server runs rounds on other threads
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])   # the rows follow the round
 def _mm_kernel(X, W, Y, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                GROUP: tl.constexpr, IEEE: tl.constexpr):
     pid = tl.program_id(0)
@@ -48,7 +48,7 @@ def _mm_kernel(X, W, Y, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constex
     tl.store(Y + rm[:, None] * sym + rn[None, :], acc.to(Y.dtype.element_ty), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])   # the rows follow the round
 def _mm_tma_kernel(X, W, Y, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                    GROUP: tl.constexpr, NUM_SMS: tl.constexpr):
     x_desc = tl.make_tensor_descriptor(X, shape=[M, K], strides=[sxm, 1], block_shape=[BM, BK])

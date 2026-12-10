@@ -20,6 +20,8 @@ A query that sees no key (padding outside every range) gets zeros.
 """
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -99,7 +101,7 @@ def _attend_source(acc, m_i, l_i, q, qj, qb, qp, qx, qlo, qhi, K, V, KJ, KB, KP,
     return acc, m_i, l_i
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["Tq", "sqr_c"])   # the round's length (qranges' row stride too) follows the round
 def _attention_fwd(Q, K1, V1, K2, V2, O, QJ, QB, QP, QX, K1J, K1B, K1P, K1X, K2J, K2B, K2P, K2X, R, QR, sqr_t, sqr_c,
                    scale_log2, Tq, window,
                    sq_t, sq_h, sk1_t, sk1_h, sv1_t, sv1_h, sk2_t, sk2_h, sv2_t, sv2_h, so_t, so_h,
@@ -412,6 +414,14 @@ def _groups_ref(lo1, hi1, lo2, hi2):
 from ..ranges import runs  # noqa: E402,F401  (host side, Triton-free; the backbones read it here)
 
 
+# Triton 3.9 for ROCm miscompiles the image-block kernel at a padded head dim (MI210, 72 in 128 dims): a tile that reads
+# whole key blocks of its first source and then partly seen ones faults. Those calls read every key block masked, the
+# same bits (the unmasked run is the masked loop's arithmetic on keys all seen). It also gets image blocks with a
+# sliding window wrong at head dims past 256 in 16 bits when the key metadata masks the partly seen blocks (no
+# qranges), so those calls stop.
+_AMD_NO_RUNS = gpu.AMD and tuple(int(x) for x in triton.__version__.split(".")[:2]) >= (3, 9)
+
+
 def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,
               cfg: dict | None = None, out=None, qranges=None):
     """q [Tq, H, D]; k*, v* [T*, Hkv, D] (last dim contiguous); *_meta = (job, branch, position[, block]) int32 [T*]
@@ -437,6 +447,14 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
     if blocks != (len(k1_meta) == 4) or blocks != (len(k2_meta) == 4):
         raise ValueError("block numbers on every metadata or on none")
     x = lambda m: m[3] if blocks else m[0]
+    if _AMD_NO_RUNS and blocks and D != triton.next_power_of_2(D):
+        ranges = ranges.clone()
+        ranges[:, 3:5] = ranges[:, 5:6]
+        ranges[:, 7:9] = ranges[:, 9:10]
+    if _AMD_NO_RUNS and blocks and window and D > 256 and q.element_size() == 2 and qranges is None:
+        raise NotImplementedError(f"attention: image blocks with a sliding window at head dim {D} in {q.dtype} need "
+                                  f"qranges on AMD GPUs with Triton {triton.__version__}. Please report this at "
+                                  "https://github.com/OmniJev/Flide/issues with the model you ran.")
     if qranges is not None:
         sqr_t, sqr_c = qranges.stride(1), qranges.stride(0)
     else:
@@ -467,8 +485,6 @@ def config(device, dtype, head_dim: int) -> dict:
 
 
 def _gluon_ok(device, dtype, head_dim: int) -> bool:
-    import os
-
     return (os.environ.get("FLIDE_ATTENTION", "") != "triton" and dtype in (torch.bfloat16, torch.float16)
             and head_dim in (64, 128, 256) and gpu.mma_sync_small(device))
 

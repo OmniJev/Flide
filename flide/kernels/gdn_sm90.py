@@ -237,7 +237,7 @@ def _outputs(o, cu, N, LONG, scale, k_s, q_s, g_s, sh_s, vs_s, ready, empty, sh_
             it += 1
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["N", "h0_idx", "cu"])   # the slots follow the round, and a level starts at any slot
 def _fwd_xo_kernel(q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, N, LONG, TAKEN, H: gl.constexpr,
                    HV: gl.constexpr, K: gl.constexpr, V: gl.constexpr, BV: gl.constexpr, NP: gl.constexpr,
                    USE_H0: gl.constexpr, STORE_HT: gl.constexpr, H0_SK: gl.constexpr, H0_SV: gl.constexpr,
@@ -309,7 +309,21 @@ def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=No
     N = cu.shape[0] - 1
     _fwd_xo_kernel[(min(gpu.sms(q.device), N * HV * (V // bv)),)](
         q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, N, max(long, 1), taken, H=H, HV=HV, K=K, V=V, BV=bv,
-        NP=max(triton.next_power_of_2(N), 32), USE_H0=h0 is not None, STORE_HT=ht is not None, H0_SK=V, H0_SV=1,
+        NP=lanes(N), USE_H0=h0 is not None, STORE_HT=ht is not None, H0_SK=V, H0_SV=1,
         STAGES=stages, LOADER_WARPS=loader_warps, MARK=taken is not None, num_warps=4)
+
+
+def lanes(n: int) -> int:
+    """The lanes `_slots` reads n slots over, a constant of the compiled kernel (a power of two from 32), so each
+    power of two of a round's slots is a compiled form; the kernel bundle's warm-up runs them up to MAX_SLOTS
+    (kcache.warm_counts), and kernels/gdn.py gives calls of more slots to `_fwd_xo` alone (the same bits)."""
+    return max(triton.next_power_of_2(n), 32)
+
+
+MAX_SLOTS = 4096
+
+
+from .gluon_names import with_old_names   # here at the end, so the kernels above keep their lines
+async_copy = with_old_names(async_copy)
 
 # SPDX-License-Identifier: Apache-2.0

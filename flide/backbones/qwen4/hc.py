@@ -130,7 +130,7 @@ def hc_inject(H: torch.Tensor, d: torch.Tensor, g: torch.Tensor) -> torch.Tensor
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])   # the rows follow the round
 def _gdn_out_kernel(O, Z, W, OUT, T, DV, so_t, so_h, sz_t, sout_t, eps, BT: tl.constexpr, BLOCK: tl.constexpr):
     t = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
     h = tl.program_id(1)
@@ -167,7 +167,7 @@ def _ple_conv_kernel(GVN, GV, W, ROWS, OUT, C, KW: tl.constexpr, BLOCK: tl.const
     acc = tl.zeros([BLOCK], tl.float32)
     for k in tl.static_range(KW):
         r = tl.load(ROWS + t * KW + k).to(tl.int64)
-        x = tl.load(GVN + tl.maximum(r, 0) * C + c, mask=m & (r >= 0), other=0.0).to(tl.float32)
+        x = tl.load(GVN + tl.maximum(r, 0) * C + c, mask=m & (c * 0 + r >= 0), other=0.0).to(tl.float32)
         acc += x * tl.load(W + c * KW + k, mask=m, other=0.0)
     s = _silu(acc.to(OUT.dtype.element_ty).to(tl.float32)).to(OUT.dtype.element_ty).to(tl.float32)
     tl.store(OUT + t * C + c, (tl.load(GV + t * C + c, mask=m, other=0.0).to(tl.float32) + s).to(OUT.dtype.element_ty),

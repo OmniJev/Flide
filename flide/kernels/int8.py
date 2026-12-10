@@ -62,7 +62,7 @@ def quantize_tokens(x: torch.Tensor, inv: torch.Tensor | None = None) -> tuple[t
     return q, s
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])   # the rows follow the round
 def _mm_kernel(X, W, SX, SW, Y, WS, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                GROUP: tl.constexpr, SPLIT: tl.constexpr):
     pid = tl.program_id(0) // SPLIT
@@ -98,7 +98,7 @@ def _mm_kernel(X, W, SX, SW, Y, WS, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN
         tl.atomic_add(WS + rm[:, None].to(tl.int64) * N + rn[None, :], acc, mask=inside, sem="relaxed")
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])   # the rows follow the round
 def _mm_tma_kernel(X, W, SX, SW, Y, WS, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constexpr,
                    BK: tl.constexpr, GROUP: tl.constexpr, NUM_SMS: tl.constexpr, SPLIT: tl.constexpr):
     x_desc = tl.make_tensor_descriptor(X, shape=[M, K], strides=[sxm, 1], block_shape=[BM, BK])
@@ -135,7 +135,7 @@ def _mm_tma_kernel(X, W, SX, SW, Y, WS, M, N, K, sxm, swn, sym, BM: tl.constexpr
                           mask=(rm[:, None] < M) & (rn[None, :] < N), sem="relaxed")
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])   # the rows follow the round
 def _scale_kernel(WS, SX, SW, Y, M, N, sym, BLOCK: tl.constexpr):
     """The split products' int32 sums, scaled as the kernels above scale theirs."""
     row = tl.program_id(0).to(tl.int64)

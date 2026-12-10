@@ -19,18 +19,27 @@ against each other, and a start reads past the ones that are not its own.
 """
 from __future__ import annotations
 
+import base64
 import gc
 import hashlib
 import importlib
 import io
+import itertools
 import json
 import logging
 import lzma
 import os
+import random
+import struct
 import sys
 import tarfile
 import time
+import wave
 from pathlib import Path
+
+from PIL import Image
+
+from ..formats.base import Plan, Read
 
 log = logging.getLogger("flide.kernels")
 
@@ -283,19 +292,22 @@ def hold_picks(extra: str, target: dict | None = None) -> int:
     """Hold the autotuner picks of the bundles in `extra` (files or directories, ':'-separated) made for this GPU and
     Triton, their kernels left out, and put them into the autotuners now. An export started this way keeps an earlier
     bundle's configs wherever its keys recur, so answers do not move between releases for a tuner's pick alone; keys
-    it lacks are tuned as usual. Returns the picks held."""
+    it lacks are tuned as usual. With no bundle for this Triton, those of another Triton for this GPU (a first export
+    for a new Triton keeps the configs, so both Tritons' users get the same tiles). Returns the picks held."""
     import triton
 
     target, n = target or _target(), 0
+    mine = {}
     for path in bundles(extra):
         if path.parent == SHIPPED:
             continue
         for man in _index(path).values():
-            if man.get("format") != FORMAT or man["triton"] != triton.__version__ or man["target"] != target:
-                continue
-            for fn, picks in man.get("tuning", {}).items():
-                _picks.setdefault(fn, []).extend(picks)
-                n += len(picks)
+            if man.get("format") == FORMAT and man["target"] == target:
+                mine.setdefault(man["triton"] == triton.__version__, []).append(man)
+    for man in mine.get(True) or mine.get(False) or []:
+        for fn, picks in man.get("tuning", {}).items():
+            _picks.setdefault(fn, []).extend(picks)
+            n += len(picks)
     tune()
     return n
 
@@ -470,10 +482,6 @@ def warm_blocks(eng) -> None:
     """Rounds of block-attention plans on a backbone that reads them (a family such as Sieve asks for them; the engine's
     own warm-up is causal), through every path a served round takes, so their kernels go into the bundle too: a
     prefixless plan of whole blocks and plans whose questions fork from block 0."""
-    import random
-
-    from ..formats.base import Plan, Read
-
     if not getattr(eng.backbone, "block_attention", False):
         return
     rng = random.Random(1)
@@ -493,9 +501,12 @@ def warm_requests(eng) -> None:
     lengths its plans reach go into the bundle as well as the engine's causal warm-up; each one-question request also runs
     alone on the packed path, a micro-batch of one read (the last of an offline run often is), where backbones that
     compute their last layers only at the read rows run them on a single row. A backbone whose attention changes past a
-    length (`causal_len`, Qwen4's sparse attention) also gets requests beyond it. Requests the family turns down are
-    skipped; a family that turns down every text state (one that only hears clips) gets requests of a short and a long
-    clip instead."""
+    length (`causal_len`, Qwen4's sparse attention) also gets requests beyond it. A backbone with a vision tower also gets
+    requests with pictures (`_picture`), at patch counts that are and are not multiples of 16 once the processor has
+    sized them (Qwen3.5's scales a picture up to 65,536 pixels, so 224 x 224 would come out 256 x 256: 288 x 288 and
+    416 x 288 give 324 and 468 patches) and two pictures at once, so the tower's own kernels go into the bundle too (in
+    the tower's dtype, which a family may set: float32_vision). Requests the family turns down are skipped; a family
+    that turns down every text state (one that only hears clips) gets requests of a short and a long clip instead."""
     from ..formats.schema import SystemOneRequest
 
     choice = {"type": "choice", "instructions": "Pick one.", "criteria": {"a": "first", "b": "second", "c": "third"}}
@@ -504,19 +515,32 @@ def warm_requests(eng) -> None:
     plans, alone = [], []
     far = getattr(eng.backbone, "causal_len", None)
 
-    def ask(inputs):
+    def ask(inputs) -> str | None:
+        """Plans of `inputs`; the first refusal's reason when none was made."""
+        made, why = len(plans), None
         for given in inputs:
             for questions in asks:
                 try:
                     req = SystemOneRequest.model_validate({**given, "questions": questions})
                     eng.decide(req)
                     plans.append(eng.format.plan(req))
-                except ValueError:
+                except ValueError as e:
+                    why = why or str(e)
                     continue
                 if questions is asks[0]:
                     alone.append(plans[-1])
+        return why if len(plans) == made else None
 
     ask({"state": "word " * words} for words in (61, 250, 1200) + ((far + 300,) if far else ()))
+    if getattr(eng.backbone, "vlm", None) is not None:
+        try:
+            why = ask({"state": "word " * 61, "images": [_picture(*size) for size in sizes]}
+                      for sizes in (((256, 256),), ((288, 288),), ((500, 375),), ((416, 288),), ((256, 256), (288, 288))))
+        except OSError as e:   # a checkpoint whose processor files did not ship cannot size a picture
+            why = str(e)
+        if why:   # a base checkpoint's processor has no chat template, and its family turns pictures down
+            log.warning("%s: every request with pictures was turned down (%s), so the vision tower's kernels are not "
+                        "warmed", eng.model_dir, why[:200])
     if not plans:
         ask({"state": None, "audio": [_clip(seconds)]} for seconds in (2, 30))
     if plans:
@@ -526,13 +550,16 @@ def warm_requests(eng) -> None:
         eng.forward([p], mode="packed")
 
 
+def _picture(width: int, height: int) -> str:
+    """Noise as a PNG data URL: the pictures of the warm-up requests for backbones with a vision tower."""
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (width, height), random.Random(width * 7919 + height).randbytes(width * height * 3)).save(
+        buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
 def _clip(seconds: float) -> str:
     """Quiet noise as a 16-bit mono 16 kHz WAV, base64: the clip of the warm-up requests for families that hear audio."""
-    import base64
-    import random
-    import struct
-    import wave
-
     rng, n, buf = random.Random(seconds), int(16000 * seconds), io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -544,18 +571,20 @@ def _clip(seconds: float) -> str:
 
 class _Calls:
     """Notes how the backbones call the kernels whose compiled forms follow a round's counts while models warm: the
-    attention tile scan (`attention.block_ranges`), the grouped expert products (kernels/moe.py) and Hopper's Gluon
-    ones (kernels/moe_sm90.py), for `warm_counts`."""
+    attention tile scan (`attention.block_ranges`), the grouped expert products (kernels/moe.py), Hopper's Gluon ones
+    (kernels/moe_sm90.py), the block float8 experts (kernels/moe_block8.py, their tile follows the round) and Hopper's
+    Gluon Gated DeltaNet (kernels/gdn_sm90.py, its lanes follow the round's slots), for `warm_counts`."""
 
     def __enter__(self):
         from .. import settings
-        from ..kernels import attention, moe
+        from ..kernels import attention, gdn, moe
 
-        self.tiles, self.experts, self.sm90, ids = set(), {}, {}, [None]
+        self.tiles, self.experts, self.sm90, self.block8, self.gdn90, ids = set(), {}, {}, {}, {}, [None]
+        gdn90 = gdn._gluon()
         self.real = [(attention, "block_ranges"), (moe, "align"), (moe, "grouped"), (moe, "grouped_fp8"),
-                     (moe, "_experts_sm90")]
+                     (moe, "_experts_sm90"), (moe, "_experts_block8")] + ([(gdn90, "fwd_xo")] if gdn90 else [])
         self.real = [(m, name, getattr(m, name)) for m, name in self.real]
-        block_ranges, align, grouped, grouped_fp8, experts_sm90 = (f for _, _, f in self.real)
+        block_ranges, align, grouped, grouped_fp8, experts_sm90, experts_block8 = (f for _, _, f in self.real[:6])
 
         def held(x):   # rows of one tensor, columns of one, or vectors of their own
             own = x[0].untyped_storage().data_ptr() != x[1].untyped_storage().data_ptr()
@@ -594,7 +623,23 @@ class _Calls:
                                                     ids.dtype, ids.shape[1], act))
             return experts_sm90(x, w, top, ids, act)
 
-        for (m, name, _), f in zip(self.real, (noted_ranges, noted_align, noted_grouped, noted_fp8, noted_sm90)):
+        def noted_block8(x, w, top, ids, act):
+            y = experts_block8(x, w, top, ids, act)
+            if y is not None:
+                self.block8.setdefault(id(w["experts"]), (x.dtype, x.shape[1], x.device, w, top.dtype, ids.dtype,
+                                                          ids.shape[1], act))
+            return y
+
+        def noted_gdn90(q, k, v, A, beta, g, o, cu, scale, h0=None, h0_idx=None, ht=None, long=1, taken=None, **kw):
+            per_token = tuple((t.shape[2:], t.dtype) for t in (q, k, v, A, beta, g))
+            self.gdn90.setdefault((per_token, None if h0 is None else (h0.shape[1:], h0.dtype, getattr(h0_idx, "dtype", None)),
+                                   None if ht is None else (ht.shape[1:], ht.dtype), cu.dtype, long, taken is not None,
+                                   scale, tuple(sorted(kw.items())), q.device), None)
+            return self.real[6][2](q, k, v, A, beta, g, o, cu, scale, h0=h0, h0_idx=h0_idx, ht=ht, long=long,
+                                   taken=taken, **kw)
+
+        for (m, name, _), f in zip(self.real, (noted_ranges, noted_align, noted_grouped, noted_fp8, noted_sm90,
+                                               noted_block8, noted_gdn90)):
             setattr(m, name, f)
         return self
 
@@ -611,7 +656,7 @@ def warm_counts(calls: _Calls) -> None:
     import torch
 
     from .. import settings
-    from ..kernels import attention, moe
+    from ..kernels import attention, gdn, moe
 
     def vectors(T, how, device):
         if how == "apart":
@@ -662,6 +707,35 @@ def warm_counts(calls: _Calls) -> None:
             x = torch.zeros((T, sx), dtype=x_dtype, device=device)[:, :width]
             moe._experts_sm90(x, w, torch.zeros((T, K), dtype=top_dtype, device=device),
                               torch.zeros((T, K), dtype=ids_dtype, device=device), act)
+    for x_dtype, width, device, w, top_dtype, ids_dtype, K, act in calls.block8.values():
+        done = set()   # each tile the round's pairs pick (the counts themselves are not specialized)
+        for T in range(1, 28000 // K + 1200):
+            t = moe.tile(T * K, True, device)
+            if t in done:
+                continue
+            done.add(t)
+            moe._experts_block8(torch.zeros((T, width), dtype=x_dtype, device=device), w,
+                                torch.zeros((T, K), dtype=top_dtype, device=device),
+                                torch.zeros((T, K), dtype=ids_dtype, device=device), act)
+    gdn90 = gdn._gluon() if calls.gdn90 else None
+    for (per_token, h0, ht, cu_dtype, long, taken, scale, kw, device) in calls.gdn90:
+        n = 1   # each lane count `_slots` takes up to MAX_SLOTS slots a call (the count itself is not specialized): one
+        while n <= gdn90.MAX_SLOTS:   # long slot and short ones
+            T = long + n - 1
+            q, k, v, A, beta, g = (torch.zeros((1, T, *shape), dtype=dt, device=device) for shape, dt in per_token)
+            cuts = torch.cat([torch.zeros(1), torch.full((1,), float(long)), long + torch.arange(1, n)]).to(cu_dtype)
+            # a level's slots start anywhere in the round's list, and its states anywhere in theirs: the slot list and
+            # the state rows on 16 bytes or not
+            for cu_at, idx_at in itertools.product((0, 1), (0, 1) if h0 is not None and h0[2] is not None else (0,)):
+                cu = torch.zeros(n + 1 + cu_at, dtype=cu_dtype, device=device)[cu_at:]
+                cu.copy_(cuts)
+                gdn90.fwd_xo(q, k, v, A, beta, g, torch.empty_like(v), cu, scale,
+                            h0=None if h0 is None else torch.zeros((n, *h0[0]), dtype=h0[1], device=device),
+                            h0_idx=None if h0 is None or h0[2] is None
+                            else torch.zeros(n + idx_at, dtype=h0[2], device=device)[idx_at:],
+                            ht=None if ht is None else torch.zeros((n, *ht[0]), dtype=ht[1], device=device), long=long,
+                            taken=torch.empty(n, dtype=torch.int8, device=device) if taken else None, **dict(kw))
+            n = gdn90.lanes(n) + 1 if n > 1 else 33
 
 
 def merge(args) -> None:

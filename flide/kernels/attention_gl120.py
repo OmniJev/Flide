@@ -106,7 +106,7 @@ def _source(acc, m_i, l_i, q_smem, q_reg, k_bufs, v_bufs, K, V, lo, hi, hk, sk_t
     return acc, m_i, l_i
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["sqr_c"])   # qranges' row stride follows the round, as _attention_fwd's
 def _attention_gl120(Q, K1, V1, K2, V2, O, R, QR, sqr_t, sqr_c, scale_log2,
                      sq_t, sq_h, sk1_t, sk1_h, sv1_t, sv1_h, sk2_t, sk2_h, sv2_t, sv2_h, so_t, so_h,
                      G: gl.constexpr, D: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
@@ -212,5 +212,9 @@ def attention(q, k1, v1, k2, v2, ranges, qranges, scale: float, cfg: dict, out=N
         Q_SMEM=cfg.get("Q_SMEM", D > 128), KW=cfg.get("KW", 2), NCH=cfg.get("NCH", 1), NUM_WARPS=nw,
         SAME1=same1, SAME2=same2, V_EARLY=cfg.get("V_EARLY", True), WN=cfg.get("WN", 1),
         num_warps=nw), out
+
+
+from .gluon_names import with_old_names   # here at the end, so the kernels above keep their lines
+cp = with_old_names(cp)
 
 # SPDX-License-Identifier: Apache-2.0
