@@ -116,4 +116,14 @@ def test_models_load_with_the_union_inside_serving(tmp_path, two):
         assert lora.load(str(tmp_path / "anything"), "cpu") is union
     assert lora.load(str(tmp_path / "anything"), "cpu") is None
 
+
+def test_slots_go_where_the_model_is_when_a_weight_was_read_quantized(two):
+    """A projection read as float8 or int8 keeps its 16-bit weight on the meta device: its slots go on the device of the
+    model's other parameters."""
+    model = Tiny()
+    q = model.model.layers[0].self_attn.q_proj
+    q.weight = torch.nn.Parameter(torch.empty(q.weight.shape, device="meta"), requires_grad=False)
+    lora.Union(two).attach(model)
+    assert [t.device.type for t in q.lora] == ["cpu", "cpu"]
+
 # SPDX-License-Identifier: Apache-2.0

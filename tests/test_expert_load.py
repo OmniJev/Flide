@@ -12,6 +12,9 @@ from safetensors.torch import save_file
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flide.backbones.load import blank, load_into
+from flide.kernels import gpu
+
+gpu.fp8 = lambda device=None: True   # the CPU stands in for the GPU: no float8 product runs here
 
 
 def test_native_load_failures():
@@ -34,18 +37,18 @@ def test_native_load_failures():
         try:
             Qwen35.load(directory, device='cpu', quantize='fp8')
         except RuntimeError as exc:
-            assert 'FP8 MoE direct load failed' in str(exc), str(exc)
+            assert 'float8 checkpoint: direct load failed' in str(exc), str(exc)
             assert 'not in the checkpoint' in str(exc.__cause__), str(exc.__cause__)
         else:
             raise AssertionError('incomplete native FP8 checkpoint was accepted')
         fallback.assert_not_called()
-        data['quantization_config']['weight_block_size'] = [128, 128]
+        data['quantization_config']['weight_block_size'] = [64, 64]   # (128 x 128 blocks load since 0.2.4)
         (path / 'config.json').write_text(json.dumps(data))
         with patch('flide.backbones.load.build') as build:
             try:
                 Qwen35.load(directory, device='cpu', quantize='fp8')
             except NotImplementedError as exc:
-                assert 'block FP8' in str(exc)
+                assert 'blocks other than 128 x 128' in str(exc)
             else:
                 raise AssertionError('block-scaled checkpoint was accepted')
             build.assert_not_called()

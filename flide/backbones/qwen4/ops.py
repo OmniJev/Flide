@@ -111,6 +111,13 @@ def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor
     return torch.cat((xr * c + rot * s, xp), dim=-1)
 
 
+def last_seen(lo1: torch.Tensor, hi1: torch.Tensor, lo2: torch.Tensor, hi2: torch.Tensor) -> torch.Tensor:
+    """The last position of its sequence each query sees, from its key ranges (its prefix part [lo1, hi1), its branch
+    part [lo2, hi2)), int32: its own position when it reads one way; under block attention a prefix query's is the
+    prefix's end and a branch query's its branch's end, as the same row run alone with that block sees."""
+    return ((hi1 - lo1) + (hi2 - lo2) - 1).int()
+
+
 def prev_rows(b: PackedBatch, shifts) -> torch.Tensor:
     """The stream row of the token `s` positions back along each token's own sequence (its prefix, then its branch)
     for every shift s: [T, len(shifts)] long, -1 before the sequence starts."""

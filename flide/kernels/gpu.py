@@ -7,6 +7,8 @@ ROCm reports an MI210 (gfx90a) as compute capability 9.0, which every NVIDIA tes
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 AMD = torch.version.hip is not None
@@ -81,12 +83,26 @@ def a100(device=None) -> bool:
 
 def fp8(device=None) -> bool:
     """float8 (e4m3fn) products: NVIDIA Ada and later. MI210 has no float8, and MI300's is the fnuz format."""
+    if _off(device):
+        return _interpreted()
     return torch.cuda.is_available() and not AMD and _cap(device) >= (8, 9)
 
 
 def int8(device=None) -> bool:
     """int8 products with int32 sums: NVIDIA Ampere and later, AMD CDNA."""
+    if _off(device):
+        return _interpreted()
     return torch.cuda.is_available() and (AMD or _cap(device) >= (8, 0))
+
+
+def _off(device) -> bool:
+    """A device given that is not a GPU of torch's (the CPU, a platform's)."""
+    return device is not None and str(device).partition(":")[0] != "cuda"
+
+
+def _interpreted() -> bool:
+    """Triton's interpreter runs the kernels on the CPU (TRITON_INTERPRET=1, as the tests run them)."""
+    return os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def choose_blas() -> None:

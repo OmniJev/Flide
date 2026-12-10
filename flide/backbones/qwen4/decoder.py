@@ -15,6 +15,11 @@ groups and the choice are the ones that run gives. A query that sees at most 205
 all kept: QSA is causal attention there, and this backbone runs it as the Qwen3.5 layers do. A query that sees more
 gets its groups scored and chosen here (qsa_select) and attends over the chosen keys alone (sparse_attention).
 
+Block attention (Plan.attention "blocks", for checkpoints trained with it) moves only where a query's keys end: a
+prefix query sees the whole prefix and a branch query its whole sequence, both ways (ops.last_seen, from the key
+ranges the packing writes). The indexer keeps its rule over those keys, so a row within 2051 tokens reads the plain
+block-bidirectional mask and a longer one the best groups of what it sees; the Gated DeltaNet layers stay causal.
+
 The mixture-of-experts checkpoints (qwen4_moe) add three things. Their layers' feed-forward is Qwen3.5's mixture of
 experts (kernels/moe.py). Gated DeltaNet's output gate is a sigmoid. And one layer (`ple_layer_ids`) adds hashed
 n-gram features to every stream before it reads them (PLE): each token's 2-grams and 3-grams of token ids, cut at an
@@ -25,9 +30,15 @@ same text run alone reads (prev_rows).
 """
 from __future__ import annotations
 
+import json
+import logging
 import math
+import re
+from pathlib import Path
 
 import torch
+import torch.nn.functional as F
+from safetensors import safe_open
 
 from ... import settings
 from ...formats.base import FINAL
@@ -38,18 +49,21 @@ from ..pack import PackedBatch
 from ..qwen35.decoder import Qwen35
 from ..qwen35.ops import ffn, qk_norm_rope
 from ..qwen35.ops import gate as gate_out
-from .ops import _rms, _rope, gated_residual, inject, ngram_ids, ple, prev_rows, stack_projections  # noqa: F401
+from .ops import _rms, _rope, gated_residual, inject, last_seen, ngram_ids, ple, prev_rows  # noqa: F401
+from .ops import stack_projections
+from ..load import checkpoint_files
 
 
 def qsa_select(idx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, b: PackedBatch, start: int):
-    """The QSA indexer (transformers' Qwen4TextQSAIndexer) for the queries at position `start` or later: their rows
-    [m] and, per query, the stream rows of the keys it keeps [m, budget + ratio - 1] (-1 past the end). A query's
-    keys are its sequence (the prefix, then its branch for a branch query) up to itself; they go in groups of
-    `ratio` from the start, each group's key the mean of its raw indexer keys, normed and rotated at the group's first
-    position; the groups score sum over heads of relu(q . key) / sqrt(D), the best `block_topk` whole groups are kept
-    and the incomplete group at the end. None when no query is that far."""
-    pos = b.positions
-    rows = torch.nonzero(pos >= start).flatten()
+    """The QSA indexer (transformers' Qwen4TextQSAIndexer) for the queries whose last key is at position `start` or
+    later: their rows [m] and, per query, the stream rows of the keys it keeps [m, budget + ratio - 1] (-1 past the
+    end). A query's keys are its sequence (the prefix, then its branch for a branch query) up to its last key (itself;
+    under block attention its block's end, ops.last_seen); they go in groups of `ratio` from the start, each group's
+    key the mean of its raw indexer keys, normed and rotated at the group's first position; the groups score sum over
+    heads of relu(q . key) / sqrt(D), the best `block_topk` whole groups are kept and the incomplete group at the end.
+    None when no query is that far."""
+    seen = last_seen(*b.key_ranges.T)
+    rows = torch.nonzero(seen >= start).flatten()
     if rows.numel() == 0:
         return None
     r, top, D, nh = idx.flide_qsa   # from the config at load (Qwen4.__init__): transformers renames its attributes
@@ -59,7 +73,7 @@ def qsa_select(idx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, b: Pa
               cos.index_select(0, rows), sin.index_select(0, rows))
     width = top * r + r - 1
     sel = torch.full((rows.numel(), width), -1, dtype=torch.long, device=x.device)
-    h_pos = pos.index_select(0, rows).tolist()
+    h_last = seen.index_select(0, rows).tolist()
     h_job = b.job.index_select(0, rows).tolist()
     h_br = b.branch.index_select(0, rows).tolist()
     h_rng = b.key_ranges.index_select(0, rows).tolist()
@@ -68,7 +82,7 @@ def qsa_select(idx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, b: Pa
         groups.setdefault(key, []).append(n)
     dev = x.device
     for (_, br), members in groups.items():
-        last = max(h_pos[n] for n in members) + 1
+        last = max(h_last[n] for n in members) + 1
         lo1, hi1, lo2, _ = h_rng[members[0]]
         if br < 0:
             seq = torch.arange(lo1, lo1 + last, device=dev)
@@ -80,7 +94,7 @@ def qsa_select(idx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, b: Pa
         first = seq[: nb * r: r]
         g = _rope(_rms(g, idx.k_layernorm), cos.index_select(0, first), sin.index_select(0, first)).float()
         m_idx = torch.tensor(members, device=dev)
-        p = pos.index_select(0, rows.index_select(0, m_idx)).long()
+        p = seen.index_select(0, rows.index_select(0, m_idx)).long()
         step = max(1, (1 << 25) // (nh * nb))
         for a in range(0, len(members), step):
             qa, pa = q[m_idx[a: a + step]].float(), p[a: a + step]
@@ -103,10 +117,8 @@ def sparse_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rows: to
     """Attention of the far queries q [m, heads, D] (stream rows `rows`) each over its own kept key rows sel [m, S]
     (-1 none) of k, v [T, kv, D]: per sequence, its keys in order and a mask of what each query keeps, through torch's
     scaled_dot_product_attention (query head h reads key head h // (heads / kv), as transformers' repeat_kv)."""
-    import torch.nn.functional as F
-
     out = torch.empty_like(q)
-    pos = b.positions.index_select(0, rows).tolist()
+    pos = last_seen(*b.key_ranges.index_select(0, rows).T).tolist()   # each query's last key
     keys = list(zip(b.job.index_select(0, rows).tolist(), b.branch.index_select(0, rows).tolist()))
     rng = b.key_ranges.index_select(0, rows).tolist()
     groups: dict = {}
@@ -141,7 +153,7 @@ class Qwen4(Qwen35):
     model_types = ("qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
     ARCH = "Qwen4"
     MOE_TYPE = "qwen4_moe"
-    block_attention = False
+    block_attention = True   # QSA over what a block query sees (qsa_select, qsa.QsaMeta.last)
     prefix_attention = False
     session_states = False
 
@@ -150,8 +162,8 @@ class Qwen4(Qwen35):
         """What Qwen4 does not run yet, refused before a weight is read (`load`) and again at construction."""
         if options.get("tp") is not None and options["tp"][1] > 1:
             raise ValueError("qwen4: no tensor parallelism yet")
-        if options.get("quantize") is not None:
-            raise ValueError("qwen4: no quantization yet")
+        if options.get("quantize") not in (None, "fp8"):
+            raise ValueError("qwen4: FP8 from the official FP8 checkpoints only")
         if options.get("float32_residual"):
             raise ValueError("qwen4: the hyper-connection streams stay in the model's dtype")
         if settings.batch_invariant:   # the n-gram features, stream mixing and sparse attention run torch's own products
@@ -168,7 +180,7 @@ class Qwen4(Qwen35):
         # the layers that add the n-gram features (PLE) and their tables: where the module holds them, else read by
         # _read_held (the checkpoint's shards, into host memory) or None (no weights: zero features)
         self.ple_layers = [i for i, layer in enumerate(self.layers) if getattr(layer, "ple", None) is not None]
-        self.ngram = {}
+        self.ngram, self.ngram_scale = {}, {}   # an FP8 checkpoint's tables stay float8, with their one scale each
         for i in self.ple_layers:
             w = self.layers[i].ple.ple_embedding.ngram_embedding.weight
             self.ngram[i] = None if w.is_meta else w.detach()
@@ -192,13 +204,19 @@ class Qwen4(Qwen35):
         checkpoint's vision tower stays off the device. The n-gram tables then go onto the device when they fit
         (_place_ngram)."""
         cls.refuse(options)   # Qwen3.5's load drops quantize "int8" before construction, to calibrate after
+        quant = json.loads((Path(model_dir) / "config.json").read_text()).get("quantization_config") or {}
+        block8 = quant.get("quant_method") == "fp8" and quant.get("weight_block_size") == [128, 128]
+        if options.get("quantize") == "fp8" and not block8:
+            raise ValueError("qwen4: FP8 from the official FP8 checkpoints only (float8 experts in 128 x 128 blocks)")
+        if block8:   # the checkpoint's float8 experts as stored (kernels/moe_block8.py)
+            options["quantize"] = "fp8"
         bb = super().load(model_dir, device=device, dtype=dtype, vision=bool(vision), **options)
         stack_projections([m for layer in bb.layers for m in (layer.attn_hyper_connection, layer.mlp_hyper_connection)])
         bb._place_ngram()
         return bb
 
     def _place_ngram(self, spare_gib: float = 24.0) -> None:
-        """The n-gram tables (41 GB for Qwen4-35B-A3B) onto the device when they fit with `spare_gib` left for the
+        """The n-gram tables (41 GB for Qwen4-35B-A3B, 20 GB in float8) onto the device when they fit with `spare_gib` left for the
         graphs, the sessions and the activations: a round's 16 rows a token are then read there, inside the forward,
         instead of gathered in host memory and copied in (about 2.6 ms of a 3.6k-token request on an H200). Otherwise
         they stay in host memory."""
@@ -208,8 +226,6 @@ class Qwen4(Qwen35):
         need = sum(t.numel() * t.element_size() for t in held)
         free, _ = torch.cuda.mem_get_info(self.device)
         if free - need < spare_gib * 2 ** 30:
-            import logging
-
             logging.getLogger("flide.load").info(
                 "qwen4: n-gram tables (%.1f GiB) stay in host memory (%.1f GiB free on the device)", need / 2 ** 30,
                 free / 2 ** 30)
@@ -217,6 +233,7 @@ class Qwen4(Qwen35):
         for i, t in list(self.ngram.items()):
             if t is not None and t.device.type == "cpu":
                 self.ngram[i] = t.to(self.device)
+        self.ngram_scale = {i: s.to(self.device) for i, s in self.ngram_scale.items()}
         torch.cuda.empty_cache()
 
     @classmethod
@@ -234,20 +251,18 @@ class Qwen4(Qwen35):
             if self.ngram[i] is not None:
                 emb = self.layers[i].ple.ple_embedding.ngram_embedding
                 self.ngram[i] = emb.weight.detach().to("cpu")
+                if emb.weight.dtype == torch.float8_e4m3fn:   # transformers' FP8Embedding: its scale beside it
+                    self.ngram_scale[i] = emb.weight_scale.detach().reshape(()).to("cpu")
                 emb.weight = torch.nn.Parameter(torch.empty(emb.weight.shape, dtype=emb.weight.dtype, device="meta"),
                                                 requires_grad=False)
         if any(t is not None for t in self.ngram.values()) and torch.cuda.is_available():
             torch.cuda.empty_cache()
         if model_dir is None or all(t is not None for t in self.ngram.values()):
             return
-        import re
-
-        from safetensors import safe_open
-
-        from ..load import checkpoint_files
 
         rules = [(re.compile(a), b) for a, b in (key_map or [])]
         found: dict = {}
+        scales: dict = {}
         for path in checkpoint_files(model_dir):
             with safe_open(str(path), framework="pt", device="cpu") as f:
                 for key in f.keys():
@@ -257,6 +272,9 @@ class Qwen4(Qwen35):
                     m = re.fullmatch(r".*layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.(?:shard_(\d+)\.)?weight", name)
                     if m and int(m.group(1)) in self.ngram:
                         found.setdefault(int(m.group(1)), []).append((int(m.group(2) or 0), path, key))
+                    m = re.fullmatch(r".*layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.weight_scale", name)
+                    if m and int(m.group(1)) in self.ngram:   # an FP8 table's one scale
+                        scales[int(m.group(1))] = f.get_tensor(key)
         for i in self.ple_layers:
             if self.ngram[i] is not None:
                 continue
@@ -274,15 +292,32 @@ class Qwen4(Qwen35):
                 raise ValueError(f"qwen4: layer {i}'s n-gram table is {rows}x{dim} in the checkpoint, {tuple(want)} here")
             table = None
             at = 0
+            scale = scales.get(i)
+            if scale is not None:   # float8 rows, times the scale where they are read (ngram_rows)
+                if scale.numel() != 1:
+                    raise ValueError(f"qwen4: layer {i}'s n-gram table has {scale.numel()} scales, one expected")
+                self.ngram_scale[i] = scale.reshape(())
             for _, path, key in parts:
                 with safe_open(str(path), framework="pt", device="cpu") as f:
                     t = f.get_tensor(key)
+                if (t.dtype == torch.float8_e4m3fn) != (scale is not None):
+                    raise ValueError(f"qwen4: layer {i}'s n-gram table is {t.dtype} with"
+                                     f"{'' if scale is not None else 'out'} a weight_scale")
                 if table is None:
                     table = torch.empty(rows, dim, dtype=t.dtype)
                 table[at: at + t.shape[0]] = t
                 at += t.shape[0]
                 del t
             self.ngram[i] = table
+
+    def ngram_rows(self, i: int, rows: torch.Tensor) -> torch.Tensor:
+        """Layer i's n-gram table at `rows` (on the table's device), in its values: a float8 table's rows times its
+        scale in the scale's dtype, as transformers' FP8Embedding computes the whole table."""
+        table = self.ngram[i]
+        scale = self.ngram_scale.get(i)
+        if scale is None:
+            return table.index_select(0, rows)
+        return table.view(torch.uint8).index_select(0, rows).view(table.dtype).to(scale.dtype) * scale
 
     def _ngram_features(self, i: int, ids: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
         """Layer i's n-gram embeddings [T, ple_embed_dim]: the table's rows gathered where the table is (host memory
@@ -294,10 +329,10 @@ class Qwen4(Qwen35):
             return torch.zeros(T, self.layers[i].ple.key_proj.weight.shape[1], device=ids.device, dtype=self.dtype)
         rows = ngram_ids(mod, ids, prev[:, : mod.ngram_size - 1]).flatten()
         if table.device != ids.device:
-            got = table.index_select(0, rows.cpu())
+            got = self.ngram_rows(i, rows.cpu())
             got = got.pin_memory().to(ids.device, non_blocking=True)
         else:
-            got = table.index_select(0, rows)
+            got = self.ngram_rows(i, rows)
         return got.view(T, -1).to(self.dtype)
 
     def _gdn_out(self, o, z, m):
@@ -315,16 +350,20 @@ class Qwen4(Qwen35):
         return (h.float() * torch.sigmoid(z.reshape(T, nv, dv).float())).to(o.dtype).view(T, nv * dv)
 
     def warm_counts(self) -> None:
-        """QSA's tile scan at counts of every class Triton compiles apart (qsa.warm_tiles), for the kernel bundles."""
+        """QSA's tile scan at counts of every class Triton compiles apart (qsa.warm_tiles) and its program per far
+        query (qsa.warm_rows), for the kernel bundles."""
         if self.device.type == "cuda":
-            from .qsa import warm_tiles
+            from .qsa import warm_rows, warm_tiles
 
             warm_tiles(self.device, self.dtype, self.config.head_dim)
+            c = self.config
+            warm_rows(self.device, self.dtype, c.head_dim, c.num_attention_heads, c.num_key_value_heads, self.qsa[1],
+                      self.qsa[0])
 
     def request_graphs(self):
         """Flat CUDA graphs (graphs.py), built on first use (rounds with a sequence past causal_len in graphs that also
         run QSA's sparse attention); None without CUDA graphs."""
-        if not self.cuda_graphs or self.device.type != "cuda":
+        if not self.cuda_graphs or self.device.type != "cuda" or not self._graphs_fit():
             return None
         if getattr(self, "_graphs", None) is None:
             from .graphs import Qwen4Graphs
@@ -432,7 +471,7 @@ class Qwen4(Qwen35):
                 self.causal_len, b.n_jobs + b.n_branches + 1, int(b.positions.max()) // ratio + 1, self.config.head_dim,
                 self.dtype, job=b.job)
             cfg = self._attn_meta(b)[3]
-            meta.near = near_ranges(r.T, pos, self.causal_len)
+            meta.near = near_ranges(r.T, meta.last, self.causal_len)
             meta.R_near = attn_kernel.block_ranges(*meta.near, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True,
                                                    groups=runs(meta.near.T.cpu().numpy(), by_row=True))
         return meta

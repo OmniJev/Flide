@@ -8,8 +8,9 @@ memory the staging gathers the rows there and copies them in beside the convolut
 
 A round whose sequences are all at most `causal_len` tokens replays a "flat" graph (QSA is causal attention there); one
 with a longer sequence replays a "flats" graph of the same length, whose attention layers also run QSA's choice and
-sparse attention for the far queries (qsa.py), every row of the last layer included. Sessions, media and requests read
-at every position take the packed forward."""
+sparse attention for the far queries (qsa.py), every row of the last layer included. Block attention (a request's
+fourth field True) needs nothing more: the staged key ranges say how far each query sees, and QSA reads that from them
+(qsa.QsaMeta.last). Sessions, media and requests read at every position take the packed forward."""
 from __future__ import annotations
 
 import numpy as np
@@ -19,14 +20,14 @@ from ... import settings
 from ...kernels import attention as attn_kernel
 from ...kernels.fp8 import mm
 from ..base import norm_eps
-from ..qwen35.graphs import RequestGraphs, flat_dims
+from ..qwen35.graphs import _flat_layout, RequestGraphs, flat_dims
 from ..qwen35.ops import ffn, last_qkv, qk_norm_rope, rows_ranges
 from ..qwen35.ops import gate as gate_out
 from .ops import gated_residual, inject, ngram_ids, ple
 
 
 class Qwen4Graphs(RequestGraphs):
-    block_attention = False
+    block_attention = True
     prefix_attention = False
     branch_media = False
 
@@ -61,7 +62,7 @@ class Qwen4Graphs(RequestGraphs):
 
     def flat_shape(self, reqs):
         for r in reqs:
-            if len(r) > 2 and r[2] is not None or len(r) > 3 and r[3] or self.whole(r):
+            if len(r) > 2 and r[2] is not None or len(r) > 3 and r[3] == "prefix" or self.whole(r):
                 return None
         return super().flat_shape(reqs)
 
@@ -135,8 +136,6 @@ class Qwen4Graphs(RequestGraphs):
         if not self.ple_layers or self.ngram_inside:
             return
         self._host_buffers()
-        from ..qwen35.graphs import _flat_layout
-
         lay = _flat_layout(T)
         buf = self.host_flat.numpy()
         col = lambda k: buf[lay[k][0]: lay[k][1]].astype(np.int64)
@@ -185,7 +184,7 @@ class Qwen4Graphs(RequestGraphs):
             ng = torch.from_numpy(np.concatenate(blocks, axis=1).reshape(-1))
             tab = self.bb.ngram[i]
             if tab is not None and tab.device.type != "cpu":   # the table on the device: its rows read there
-                got = tab.index_select(0, ng.to(tab.device)).view(T, -1).to(self.dtype)
+                got = self.bb.ngram_rows(i, ng.to(tab.device)).view(T, -1).to(self.dtype)
                 got.masked_fill_(~torch.from_numpy(real).to(tab.device)[:, None], 0)
                 self.ple_emb[i][:T].copy_(got)
                 continue
@@ -193,7 +192,7 @@ class Qwen4Graphs(RequestGraphs):
             if tab is None:
                 out.zero_()
             else:
-                out.copy_(tab.index_select(0, ng).view(T, -1).to(self.dtype))
+                out.copy_(self.bb.ngram_rows(i, ng).view(T, -1).to(self.dtype))
                 out[~torch.from_numpy(real)] = 0
             self.ple_emb[i][:T].copy_(out, non_blocking=True)
         self.ple_rows[:T].copy_(self.host_rows[:T], non_blocking=True)
@@ -225,7 +224,7 @@ class Qwen4Graphs(RequestGraphs):
                 embs[i] = torch.zeros(T, dim, device=src.device, dtype=self.dtype)
                 continue
             ng = ngram_ids(self.bb.layers[i].ple.ple_embedding, ids, prev).flatten()
-            embs[i] = tab.index_select(0, ng).view(T, -1).to(self.dtype).masked_fill(~real[:, None], 0)
+            embs[i] = self.bb.ngram_rows(i, ng).view(T, -1).to(self.dtype).masked_fill(~real[:, None], 0)
         return embs, rows
 
     # ---- the flat graph's body ------------------------------------------------------------------
@@ -256,7 +255,7 @@ class Qwen4Graphs(RequestGraphs):
 
             qmeta = QsaMeta(f["pos"], f["branch"], r[0], r[1], r[2], r[3], r.stride(1), bb.qsa[0], bb.causal_len,
                             P + B + 1, T // bb.qsa[0] + 1, bb.config.head_dim, self.dtype, job=f["job"])
-            r_near = near_ranges(r, f["pos"], bb.causal_len)
+            r_near = near_ranges(r, qmeta.last, bb.causal_len)
             R_near = attn_kernel.block_ranges(r_near[0], r_near[1], r_near[2], r_near[3], self.attn_cfg["BLOCK_M"],
                                               self.attn_cfg["BLOCK_N"], exact=True, groups=2 * (P + B) + 1)
         if not self.ple_layers:
