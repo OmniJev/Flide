@@ -21,7 +21,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from flide.kernels.attention import attention, block_ranges, block_ranges_ref, config, runs
+from flide.kernels.attention import attention, block_ranges, block_ranges_ref, config, runs, _AMD_NO_RUNS
 
 
 def dense(q, k, v, qm, km, scale, window=0):
@@ -127,6 +127,31 @@ def both(q, k1, v1, k2, v2, qm, k1m, k2m, rq, scale, window, cfg):
     return fast, bool(torch.equal(plain, fast)) and bool(torch.equal(fast, by_range)), split
 
 
+def exact_only(q, k1, v1, k2, v2, qm, k1m, k2m, rq, scale, window, cfg):
+    """Where the kernel stops without per-query ranges (image blocks with a sliding window past head dim 256 in 16 bits,
+    AMD with Triton 3.9): both calls without them must stop; the ranged calls, as `both` returns them."""
+    rq = tight(rq, qm[2], window)
+    tri = {k: v for k, v in cfg.items() if k != "GLUON"}
+    stopped = 0
+    for exact in (False, True):
+        try:
+            attention(q, k1, v1, k2, v2, qm, k1m, k2m,
+                      block_ranges(*rq, cfg["BLOCK_M"], cfg["BLOCK_N"] if exact else 0, exact=exact), scale,
+                      window, tri)
+        except NotImplementedError:
+            stopped += 1
+    qr = torch.stack(rq).int()
+    by_range = attention(q, k1, v1, k2, v2, qm, k1m, k2m, block_ranges(*rq, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True),
+                         scale, window, tri, qranges=qr)
+    split = attention(q, k1, v1, k2, v2, qm, k1m, k2m,
+                      block_ranges(*rq, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True, groups=runs(qr.cpu().numpy())),
+                      scale, window, cfg, qranges=qr)
+    return by_range, stopped == 2, split
+
+
+SKIPPED: list[str] = []   # the cases whose calls without qranges the kernel stops (exact_only)
+
+
 def run(dtype, D, H, Hk, window, device, seed=0) -> bool:
     rng = random.Random(seed)
     tol = 2e-5 if dtype == torch.float32 else 2e-2
@@ -137,14 +162,19 @@ def run(dtype, D, H, Hk, window, device, seed=0) -> bool:
         meta, ranges_q = packed_case(rng, 7, device, blocks=blocks)
         T = meta[0].shape[0]
         q, k, v = (torch.randn(T, h, D, device=device, generator=g).to(dtype) for h in (H, Hk, Hk))
-        out, same, split = both(q, k, v, k, v, meta, meta, meta, ranges_q, D ** -0.5, window, cfg)
+        stop = _AMD_NO_RUNS and blocks and window and D > 256 and dtype != torch.float32
+        out, same, split = (exact_only if stop else both)(q, k, v, k, v, meta, meta, meta, ranges_q, D ** -0.5,
+                                                          window, cfg)
         ref = dense(q, k, v, meta, meta, D ** -0.5, window)
         err = float((out.double() - ref).abs().max())
         err_s = float((split.double() - ref).abs().max())
         good = err <= tol and same and err_s <= tol
         ok &= good
+        runs_ = ("SKIP the calls without qranges (they stop here, as they must)" if same
+                 else "calls without qranges RAN") if stop else f"unmasked runs {'same bits' if same else 'DIFFERENT'}"
+        SKIPPED.extend([f"{name} {dtype} D={D} window={window}"] if stop else [])
         print(f"  {name:7} {str(dtype):15} D={D} H={H}/{Hk} window={window:<4} T={T:<5} max err {err:.2e} "
-              f"unmasked runs {'same bits' if same else 'DIFFERENT'}, job tiles {err_s:.2e} {'ok' if good else 'FAIL'}")
+              f"{runs_}, job tiles {err_s:.2e} {'ok' if good else 'FAIL'}")
 
     Kmax, B, Sb = 512, 5, 48
     k1m, qm, ranges_g, lens = graph_case(rng, Kmax, B, Sb, device)
@@ -211,6 +241,8 @@ def main():
         for D, H, Hk in ((256, 8, 2), (128, 4, 4), (72, 16, 16), (512, 8, 1)):
             for window in (0, 100):
                 ok &= run(dtype, D, H, Hk, window, device)
+    if SKIPPED:   # AMD with Triton 3.9: image blocks with a sliding window past head dim 256 in 16 bits run ranged only
+        print(f"SKIP {len(SKIPPED)} cases' calls without qranges (the kernel stops on them here): {', '.join(SKIPPED)}")
     print("->", "PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 
