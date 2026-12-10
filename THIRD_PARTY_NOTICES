@@ -1,8 +1,8 @@
-flide/kernels/fla holds the forward Gated DeltaNet kernels of flash-linear-attention 0.6.0
-(https://github.com/fla-org/flash-linear-attention), copied with their wrappers and trimmed to the forward
-path (the chunked gated delta rule, its causal convolution, L2 norm, beta sigmoid and gate), and
-flide/kernels/gdn.py contains a Triton kernel derived from two of them:
-chunk_gated_delta_rule_fwd_kernel_h_blockdim64 and chunk_fwd_kernel_o. They are used under the MIT License:
+flide/kernels/fla holds three forward Gated DeltaNet kernels of flash-linear-attention 0.6.0
+(https://github.com/fla-org/flash-linear-attention), copied with their wrappers: the gate's cumulative sum within
+chunks, the fused solve of each chunk and the L2 norm. flide/kernels/gdn.py contains Triton kernels derived
+from two others: chunk_gated_delta_rule_fwd_kernel_h_blockdim64 and chunk_fwd_kernel_o. They are used under the
+MIT License:
 
 MIT License
 
@@ -27,7 +27,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-flide/api/answers.py ports the two confidence functions of typesafe-ai/system-one-adapter-python
+flide/formats/answers.py ports the two confidence functions of typesafe-ai/system-one-adapter-python
 (https://github.com/typesafe-ai/system-one-adapter-python). They are used under the MIT License:
 
 MIT License
@@ -51,6 +51,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+flide/apple/kernels/gdn.py adapts the Gated DeltaNet Metal kernels of mlx-lm's mlx_lm/models/gated_delta.py
+(https://github.com/ml-explore/mlx-lm, the file at that path up to commit c4c9c762, mlx_lm/kernels/gated_delta.py
+since), whose license its docstring carries. It is used under the MIT License:
+
+Copyright © 2023 Apple Inc.
 
 
 flide/kernels/prebuilt/cuda_utils holds builds of Triton's CUDA driver module (driver.c) from
@@ -101,14 +108,15 @@ Copyright (c) 2026 Florian Standhartinger and contributors. Both are used under 
 flide/backbones/lfm3/vision.py ports the LFM3-VL vision encoder and multimodal projector of Hugging Face
 transformers (https://github.com/huggingface/transformers, commit 69da1b47, src/transformers/models/lfm3_vl/
 modeling_lfm3_vl.py), and lfm3_picture in plugins/d1 its image processor (image_processing_lfm3_vl.py), in the
-copies LiquidAI/d1-2B ships. They are used under the Apache License, Version 2.0, whose text is in LICENSE:
+copies LiquidAI/d1-2B ships; flide/backbones/lfm3/audio.py ports the LFM3-Omni audio encoder and projector of the
+same commit (modeling_lfm3_omni.py), in the copy LiquidAI/d1-Omni-2B ships. They are used under the Apache License, Version 2.0, whose text is in LICENSE:
 
 Copyright 2026 The HuggingFace Team. All rights reserved.
 
 
 plugins/qwen_audio_jev ports the prompt, the audio reading and the audio encoders and adaptors of Qwen-Audio-Jev
 (https://github.com/QwenAudio/Qwen-Audio-Jev, commit 144576d: protocol.py, hf/processing_jev.py, hf/audio_jev.py,
-hf/modeling_jev.py). They are used under the MIT License, whose text is above:
+hf/modeling_jev.py, hf/streaming_jev.py). They are used under the MIT License, whose text is above:
 
 Copyright (c) 2026 Qwen-Audio-Jev Contributors
 
@@ -134,3 +142,162 @@ CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE 
 PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+
+plugins/flexdm ports the prompt layout, read-twice rule, option reversal and temperatures of FlexDM's reader
+(https://github.com/1000luca/FlexDM, as huggingface.co/1000luca/FlexDM-LoRA-v2.1 ships it in code/jevlab, revision
+09c13a5: reader.py, vllm_reader.py, vllm_lora_reader.py). They are used under the MIT License, whose text is above:
+
+Copyright (c) 2026 1000luca
+
+For apertixai/cerno-31b-v1 it follows the adaptation of that reader in Cerno's inference code
+(https://github.com/apertixsk/cerno-inference, commit 4673f69: evals/decision_index/engine_fdm.py), used under the
+Apache License, Version 2.0, whose text is in LICENSE.
+
+
+plugins/cerno ports the read-twice rules, option reversal, temperatures and readouts of Cerno's inference code
+(https://github.com/apertixsk/cerno-inference, commit 4673f69: evals/decision_index/engine.py, engine_text.py,
+engine_vl.py), and flide/formats/known/apertixai__cerno.json, which plugins/cerno reads, the decider prompt layout
+that code vendors from Mapika/decider (https://github.com/Mapika/decider, commit 1c15a48: decider/prompt.py,
+decider/systemone.py), Copyright 2026 Mark Marosi. Both are used under the Apache License, Version 2.0, whose text is in
+LICENSE. flide/formats/known/sthanika-ai__sieve.json holds the same decider layout as sthanika-ai/Sieve-31B's
+serving runs it, from the decider-ai package 1.6.0 (https://pypi.org/project/decider-ai/1.6.0/, Mapika/decider),
+Copyright 2026 Mark Marosi, under the same license.
+
+
+plugins/sieve ports the prompt layout, block attention rule, option rotation and calibration of Sieve's letter readout
+(https://github.com/sthanika-ai/Sieve, commit 3fbe1dd, sieve 0.5.3: sieve/letters, sieve/calibration.py). They are used
+under the Apache License, Version 2.0, whose text is in LICENSE:
+
+Copyright 2026 The Sieve Authors
+
+
+plugins/tdecision ports the prompt rendering and label set of T-Decision's adapter (https://huggingface.co/t-tech/
+T-Decision-1-0.8B, src/tdecision_adapter.py and new256-profile.json, as each T-Decision-1 checkpoint ships them). They
+are used under the Apache License, Version 2.0, whose text is in LICENSE.
+
+
+The plugins below port the prompt rendering, labels and readout rules of each family's own release, as the docstring
+of each names them. They are used under the Apache License, Version 2.0, whose text is in LICENSE:
+
+plugins/d3: vllm-sr/d3-ultra (https://huggingface.co/vllm-sr/d3-ultra, revision ccdcfa61) and vllm-sr/d3-turbo
+(revision 9df220de): d3_format.py, d3_runtime.py. Copyright 2026 vLLM Semantic Router Team. The same d3 prompt layout is
+flide/formats/known/autotrust__autotrust-jev.json.
+
+plugins/decision2: vllm-sr/Decision-2.0-Kai-0.6B (https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B, revision
+cc7f30cd): decision2/_vendor/dev2model/decision_model.py, decision2/api.py.
+
+plugins/knowline: PelaAI/KnowLine-26B-A4B-Gen2.5 (https://huggingface.co/PelaAI/KnowLine-26B-A4B-Gen2.5, revision
+8a7cbe58): knowline_server.py, knowline_layout.py.
+
+plugins/pplx: perplexity-ai/pplx-decider-v1.2 (https://huggingface.co/perplexity-ai/pplx-decider-v1.2, revision
+9ae201ab): source/src/pplx_decider/protocol.py, model.py.
+
+plugins/searchjev: EvoScientist/SearchJev (https://github.com/EvoScientist/SearchJev, commit 054ea81d):
+training/prompting.py, training/labels.py, training/schema.py.
+
+plugins/sigma: logitshq/Logits-Sigma-1 (https://huggingface.co/logitshq/Logits-Sigma-1, revision 5ee69b5a):
+code/logits_decision/prompt.py, engine_vllm.py. Copyright 2026 Logits (logitshq).
+
+plugins/torchcast: torchcast-ai/torchcast-decision-27b (https://huggingface.co/torchcast-ai/torchcast-decision-27b,
+revision 08645834): torchcast_decision/jevfmt.py, model.py. Copyright 2026 StartLux Labs; modifications copyright 2026
+Torchcast AI.
+
+plugins/turion: turion-ai/turion-jev-31b (https://huggingface.co/turion-ai/turion-jev-31b, revision f981bc17):
+code/turion_jev/prompt.py, predictor.py, schema.py, prompt_config.json. Copyright 2026 Turion AI (https://turion.ai).
+
+plugins/wald: org2ai/Wald-26B-A4B (https://huggingface.co/org2ai/Wald-26B-A4B, revision 4a5d0b94):
+reference/eval/systemone_vllm.py, reference/eval/vllm_letter.py, reference/kev/api.py. Copyright 2026 the Wald authors.
+
+plugins/strands: strands-labs/strands-decider (https://github.com/strands-labs/strands-decider, commit 6d85079c):
+src/strands_decider/core/prompt.py, readout.py.
+
+plugins/karpo: machinepulse-ai/karpo-decision (https://github.com/machinepulse-ai/karpo-decision, commit 291b7116):
+src/karpo_decision/templates.py, blocks.py, encoding.py. Copyright 2026 MachinePulse Pte. Ltd.
+
+plugins/kev: jaredpalmer/kev (https://github.com/jaredpalmer/kev, commit 0588f85f) and its Drex fork
+nace-ai/drex-decision-models (https://github.com/nace-ai/drex-decision-models, commit d2fd26cd): kev/api.py,
+kev/model.py, and drex_max/model.py for flide/formats/known/nace-ai__drex-max.json. Copyright 2026 Jared Palmer.
+
+plugins/autotrust: autotrust/JEV-9B (https://huggingface.co/autotrust/JEV-9B, revision 7ac669b8):
+vl/serve_decide.py, chat_template.jinja.
+
+plugins/clef: Cloudflare/clef-flash (https://huggingface.co/Cloudflare/clef-flash, revision fb4417d3):
+joint_schema_model.py. The copyright line of its LICENSE: Copyright 2026 Alibaba Cloud.
+
+plugins/intern_decision: internlm/Intern-Decision-4B (https://huggingface.co/internlm/Intern-Decision-4B, revision
+38c9dafb): inference.py. Copyright 2026-2027 Shanghai AI Laboratory.
+
+plugins/jeffan: tattrongvu/Jeffan-4B-2010 (https://huggingface.co/tattrongvu/Jeffan-4B-2010, revision 937a008f):
+inference/jeffan_engine/render.py, engine.py. Copyright 2026 tattrongvu.
+
+plugins/xor: juspay/Xor-26B-A4B (https://huggingface.co/juspay/Xor-26B-A4B, revision e4d0e994):
+serving/xn_base_server.py.
+
+The prompt layouts below (flide/formats/known) hold the prompt text of each checkpoint's own code. They are used
+under the Apache License, Version 2.0, whose text is in LICENSE:
+
+andyzhang232__ajev-gemma4-12b-lora7.json: cmzy/ajev-infer (https://github.com/cmzy/ajev-infer, commit e2e723ab),
+ajev/lm/prompt.py. Copyright 2026 cmzy.
+
+chinhnc__quyet-1.0-large.json, chinhnc__quyet-1.0-medium.json: ncchinh/quyet (https://github.com/ncchinh/quyet, commit
+d41fa079). Its NOTICE asks that redistributions keep it:
+
+    Quyet by Chinh Nguyen
+    Copyright 2026 Chinh Nguyen
+
+frontiersmind__lumma-fev.json: the lumma-fev package 0.2.0 (https://pypi.org/project/lumma-fev/). Copyright 2026
+FrontiersMind.
+
+misa-core__linne-fern.json: MISA-core/linne-fern-1-0 (https://huggingface.co/MISA-core/linne-fern-1-0, revision
+2d505d58), linne_engine.py.
+
+skypanther__synack-decide.json: syn-ack-ai/synack-decide (https://github.com/syn-ack-ai/synack-decide, commit a0c56dcf),
+common.py.
+
+theunnecessarythings__jade.json: theunnecessarythings/JADE (https://huggingface.co/theunnecessarythings/JADE, revision
+8e9f9a3a), jade/decision_prompt.py. Copyright 2026 Sreeraj Ramachandran.
+
+ainvest-world__ainvest-decision.json: Ainvest-World/Ainvest-Decision-27b-v1.0
+(https://huggingface.co/Ainvest-World/Ainvest-Decision-27b-v1.0, revision 96599823), ainvest_decision/core.py.
+
+bespokelabs__bespoke-nimble.json: bespokelabs/Bespoke-Nimble-9B (https://huggingface.co/bespokelabs/Bespoke-Nimble-9B,
+revision bd792f44), extended_schema.py, parallel_schema.py, schema_config.json. The copyright line of its LICENSE:
+Copyright 2026 Alibaba Cloud.
+
+moganai__mogan-decision.json: the decisions v1 prompt protocol of invergent-ai/surogate
+(https://github.com/invergent-ai/surogate, commit 30b07e85: docs/inference/decisions.md,
+csrc/src/testing/serve/fixtures/serve/decisions_v1/make_golden.py), as moganai/mogan-decision-31B-it
+(https://huggingface.co/moganai/mogan-decision-31B-it, revision 676d52d1) runs it in code/gemma_protokol.py.
+
+maincode__matilda-decision.json: Maincode/matilda-decision-v1 (https://huggingface.co/Maincode/matilda-decision-v1,
+revision be495428), matilda_decision_runtime.py.
+
+perplexity-ai__pplx-decider-v1.1.json: perplexity-ai/pplx-decider-v1.1-27b
+(https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b, revision 14c9d901).
+
+The following are used under the MIT License, whose text is above:
+
+plugins/open_jev ports the candidate prompts of Open-Jev (https://github.com/Zefan-Cai/Open-Jev, commit bd411888,
+jev/api.py). Copyright (c) 2026 Open-Jev contributors.
+
+plugins/thisthat ports the prompt layouts of This-That (https://github.com/FLock-io/this-that-model, commit 6af11c63,
+thisthat/prompt.py). Copyright (c) 2026 Zehua Cheng, Wei Dai, Jiahao Sun; University of Oxford and FLock.io.
+
+plugins/jdi follows the image downscaling of JDI-Decision-V1's inference helpers
+(https://huggingface.co/JoyIndustrial/JDI-Decision-V1, revision dacb7851, inference/_images.py). Copyright (c) 2026
+Apolinário Passos. Its prompt layout, flide/formats/known/joyindustrial__jdi-decision.json, and its OCR note follow
+d3_format.py and ocr_inference/ocr.py of the same revision, whose model card gave the Apache License, Version 2.0.
+
+The AutoJev prompt (https://github.com/denis-pplx/autojev, commit ee63c151, src/autojev/model.py), Copyright (c) 2026
+Denis Yarats, is the prompt text of final-bench__darwin-rsi-decision.json, final-bench__darwin-ztc.json,
+eljiwo__jiwo.json, frontiersmind__lumma-fev.json, taoszhang__visionjev.json, ainvest-world__ainvest-decision.json,
+maincode__matilda-decision.json, nace-ai__drex-max.json, perplexity-ai__pplx-decider-v1.1.json,
+theunnecessarythings__jade.json and lycheeai__lychee.json.
+
+eljiwo__jiwo.json also follows jiwidi/jiwo (https://github.com/jiwidi/jiwo, commit e64d3622, src/jiwo/prompting.py).
+Copyright (c) 2026 jiwidi.
+
+wangsenqwq__senova.json follows Senova's inference code (https://github.com/wswsddd/inference-code, commit 196b02f8).
+Copyright (c) 2026 Apolinário Passos.
+

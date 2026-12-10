@@ -28,8 +28,8 @@ its own media (Plan.vision a list).
 A checkpoint whose release ships the typed questions (d1-2B, d1-Omni-2B: its pointer.py, box.py and parsing.py) also
 answers text, number and date reads from the state, numbers estimated on a range, a box or every box of a thing in the
 request's one picture, and a choice with `multiple` (reads.py). The release's code for these is ported in the package
-flide-d1-typed, installed apart under the LFM Open License; without it such a checkpoint refuses typed questions
-with a message naming the package, and answers the other three types as before.
+flide-contrib, installed apart (d1_typed, under the LFM Open License); without it such a checkpoint refuses
+typed questions with a message naming the package, and answers the other three types as before.
 """
 from __future__ import annotations
 
@@ -38,13 +38,19 @@ import io
 import json
 import math
 import re
+import wave
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import torch
+import transformers
+from PIL import Image
 
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
-from flide.formats.base import Format, Plan, Read
+from flide.formats.base import Format, Plan, Read, media_bytes
 
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 BREAK = "\u200b"
@@ -59,8 +65,8 @@ POOL = ([chr(c) for c in range(ord("A"), ord("Z") + 1)] + [f"{i:02d}" for i in r
 PLACEHOLDER = re.compile(r"^opt\d+$")
 VISION_START, IMAGE, VISION_END, AUDIO = "<|vision_start|>", "<|image|>", "<|vision_end|>", "<|audio|>"
 SPOKEN = "\ue000"   # a spoken question's place in its text until its clip's markup replaces it
-TYPED_PACKAGE = ("typed questions on d1 need the package flide-d1-typed (LFM Open License v1.0): "
-                 "pip install flide-d1-typed")
+TYPED_PACKAGE = ("typed questions on d1 need the package flide-contrib (LFM Open License v1.0): "
+                 "pip install flide-contrib")
 # LFM3-Omni's feature extractor (Lfm3OmniFeatureExtractor), overridden by processor_config.json
 LFM3_AUDIO = {"feature_extractor_type": "Lfm3OmniFeatureExtractor", "feature_size": 128, "sampling_rate": 16000,
               "n_fft": 400, "hop_length": 160, "win_length": 400, "log_floor": -12.0, "normalization_offset": 4.0,
@@ -90,7 +96,6 @@ def lfm3_picture(image, s: dict):
     """One RGB picture as LFM3-VL's processor gives it: resized (bicubic, antialiased, on its 8-bit pixels) to a grid of
     whole merge blocks, rescaled and normalized in float32, cut into patches in merge-block order, each patch repeated
     over the temporal axis. Returns (pixel_values [patches, 3 * t * p * p], image_grid_thw [1, 3], its tokens)."""
-    import torch
     from torchvision.transforms.v2 import functional as tvF
 
     p, m, t = s["patch_size"], s["merge_size"], s["temporal_patch_size"]
@@ -109,12 +114,6 @@ def lfm3_picture(image, s: dict):
 def read_wav(ref: str):
     """A clip's samples (channels, samples) in float32 and its rate, from a data URL or base64 string of a 16-bit PCM
     WAV file."""
-    import wave
-
-    import numpy as np
-
-    from flide.formats.base import media_bytes
-
     if not isinstance(ref, str):
         raise ValueError("audio: each clip is a data URL or base64 string of a WAV file")
     try:
@@ -131,9 +130,6 @@ def resampled(wave, rate: int, target: int, zeros: int = 6, rolloff: float = 0.9
     """A mono float32 waveform at `target` (channels averaged), resampled as the release's media.resampled (torchaudio's
     `functional.resample` by default: a Hann-windowed sinc over `zeros` zero crossings, cut at `rolloff` of the lower
     Nyquist, one filter per output phase)."""
-    import numpy as np
-    import torch
-
     wave = np.asarray(wave, dtype=np.float32)
     if wave.ndim == 2:   # (channels, samples) or (samples, channels): a clip never has more channels than samples
         wave = (wave.T if wave.shape[0] > wave.shape[1] else wave).mean(0)
@@ -157,8 +153,6 @@ def lfm3_audio(wave, s: dict, mel):
     """One mono clip at the extractor's rate as LFM3-Omni's feature extractor gives it: right-padded to whole hops, its
     power spectrogram (Hann window, no centering) through the mel filters `mel` [bins, mels], log10 floored, shifted
     and scaled, in float32. Returns (features [mels, frames], its tokens: one per `encoder_stride` frames)."""
-    import torch
-
     x = torch.as_tensor(wave, dtype=torch.float32)
     n, fft, hop = x.shape[0], s["n_fft"], s["hop_length"]
     padded = fft if n < fft else n + (-(n - fft) % hop)
@@ -212,8 +206,6 @@ class D1(Format):
     max_choice_options = 255
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 262144):
-        import transformers
-
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True,
                                                                                      trust_remote_code=False)
@@ -249,11 +241,11 @@ class D1(Format):
             from .reads import TYPED_TYPES
 
             self.question_types = Format.question_types | TYPED_TYPES
-            self.typed_package = importlib.util.find_spec("flide_d1_typed") is not None
+            self.typed_package = importlib.util.find_spec("flide_contrib") is not None
         if "text" in self.question_types and self.typed_package:
-            from flide_d1_typed.box import EDGE_READS
-            from flide_d1_typed.calibration import Calibration
-            from flide_d1_typed.prompt import PROMPTS
+            from flide_contrib.d1_typed.box import EDGE_READS
+            from flide_contrib.d1_typed.calibration import Calibration
+            from flide_contrib.d1_typed.prompt import PROMPTS
 
             tok = self.tokenizer
             tok.d1_codes, tok.d1_numbers = self.codes, bool(raw.get("d1_numbers", False))
@@ -278,8 +270,6 @@ class D1(Format):
     def processor(self):
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
@@ -416,7 +406,6 @@ class D1(Format):
         qs = list(request.questions.items())
         if not qs:
             raise ValueError("no questions")
-        from .reads import is_typed
 
         typed = any(is_typed(q) for _, q in qs)
         if typed and "text" not in self.question_types:
@@ -441,7 +430,6 @@ class D1(Format):
         if self.set_size:   # "set": the state and up to set_size questions one sequence, every one read at its end
             media, pictures = "", {}
             if refs:   # LFM3-VL: the pictures head the state of every sequence, as its processor writes them
-                import torch
 
                 from flide.formats.next_token import NextToken
 
@@ -526,7 +514,6 @@ class D1(Format):
         w, h = image.size
         if w * h <= self.max_pixels:
             return image
-        from PIL import Image
 
         s = math.sqrt(self.max_pixels / (w * h))
         return image.resize((max(1, int(w * s)), max(1, int(h * s))), Image.Resampling.BICUBIC)
@@ -546,8 +533,6 @@ class D1(Format):
         frame mask, as the release joins them; None without any."""
         out = dict(pictures)
         if clips:
-            import torch
-
             frames = max(f.shape[-1] for f, _ in clips)
             x = torch.full((len(clips), clips[0][0].shape[0], frames), float(self.audio_settings["padding_value"]))
             m = torch.zeros((len(clips), frames), dtype=torch.long)
@@ -562,7 +547,6 @@ class D1(Format):
         """The feature extractor's settings from processor_config.json (LFM3-Omni), and its mel filters."""
         s = getattr(self, "_audio_settings", None)
         if s is None:
-            import torch
             from transformers.audio_utils import mel_filter_bank
 
             p = Path(self.model_dir) / "processor_config.json"
@@ -591,10 +575,6 @@ class D1(Format):
         return s
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
-        import torch
-
-        from .reads import TypedData, answers as typed_answers
-
         if isinstance(plan.data, TypedData):
             usage = Usage(input_tokens=plan.tokens, output_tokens=0)
             return (SystemOneResponse(model="", answers=typed_answers(self, request, plan, outputs), usage=usage),
@@ -637,6 +617,6 @@ class D1(Format):
         return make_score(list(q.criteria), probs)
 
 
-from . import omni  # noqa: E402,F401  (d1-omni-600M: a family and a backbone of its own)
+from .reads import TypedData, answers as typed_answers, is_typed
 
 # SPDX-License-Identifier: Apache-2.0

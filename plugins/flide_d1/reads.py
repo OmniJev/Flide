@@ -4,13 +4,16 @@ answer slots (`prompt.suffix_layout`), and a sequence is read at every slot; a s
 state positions too, which the read's start and end slots point into (`pointer`). A code slot scores its token groups
 in float32 off the output head, as the other questions do. The answers are the release's (`answers`), through its
 calibration tables. The prompt, readouts, pointer and answers are the release's, ported in the package
-flide-d1-typed (installed apart, under the LFM Open License); the noul, choice and score questions of a request are
-planned and answered as before.
+flide-contrib (installed apart; d1_typed, under the LFM Open License); the noul, choice and score questions of a
+request are planned and answered as before.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
+
+import torch
 
 from flide.api.schema import (BoxAnswer, BoxesAnswer, ChoicesAnswer, DateAnswer, EstimateAnswer, NumberAnswer,
                                    TextAnswer)
@@ -27,7 +30,7 @@ def is_typed(q) -> bool:
 
 def as_question(q, said: Any):
     """The release's class for a typed question of the request; `said`, its instructions as the text writes them."""
-    from flide_d1_typed import prompt as tp
+    from flide_contrib.d1_typed import prompt as tp
 
     if q.type == "number" and q.range is not None:
         return tp.Estimate(said, q.range[0], q.range[1], q.step, q.unit)
@@ -58,13 +61,13 @@ class Asked:
 class TypedData:
     asked: list[Asked]
     slots: list[int]          # per sequence, its slot rows (its state positions follow)
-    maps: list[Any]           # per sequence, its state positions (`flide_d1_typed.pointer.StatePositions`) or None
+    maps: list[Any]           # per sequence, its state positions (`d1_typed.pointer.StatePositions`) or None
     context: str              # the state's text, which read numbers and dates are parsed against
 
 
 def check(fam, qs, pictures: int) -> None:
     """What the release refuses of typed questions on this checkpoint."""
-    from flide_d1_typed import prompt as tp
+    from flide_contrib.d1_typed import prompt as tp
 
     most = tp.most_blocks(fam.tokenizer)
     for name, q in qs:
@@ -81,8 +84,8 @@ def set_plan(fam, qs, state, head: str, voices, groups, spoken: str, read_head: 
     questions after the state, the first tokenized with it, each further one after `QUESTION:\\n`, read at every
     slot; a sequence holding a read also at its state positions, after its slots. `spoken`: the placeholder of a
     spoken question's text; `read_head`: the head every sequence is read through."""
-    from flide_d1_typed import pointer as tpp
-    from flide_d1_typed import prompt as tp
+    from flide_contrib.d1_typed import pointer as tpp
+    from flide_contrib.d1_typed import prompt as tp
 
     tok = fam.tokenizer
     enc = lambda s: tok.encode(s, add_special_tokens=False)
@@ -134,11 +137,9 @@ def set_plan(fam, qs, state, head: str, voices, groups, spoken: str, read_head: 
 def answers(fam, request, plan, outputs) -> dict:
     """Every question's answer off a typed plan's reads: `fam._answer` for a noul, choice or score, the release's
     `answer` for a typed one."""
-    import torch
-
-    from flide_d1_typed import answers as ta
-    from flide_d1_typed import pointer as tpp
-    from flide_d1_typed import prompt as tp
+    from flide_contrib.d1_typed import answers as ta
+    from flide_contrib.d1_typed import pointer as tpp
+    from flide_contrib.d1_typed import prompt as tp
 
     data: TypedData = plan.data
     tok = fam.tokenizer
@@ -198,8 +199,8 @@ def answers(fam, request, plan, outputs) -> dict:
 
 
 def table_key(s) -> tuple:
-    """What a code slot's token groups depend on (`flide_d1_typed.prompt.readout_ids`)."""
-    from flide_d1_typed import prompt as tp
+    """What a code slot's token groups depend on (`flide_contrib.d1_typed.prompt.readout_ids`)."""
+    from flide_contrib.d1_typed import prompt as tp
 
     if isinstance(s, tp.Number):
         return ("number", s.grid.low, s.grid.high, s.grid.size, s.scale)
@@ -213,15 +214,11 @@ def table_key(s) -> tuple:
 def table(fam, key: tuple, asked: Asked, slot: int, device):
     """A readout table on `device`, made once: every token its groups score, and each group's forms as positions among
     them (a short group repeating its first form)."""
-    from collections import OrderedDict
-
     cache = fam.__dict__.setdefault("_tables", OrderedDict())   # the latest TABLES (options are the request's own)
     if (key, device) in cache:
         cache.move_to_end((key, device))
     else:
-        import torch
-
-        from flide_d1_typed import prompt as tp
+        from flide_contrib.d1_typed import prompt as tp
 
         groups = [list(g) for g in key[1]] if key[0] == "groups" else tp.readout_ids(fam.tokenizer, asked.slots[slot])
         tokens = list(dict.fromkeys(t for g in groups for t in g))
