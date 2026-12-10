@@ -50,7 +50,13 @@ def _build(name, src, srcdir, library_dirs, include_dirs, libraries):
     raise RuntimeError(
         f"flide ships no prebuilt {name} for Triton {triton.__version__} on Python "
         f"{sys.version.split()[0]} ({ext}), and no C compiler (gcc or clang) is installed. Install a compiler "
-        f"and the Python headers, or a Triton release flide ships for (3.7, 3.8).")
+        f"and the Python headers, or a Triton release flide ships for ({', '.join(shipped())}).")
+
+
+def shipped() -> list[str]:
+    """The Triton releases whose driver module the package carries, as their TRITON_VERSION files name them."""
+    names = {f.read_text().strip() for f in STORE.glob("*/TRITON_VERSION")}
+    return sorted(names, key=lambda v: tuple(map(int, v.split("."))))
 
 
 def install() -> None:

@@ -165,6 +165,22 @@ def main():
             and kcache._config(b) == old
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} an earlier bundle's picks are held for an export, xz or gzip")
+    with tempfile.TemporaryDirectory() as c:   # the first export for a new Triton: another Triton's picks
+        other = old
+        man = {"format": kcache.FORMAT, "triton": "0.0.1", "target": tdict, "kernels": [],
+               "tuning": {f"{__name__}:_wrapped": [[[3072, "torch.float32", "torch.float32"], other]]}}
+        kcache._write(Path(c) / "old_triton.tar.xz", man, {})
+        held = kcache.hold_picks(c, target=tdict)
+        got = _tuned.cache.get((3072, "torch.float32", "torch.float32"))
+        same = {**man, "triton": triton.__version__,
+                "tuning": {f"{__name__}:_wrapped": [[[6144, "torch.float32", "torch.float32"], pick]]}}
+        kcache._write(Path(c) / "this_triton.tar.xz", same, {})
+        held2 = kcache.hold_picks(c, target=tdict)   # both there: this Triton's only
+        mine = _tuned.cache.get((6144, "torch.float32", "torch.float32"))
+        ok = held == 1 and got is not None and kcache._config(got) == other and held2 == 1 and mine is not None \
+            and kcache._config(mine) == pick
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'} another Triton's picks when none for this one; this Triton's first")
     print("ALL PASS" if not fails else f"{fails} FAILED")
     sys.exit(1 if fails else 0)
 
