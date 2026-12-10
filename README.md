@@ -164,10 +164,31 @@ The last three columns say how much faster Flide answers one request than the en
 | Option | What it does |
 |---|---|
 | `--session-cache-gb 40` | keeps the states of earlier requests, so an agent's next step reads only what is new |
+| `--experimental-prefix-tree` | `[experimental]` opt-in single-pass prefix-tree forking and Patricia `RadixKVArena` (default off; bit-exact FP32 checkpoints; leaves default 2-span kernels untouched) |
+| `--session-mark-dtype bf16` | `[experimental]` halves Gated DeltaNet checkpoint HBM under `--experimental-prefix-tree` (default `fp32` for bit-exactness; refused with `--batch-invariant`) |
 | `--batch-invariant` | the same bits for a request whatever it is batched with, at some cost in speed |
 | `--quantize fp8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in FP8 on NVIDIA Ada, Hopper and Blackwell GPUs |
 | `--quantize int8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in int8 on NVIDIA Ampere and later GPUs and on AMD Instinct GPUs, with `--batch-invariant` the same bits at any load |
 | `--frontends 2` | HTTP, rendering and tokenizing in two processes of their own, for many clients |
+
+### Experimental: Prefix-Tree Forking & Patricia `RadixKVArena`
+
+Pass `--experimental-prefix-tree` (optionally with `--session-mark-dtype bf16`) to enable opt-in multi-level prefix-tree forking and a Patricia-compressed `RadixKVArena`:
+
+```bash
+flide serve OmniJev/OneJev1.6-4B --session-cache-gb 16 --experimental-prefix-tree
+flide serve OmniJev/OneJev1.6-4B --session-cache-gb 16 --experimental-prefix-tree --session-mark-dtype bf16
+```
+
+- **Default path untouched:** With the flag off, Flide runs its unchanged 2-span kernels and `/v1/models` omits any experimental metadata.
+- **Single-pass tree forking & CUDA graphs:** Shared system prompts, rubrics, and document trunks across concurrent requests execute once in static CUDA-graphed `("tree", T)` / `("mtree", T)` buckets backed by fixed CUDA VMM page addresses (`attention_tree.py` + `gdn.flat`).
+- **Hybrid Patricia `RadixKVArena`:** Full-attention KV pages deduplicate per 64-token block while Gated DeltaNet recurrent checkpoints (`fp32` default; optional `bf16` halves mark HBM) sit at page boundaries and are evicted via scan-resistant SLRU.
+- **Multimodal prefix resume:** Images and videos salt every overlapping block hash via content digests (`media_keys`) and cache merged vision embeddings in `VisionEmbeddingCache`, skipping repeated ViT runs on cached screenshots with zero cross-image aliasing.
+- **Measured on NVIDIA H100 80GB (`BF16`, `DecisionX v0.4`):**
+  - `OneJev1.6-0.8B` W4 shared-rubric burst: `226.3` → `648.7 d/s` cold (`2.87×`, CUDA graph) and `746.0 d/s` warm (`3.30×`), `0` flips.
+  - `OneJev1.6-4B` W4 shared-rubric burst: `49.7` → `192.3 d/s` cold (`3.87×`, CUDA graph) and `433.8 d/s` warm (`8.73×`); W5 8-step agent HBM cut `3.0×` (`2218 MB` → `1012 MB` `fp32`, `735 MB` `bf16`, `0` flips); live multimodal W6 `0.000000` max diff (`0` flips).
+  - `kev-27b` W4 warm burst: `8.7` → `365.1 d/s` (`41.99×`), `0.000000` max diff (`fp32`, `0` flips); W5 `1.42×` faster (`1321 ms` → `929 ms`).
+  - Live HTTP `DecisionX v0.4` (`OneJev1.6-4B`, `W1–W6`, 36 bundles / 330 questions): Gate 1 passed (`max TVD = 0.004985`, `0` flips), Gate 2 `100%` accuracy (`0.00121` Brier).
 
 ## License
 
