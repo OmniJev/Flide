@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import shutil
 import tarfile
 import tempfile
 import time
@@ -17,8 +18,16 @@ log = logging.getLogger("flide.kernels")
 
 
 def export(args) -> None:
-    """Warm each model in a fresh cache directory and pack every kernel that ran."""
+    """Warm each model in a fresh cache directory and pack every kernel that ran; the directory goes once they are packed
+    (or the export stops)."""
     tmp = tempfile.mkdtemp(prefix="flide-kernels-")
+    try:
+        _export(args, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _export(args, tmp: str) -> None:
     os.environ["TRITON_CACHE_DIR"] = tmp
     os.environ["TRITON_STORE_BINARY_ONLY"] = "1"
     os.environ["TRITON_DISABLE_LINE_INFO"] = "1"   # line tables name this machine's source paths
@@ -51,7 +60,7 @@ def export(args) -> None:
             own()
         log.info("%s warm in %.1fs, %d kernels so far (%d of them at other counts)", model, time.perf_counter() - t0,
                  len(rec.seen), len(rec.seen) - n)
-        del eng, calls
+        del eng, calls, own   # `own` is bound to the backbone: kept, it holds the model through the next one's load
         gc.collect()
         torch.cuda.empty_cache()
     knobs.runtime.jit_post_compile_hook = None
