@@ -28,6 +28,10 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import torch
+
+from .merge import _key
+
 log = logging.getLogger("flide.online")
 
 
@@ -86,8 +90,6 @@ def _adds(plan, seen: set, keep: bool = True) -> int:
     """Tokens a plan adds to a round: its branches alone when a plan of the round already has its prefix, as the
     engine runs those as one plan, the prefix once (merge.py; without the session cache, whose rounds are `_take_ordered`
     and share their prefixes through it); `keep` records its prefix in `seen`."""
-    from .merge import _key
-
     key = _key(plan) if getattr(plan, "prefix", None) else None
     if key is not None and key in seen:
         return plan.tokens - len(plan.prefix)
@@ -151,6 +153,8 @@ class Batcher:
         self._busy = 0.0
         self._last = 0.0
         self.q = _Pending()
+        self._parts: dict = {}   # a live stream's key -> the future of its last part handed in
+        self._parts_lock = threading.Lock()
         self._local = threading.local()
         self._planners = PlannerPool(planners, self._init_planner)
         self.rounds = 0
@@ -198,12 +202,43 @@ class Batcher:
         self._planned(-1)
 
     def forward(self, plan) -> cf.Future:
-        """Head outputs of one plan, as `Format.finish` takes them."""
+        """Head outputs of one plan, as `Format.finish` takes them. A live stream's part goes into the queue once the
+        parts of its stream handed in before it are done, so the parts run in the order they reach the batcher,
+        however many front ends they came through."""
         item = _Item(plan, cf.Future())
         item.future.add_done_callback(lambda f: f.cancelled() and self.q.discard(f))
-        self.q.put(item)
+        key = plan.stream.key if getattr(plan, "stream", None) is not None else None
+        if key is None:
+            self.q.put(item)
+        else:
+            self._after_parts(key, item)
         self._planned(-1)
         return item.future
+
+    def _after_parts(self, key, item: _Item) -> None:
+        """Queue a stream's part when its stream's gate opens; its own gate opens when it is done (or, cancelled while
+        it waited, at once): the part after a cancelled one still waits for the one before."""
+        gate: cf.Future = cf.Future()
+        with self._parts_lock:
+            before, self._parts[key] = self._parts.get(key), gate
+
+        def open_gate(_=None):
+            with self._parts_lock:
+                if self._parts.get(key) is gate:
+                    del self._parts[key]
+            gate.set_result(None)
+
+        def start(_=None):
+            if item.future.cancelled():
+                open_gate()
+            else:
+                item.future.add_done_callback(open_gate)
+                self.q.put(item)
+
+        if before is None:
+            start()
+        else:
+            before.add_done_callback(start)
 
     def cancel_forward(self, future: cf.Future) -> None:
         future.cancel()
@@ -212,7 +247,8 @@ class Batcher:
         """What this batcher has served since start, and where the GPU thread's time went."""
         return {"rounds": self.rounds, "requests": self.requests, "planning": self._planning,
                 "queue_s": round(self.queue_s, 3), "forward_s": round(self.forward_s, 3),
-                "max_round": self.max_round, "avg_round": round(self.requests / self.rounds, 2) if self.rounds else 0.0}
+                "max_round": self.max_round, "avg_round": round(self.requests / self.rounds, 2) if self.rounds else 0.0,
+                "streams": streams.stats() if (streams := getattr(self.engine, "streams", None)) is not None else None}
 
     # ---- GPU thread ------------------------------------------------------------------------------
 
@@ -291,10 +327,11 @@ class Batcher:
         return items
 
     def _loop(self):
-        import torch
-
         device = self.engine.backbone.device
-        if getattr(device, "type", None) == "cuda":   # an engine on another device (mlx) runs its own way
+        platform = getattr(self.engine, "platform", None)
+        if platform is not None:   # a device a package adds: its platform picks it for this thread
+            platform.set_device(self.engine.device)
+        elif getattr(device, "type", None) == "cuda":   # an engine on another device (mlx) runs its own way
             torch.cuda.set_device(device)
         inflight = None   # (items, launched round, start): queued on the GPU, outputs not yet collected
         while True:
@@ -339,6 +376,9 @@ class Batcher:
         self.forward_s += dt
         self.max_round = max(self.max_round, len(items))
         for it, out, path in zip(items, outs, paths):
+            if isinstance(out, Exception):   # a live stream's part it refused (Engine.forward_launch)
+                it.future.set_exception(out)
+                continue
             it.future.set_result((out, {"path": path, "round": len(items), "queue_s": t0 - it.t_in,
                                         "forward_s": dt}))
 

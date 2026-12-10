@@ -1,6 +1,8 @@
-"""The release's prompt (qwen_audio_jev.protocol and hf.processing_jev, non-streaming): the task as compact JSON in the
-system message, then the user message of the clips' spans and the decision token, read at that token. The text is
-tokenized in the pieces the release encodes apart, so the token ids are the release's."""
+"""The release's prompt (qwen_audio_jev.protocol and hf.processing_jev): the task as compact JSON in the system
+message, then the user message of the clips' spans and the decision token, read at that token. The text is tokenized in
+the pieces the release encodes apart, so the token ids are the release's. A streaming request (hf.streaming_jev) has one
+clip and one question: the user message opens the audio and every 160 ms chunk's audio token is followed by the
+streaming decision token, read at each (stream_prefix)."""
 from __future__ import annotations
 
 import json
@@ -8,10 +10,13 @@ import json
 MODEL = "qwen-audio-jev"
 SYSTEM = "You are an audio decision model. Base each answer on the supplied audio."
 DECIDE = "<decide>"
+STREAM_DECIDE = "<decide_streaming>"
 AUDIO_START = "<|audio_start|>"
 AUDIO_END = "<|audio_end|>"
 ROLES = ("input", "reference", "comparison")
 NOUL_DEFAULT = {"true": "The proposition in the question is true.", "false": "The proposition in the question is false."}
+STREAM_NOUL_DEFAULT = {"true": "The proposition is supported by the audio.",
+                       "false": "The proposition is not supported by the audio."}
 
 
 def compact(value) -> str:
@@ -72,5 +77,25 @@ def pieces(qid: str, kind: str, instructions: str, crit, roles: list[str]) -> li
         out += [AUDIO_START if i == 0 else AUDIO_END + AUDIO_START, i]
     out.append(AUDIO_END + DECIDE)
     return out
+
+
+def stream_criteria(kind: str, value):
+    """A streaming question's criteria as the release writes them (protocol._prompt_bundle, streaming): a noul without
+    sentences of its own says the proposition is or is not supported by the audio, a score's levels are keyed "0", "1",
+    and so on."""
+    crit = criteria(kind, value)
+    if kind == "noul" and crit is NOUL_DEFAULT:
+        return STREAM_NOUL_DEFAULT
+    if kind == "score":
+        return {str(i): level for i, level in enumerate(crit)}
+    return crit
+
+
+def stream_prefix(qid: str, kind: str, instructions: str, crit, roles: list[str]) -> str:
+    """The text before a stream's first chunk, which the release encodes whole: the system turn, the user header and
+    the audio start."""
+    if len(roles) != 1:
+        raise ValueError("streaming reads exactly one clip")
+    return system_text(qid, kind, instructions, crit, roles) + "<|im_start|>user\n" + AUDIO_START
 
 # SPDX-License-Identifier: Apache-2.0 AND MIT

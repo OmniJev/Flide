@@ -44,14 +44,17 @@ import bisect
 import logging
 import time
 
+import numpy as np
 import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from ...kernels import attention as attn_kernel, gpu
+from ...kernels import attention as attn_kernel, gdn, gpu
 from ...kernels.fp8 import mm
-from ..parallel import capture_mode
+from ..parallel import capture_mode, capturing
 from ... import settings
 from ..base import capture_progress, norm_eps
-from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, qk_norm_rope, rms, rows_ranges, swiglu
+from .ops import add_rms, ffn, final_norm, last_qkv, qk_norm_rope, rms, rows_ranges
 from .ops import gate as gate_out
 
 log = logging.getLogger("flide.graphs")
@@ -87,10 +90,6 @@ def _causal(q, k, v, scale: float):
     attention, which needs no key metadata (a round of one sequence has no other request to mask), with the key heads
     read in groups rather than copied per query head. cuDNN's first on Hopper (H200, 256-dim heads: 2.2 times flash
     attention at 3.7k tokens, the same distance from float32), flash attention's first elsewhere."""
-    import torch
-    import torch.nn.functional as F
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
     order = [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
     if gpu.hopper_or_later(q.device):
         order[:2] = order[1::-1]
@@ -428,10 +427,8 @@ class RequestGraphs:
                 start = h
             w = bb._w[i]
             if bb.layer_types[i] == "linear_attention":
-                # a whole round is one sequence from position 0: fla's chunked recurrence over the stream, its padding
-                # after the last real token (the fused one runs each sequence's chunks in one program, 2x slower on one)
-                d = (self._gdn(layer.linear_attn, w, x, i, None, False) if whole
-                     else self._gdn_flat(layer.linear_attn, w, x, src, slots, i, f if sess else None))
+                # a whole round is one sequence: its outputs after the recurrence, over every chunk at once (split)
+                d = self._gdn_flat(layer.linear_attn, w, x, src, slots, i, f if sess else None, split=whole)
             else:
                 m = layer.self_attn
                 if i == top:   # queries at the reads only
@@ -461,9 +458,7 @@ class RequestGraphs:
         else:
             self.out_flat[: reads.shape[0]].copy_(final_norm(lm.norm, h if top >= 0 else h[reads]))
 
-    def _gdn_flat(self, m, w, x, src, slots, i: int = -1, sess=None):
-        from ...kernels import gdn
-
+    def _gdn_flat(self, m, w, x, src, slots, i: int = -1, sess=None, split: bool = False):
         T = x.shape[0]
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
@@ -477,7 +472,7 @@ class RequestGraphs:
         o, ht = gdn.flat(q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim),
                          v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, cu, chunks, levels, h0,
                          resume=None if sb is None else sb["S"][i],
-                         resume_idx=None if sb is None else sess["resume"], prepared=True)
+                         resume_idx=None if sb is None else sess["resume"], split=split)
         if sb is not None:   # the state and the last four convolution inputs at both save points
             for key, conv_key, convt_key, state_key in (("snap", "snapconv", "snapconvT", "snapS"),
                                                          ("snap2", "snapconv2", "snapconvT2", "snapS2")):
@@ -554,61 +549,56 @@ class RequestGraphs:
         self.pos_start.copy_(self.P)
 
     def _gdn_continue(self, m, w, x, i, real, W: int, Wb: int = 0, W1: int | None = None):
-        """Gated DeltaNet over one or two right-padded segments from the state in the buffers. Padding rows get gate
-        inputs whose decay and update are exactly 0, so the recurrent state after a segment is the state after its
-        last real token; the convolution window is the last inputs before the end of the real tokens. With two
-        segments the state between them is copied to the save-point buffers and B continues from it."""
-        from ...kernels.fla.modules.causal_conv1d.ops import causal_conv1d
-        from ...kernels.fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
-
+        """Gated DeltaNet over one, two or three right-padded segments from the state in the buffers, each a level of
+        kernels/gdn.py's stream that starts from the one before. Padding rows get gate inputs whose decay and update
+        are exactly 0, so the recurrent state after a segment is the state after its last real token; a token's
+        convolution reads the real inputs before it, the window in the buffers before the first. With two or three
+        segments the states at the save points are copied to the save-point buffers."""
         T = x.shape[0]
-        kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
-        cd = 2 * kd + vd
-        p = mm(x, w["in"])
-        z = p[:, cd: cd + vd]
-        keep = real[:, None]
-        beta = torch.where(keep, p[:, cd + vd: cd + vd + nv], _OFF).view(1, T, nv)
-        a = torch.where(keep, p[:, cd + vd + nv:], _OFF).view(1, T, nv)
+        cd = 2 * m.key_dim + m.value_dim
         if W1:
-            segments = [(0, W1, self.clen - MARK_STRIDE), (W1, W, MARK_STRIDE)] + ([(W, T, self.clen2)] if Wb else [])
+            segs = [(0, W1, self.clen - MARK_STRIDE), (W1, W, MARK_STRIDE)] + ([(W, T, self.clen2)] if Wb else [])
         else:
-            segments = [(0, W, self.clen)] + ([(W, T, self.clen2)] if Wb else [])
-        S, conv, outs = self.S[i], self.conv[i], []
-        for g, (lo, hi, n) in enumerate(segments):
-            parts, window = [], []
-            for j, (clo, chi, heads, dim) in enumerate(((0, kd, m.num_k_heads, m.head_k_dim),
-                                                        (kd, 2 * kd, m.num_k_heads, m.head_k_dim),
-                                                        (2 * kd, cd, nv, m.head_v_dim))):
-                xj = p[None, lo:hi, clo:chi]
-                init = conv[j]
-                y, _ = causal_conv1d(xj, w["conv"][clo:chi], None, activation=m.activation, initial_state=init,
-                                     output_final_state=False)
-                # new window: columns n .. n + Wk - 1 of [old window | inputs], gathered without building it
-                Wk = init.shape[-1]
-                src = n + self.ar[:Wk]
-                from_x = xj[0].index_select(0, (src - Wk).clamp(min=0)).T
-                from_init = init[0].index_select(1, src.clamp(max=Wk - 1))
-                window.append(torch.where(src >= Wk, from_x, from_init)[None])
-                parts.append(y.view(1, hi - lo, heads, dim))
-            q, k, v = parts
-            o, S = chunk_gated_delta_rule(q, k, v, g=a[:, lo:hi], beta=beta[:, lo:hi], initial_state=S,
-                                          output_final_state=True, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
-                                          A_log=m.A_log, dt_bias=m.dt_bias, use_beta_sigmoid_in_kernel=True)
-            conv = window
-            if Wb and g == 0 and W1:            # the end of A1: the earlier save point
-                self.S_mark2[i].copy_(S)
-                for c, t in zip(self.conv_mark2[i], window):
-                    c.copy_(t)
-            if Wb and g == (1 if W1 else 0):    # the end of A: the last save point
-                self.S_mark[i].copy_(S)
-                for c, t in zip(self.conv_mark[i], window):
-                    c.copy_(t)
-            outs.append(o)
-        self.S[i].copy_(S)
-        for c, t in zip(self.conv[i], conv):
-            c.copy_(t)
-        o = outs[0] if len(outs) == 1 else torch.cat(outs, 1)
-        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, norm_eps(m.norm))
+            segs = [(0, W, self.clen)] + ([(W, T, self.clen2)] if Wb else [])
+        G = len(segs)
+        # the real inputs as one sequence after the window: its four rows (T + r), then each segment's real tokens
+        ends, pieces, before = [], [], 0
+        for lo, hi, n in segs:
+            pieces.append(4 + before + self.ar[: hi - lo])
+            before = before + n
+            ends.append(4 + before)
+        vpos = torch.cat(pieces)
+        vrow = torch.full((T + 5,), T + 4, dtype=torch.long, device=x.device)
+        vrow[:4] = T + self.ar[:4]
+        vrow.index_copy_(0, torch.where(real, vpos, T + 4), self.ar[:T])
+        src = torch.where(real, vrow[vpos - self.ar[1:4, None]], -1).int()
+        saved = torch.cat([c[0] for c in self.conv[i]]).T.contiguous()
+        cu = torch.zeros(G + 2, dtype=torch.int32, device=x.device)
+        for g, (_, hi, _) in enumerate(segs):
+            cu[g + 1:] = hi
+        chunks = self._chunk_list([hi - lo for lo, hi, _ in segs])
+        p, o, ht, z = self._gdn_stream(m, w, x, src, saved, cu, chunks, (1,) * G, self.ar[:G].int(), self.S[i],
+                                       torch.zeros(1, dtype=torch.int32, device=x.device), real)
+
+        def window(g):   # the last four inputs up to the end of segment g, the latest last ([cd, 4])
+            idx = vrow[ends[g] - 4 + self.ar[:4]]
+            rows = torch.where((idx >= T)[:, None], saved.index_select(0, (idx - T).clamp(min=0, max=3)),
+                               p[:, :cd].index_select(0, idx.clamp(max=T - 1)))
+            return rows.T
+
+        def keep(S, conv, g):
+            S.copy_(ht[g: g + 1])
+            win, at = window(g), 0
+            for c in conv:
+                c[0].copy_(win[at: at + c.shape[1]])
+                at += c.shape[1]
+
+        if Wb and W1:   # the end of A1: the earlier save point
+            keep(self.S_mark2[i], self.conv_mark2[i], 0)
+        if Wb:          # the end of A: the last save point
+            keep(self.S_mark[i], self.conv_mark[i], 1 if W1 else 0)
+        keep(self.S[i], self.conv[i], G - 1)
+        y = self.bb._gdn_out(o.reshape(T, m.num_v_heads, m.head_v_dim), z, m)
         return mm(y, w["out"])
 
     def _mlp(self, i, layer, w, h, d, step=None):
@@ -626,40 +616,58 @@ class RequestGraphs:
         return h + d, None
 
     def _gdn(self, m, w, x, i, B, keep):
-        """Gated DeltaNet over one sequence (B None: from zero state, final state kept when `keep`) or over
-        B right-padded rows starting from the kept state."""
-        from ...kernels.fla.modules.causal_conv1d.ops import causal_conv1d
-        from ...kernels.fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
-
+        """Gated DeltaNet over one sequence (B None: from zero state, final state and convolution window kept when
+        `keep`) or over B right-padded rows of equal width, each from the kept state and window."""
         T = x.shape[0]
         rows = 1 if B is None else B
         width = T // rows
+        ar = self.ar[:T]
+        off = ar - (ar // width) * width
+        back = self.ar[1:4, None]
+        # predecessors 1, 2, 3 back: in the row, else (rows) the kept window, rows T + 0..3 with the latest last
+        src = torch.where(off >= back, ar - back, -1 if B is None else T + 4 - back + off).int()
+        saved = None if B is None else torch.cat([c[0] for c in self.conv[i]]).T.contiguous()
+        cu = (self.ar[: rows + 2].clamp(max=rows) * width).int()   # the rows, then an empty slot
+        chunks = self._chunk_list([width] * rows)
+        zeros = torch.zeros(rows, dtype=torch.int32, device=x.device)
+        p, o, ht, z = self._gdn_stream(m, w, x, src, saved, cu, chunks, (rows,), zeros[:1],
+                                       None if B is None else self.S[i], None if B is None else zeros)
+        if keep:
+            self.S[i].copy_(ht[:1])
+            win, at = p[T - 4:, : 2 * m.key_dim + m.value_dim].T, 0
+            for conv in self.conv[i]:
+                conv[0].copy_(win[at: at + conv.shape[1]])
+                at += conv.shape[1]
+        y = self.bb._gdn_out(o.reshape(T, m.num_v_heads, m.head_v_dim), z, m)
+        return mm(y, w["out"])
+
+    def _chunk_list(self, widths) -> torch.Tensor:
+        """kernels/gdn.py's chunk list (slot, chunk) [n, 2] of slots of these widths, built on the device."""
+        out = []
+        for g, n in enumerate(widths):
+            c = self.ar[: -(-n // CHUNK)]
+            out.append(torch.stack([torch.full_like(c, g), c], 1))
+        return torch.cat(out).int()
+
+    def _gdn_stream(self, m, w, x, src, saved, cu, chunks, levels, h0, resume, resume_idx, real=None):
+        """The input projection, convolution and recurrence of a Gated DeltaNet layer over the slots `cu` of a graph's
+        stream (kernels/gdn.py, split: outputs of all chunks in parallel after the recurrences, as a few long slots
+        want); rows outside `real` (when given) neither decay nor update the state. -> (projection, outputs, final
+        states of the level slots, gate z)."""
+        T = x.shape[0]
         kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
         cd = 2 * kd + vd
         p = mm(x, w["in"])
         z = p[:, cd: cd + vd]
-        beta = p[:, cd + vd: cd + vd + nv].reshape(rows, width, nv)
-        a = p[:, cd + vd + nv:].reshape(rows, width, nv)
-        pr = p.view(rows, width, -1)
-        parts = []
-        for j, (lo, hi, heads, dim) in enumerate(((0, kd, m.num_k_heads, m.head_k_dim),
-                                                   (kd, 2 * kd, m.num_k_heads, m.head_k_dim),
-                                                   (2 * kd, cd, nv, m.head_v_dim))):
-            init = None if B is None else self.conv[i][j].expand(B, -1, -1).contiguous()
-            y, st = causal_conv1d(pr[:, :, lo:hi], w["conv"][lo:hi], None, activation=m.activation, initial_state=init,
-                                  output_final_state=keep)
-            if keep:
-                self.conv[i][j].copy_(st)
-            parts.append(y.view(rows, width, heads, dim))
-        q, k, v = parts
-        init = None if B is None else self.S[i].expand(B, -1, -1, -1).contiguous()
-        o, S = chunk_gated_delta_rule(q, k, v, g=a, beta=beta, initial_state=init, output_final_state=keep,
-                                      use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=m.A_log,
-                                      dt_bias=m.dt_bias, use_beta_sigmoid_in_kernel=True)
-        if keep:
-            self.S[i].copy_(S)
-        y = gated_rms(o.reshape(T, nv, m.head_v_dim), z, m.norm.weight, norm_eps(m.norm))
-        return mm(y, w["out"])
+        a, beta = gdn.gates(p, nv)
+        if real is not None:
+            a = torch.where(real[None, :, None], a, _OFF)
+            beta = torch.where(real[None, :, None], beta, 0.0)
+        q, k, v = gdn.conv(p, w["conv"], src, kd, vd, saved=saved, l2norm_heads=m.head_k_dim)
+        o, ht = gdn.flat(q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim),
+                         v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, cu, chunks, levels, h0,
+                         resume=resume, resume_idx=resume_idx, split=True)
+        return p, o, ht, z
 
     def _qkv(self, m, w, x):
         T = x.shape[0]
@@ -750,7 +758,7 @@ class RequestGraphs:
             body()      # compiles what is not compiled yet and allocates the libraries' scratch memory before capture
             torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
+            with capturing(g, self.pool, capture_mode()):
                 body()
             torch.cuda.synchronize()
         except (RuntimeError, torch.OutOfMemoryError) as exc:
@@ -784,6 +792,17 @@ class RequestGraphs:
             self.capture(s)
             capture_progress(i, len(shapes), t0, "flat graphs", log_fn or log.info)
         (log_fn or log.info)(f"captured {len(shapes)} flat graphs in {time.perf_counter() - t0:.1f}s")
+
+    def capture_whole(self, log_fn=None, max_tokens: int | None = None) -> None:
+        """Capture the whole-stream flat graphs (a request read at every position or past the flat graphs' read
+        slots) that requests of up to `max_tokens` tokens run in (all when None)."""
+        t0 = time.perf_counter()
+        top = None if max_tokens is None else self.flat_rung(1, max_tokens, 0, -(-max_tokens // CHUNK), 0)
+        shapes = [("flatw", T) for T in FLAT_LADDER if top is None or T <= top]
+        for i, s in enumerate(sorted(shapes, key=lambda s: -s[1]), 1):
+            self.capture(s)
+            capture_progress(i, len(shapes), t0, "whole-stream graphs", log_fn or log.info)
+        (log_fn or log.info)(f"captured {len(shapes)} whole-stream graphs in {time.perf_counter() - t0:.1f}s")
 
     def capture_sessions(self, log_fn=None) -> None:
         """Capture the two-segment continuation graphs that sessions use (only when the session cache is on)."""
@@ -904,8 +923,6 @@ class RequestGraphs:
         offsets and initial-state indices; the chunk list; reads. Then the token embeddings, with the vision features
         of requests that carry media (vision inputs, prefix M-RoPE positions, offset of the branches), and the media
         inside branches `branch_media` lists per request (formats.base.Plan.branch_media) written over their rows."""
-        import numpy as np
-
         P, B, C = flat_dims(T)
         S = P + B
         lay = _flat_layout(T)
@@ -1022,6 +1039,7 @@ class RequestGraphs:
         dev_ids = self.flat_in[lay["ids"][0]: lay["ids"][1]]
         torch.index_select(self.lm.embed_tokens.weight, 0, dev_ids, out=self.emb_flat[:T])
         heads = {}   # sequences of one plan carry the same media in the head they share: its tower runs once
+        tower = {}   # with the backbone's share_vision, an object's features for every sequence that carries it
         for j, (seq, _, media, _, _, _) in enumerate(items):
             if media is not None:
                 first = heads.get(id(media[0])) if SHARE_MEDIA_HEAD else None
@@ -1032,7 +1050,7 @@ class RequestGraphs:
                         continue
                 s = slice(starts[j], starts[j] + len(seq))
                 self.emb_flat[s] = self.bb.encode_vision(dev_ids[s], self.emb_flat[s], [media[0]],
-                                                          graphs=self.bb.vision_graphs(), host_ids=seq)
+                                                          graphs=self.bb.vision_graphs(), host_ids=seq, memo=tower)
                 if first is None and SHARE_MEDIA_HEAD:
                     marks = self.bb.vision_token_ids()
                     end = 1 + max((i for i, t in enumerate(seq) if t in marks), default=-1)
@@ -1055,14 +1073,25 @@ class RequestGraphs:
         """Final-norm hidden states at the reads of a round of (prefix, branches[, media]) requests, one replay: per
         request in order, the last token of each branch, or the positions its fifth field lists (in its one sequence
         for a one-branch request, else per branch in that branch). `media`: per request its media inside branches
-        (formats.base.Plan.branch_media) or None. None when it does not fit."""
+        (formats.base.Plan.branch_media) or None. A one-branch request with media read at more positions than the flat
+        graph holds runs in the whole-stream graph. None when it does not fit."""
         T = self.flat_shape(reqs)
         whole = [self.whole(r) for r in reqs]
+        spots = None
+        if (T is None and len(reqs) == 1 and media and media[0] is not None and len(reqs[0]) > 4
+                and len(reqs[0][1]) == 1 and not settings.batch_invariant):
+            # one sequence with media inside it, read at more positions than the flat graph has read slots (a stream
+            # read at every chunk): the whole-stream graph, its rows at the reads
+            n = len(reqs[0][0]) + len(reqs[0][1][0])
+            spots, whole = reqs[0][4], [True]
+            T = self.flat_rung(1, n, 0, -(-n // CHUNK), 0)
         if any(whole):   # a round read at every position: one request (the engine runs each in a round of its own)
-            if T is None or len(reqs) > 1 or any(media or ()) or not self.capture(("flatw", T)):
+            if T is None or len(reqs) > 1 or not self.capture(("flatw", T)):
                 return None
-            self._stage_flat([r[:4] for r in reqs], T)
+            self._stage_flat([r[:4] for r in reqs], T, media)
             self.graphs[("flatw", T)].replay()
+            if spots is not None:
+                return self.out_whole.index_select(0, torch.tensor(spots, dtype=torch.long).to(self.device))
             return self.out_whole[: sum(len(r[0]) + len(r[1][0]) for r in reqs)].clone()
         if T is None or not self.capture(("flat", T)):
             return None
@@ -1110,8 +1139,6 @@ class RequestGraphs:
         every request's tokens from its resume point to its save point, then every request's rest), the context buffer's
         metadata and saved keys, the resumed states and convolution windows. Returns per request (context start,
         save point or None)."""
-        import numpy as np
-
         sb = self._session_buffers()
         R = SESSION_REQUESTS
         P, B, C = sflat_dims(T)

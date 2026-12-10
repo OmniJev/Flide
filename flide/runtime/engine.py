@@ -4,17 +4,27 @@ from __future__ import annotations
 import contextlib
 import functools
 import gc
+import json
 import logging
+import random
 import time
+from importlib.resources import files
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
-from .. import backbones, formats, settings
-from ..formats.base import FINAL, Plan, check_limits, rooted as _rooted
+import torch
+
+from .. import backbones, formats, platforms, settings
+from ..formats.base import FINAL, Plan, Read, check_branch_media, check_limits, rooted as _rooted
 from ..formats.checkpoint import FileConfig, model_config, resolve_model
-from ..backbones.pack import pack
-from .env import async_copies, copies_done, empty_cache, synchronize
+from ..backbones.pack import Job, pack
+from ..backbones import quant
+from .env import async_copies, check_cuda, check_torch, copies_done, empty_cache, synchronize
 from .schedule import group as group_pieces, schedule, split_plan
+from ..kernels import gpu, launcher
+from . import kcache
+from ..formats.schema import SystemOneRequest
+from .session import BLOCK, _Hashes, Entry, auto_bytes, reserve
 
 log = logging.getLogger("flide.engine")
 
@@ -41,6 +51,20 @@ def refuse_length_rope(config) -> None:
                          "request of a batch, so answers would depend on the other requests")
 
 
+def refuse_quantization(config, where: str) -> None:
+    """The loader (backbones/load.py) reads 16-bit weights and float8 ones with their scales (quant_method fp8, or
+    compressed-tensors float-quantized at 8 bits). A checkpoint stored any other way (4-bit packs such as NVFP4, NF4
+    and MLX, GPTQ, AWQ, int8 with scales) is refused before a weight is read, with what it is."""
+    for q in quant.configs(config):
+        if quant.float8(q):
+            continue
+        method, fmt = str(q.get("quant_method") or ""), q.get("format")
+        kind = (method + (f" {fmt}" if fmt else "") if method else
+                f"MLX {q.get('bits')}-bit" if "bits" in q and "group_size" in q else "an unnamed quantization")
+        raise ValueError(f"{where}: its weights are stored as {kind}, which flide does not read: it reads "
+                         "16-bit and float8 checkpoints")
+
+
 SMALL_CARD = 25 * 2 ** 30
 # requests of one round that share a start of this many tokens or more (in 64-token blocks) compute it once
 MERGE_MIN_TOKENS = 512
@@ -53,8 +77,6 @@ def default_budget(total_bytes: int) -> int:
 
 
 def _total_memory(device) -> int:
-    import torch
-
     if not str(device).startswith("cuda") or not torch.cuda.is_available():
         return 0
     return torch.cuda.get_device_properties(device).total_memory
@@ -87,13 +109,7 @@ def _check_media(plan: Plan, backbone) -> None:
     """ValueError for media inside branches (formats.base.Plan.branch_media) that this backbone or plan cannot take."""
     if not getattr(backbone, "branch_media", False):
         raise ValueError("this backbone does not take media inside branches")
-    if (not plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
-            or plan.offset or len(plan.branch_media) != len(plan.suffixes)):
-        raise ValueError("media inside branches needs a causal plan with a text prefix and one entry per branch")
-    for s, entry in zip(plan.suffixes, plan.branch_media):   # every path writes the rows; pack checks only its own
-        for a, rows in (entry[0] if entry is not None else ()):
-            if a < 0 or rows < 1 or a + rows > len(s):
-                raise ValueError(f"media rows {a} to {a + rows} outside a branch of {len(s)} tokens")
+    check_branch_media(plan)   # every path writes the rows; pack checks only its own
 
 
 def _split(rows: list, counts: list[int] | None) -> list:
@@ -105,6 +121,15 @@ def _split(rows: list, counts: list[int] | None) -> list:
         out.append([rows[at: at + n]])
         at += n
     return out
+
+
+class _Live(NamedTuple):
+    """A round with parts of live streams (Engine.forward_launch): their outputs (or errors) by plan index, the indices
+    of the other plans, those plans' launched round and the plans in all."""
+    live: dict
+    rest: list
+    launched: Any
+    n: int
 
 
 class _Kept:
@@ -159,8 +184,6 @@ def session_floor(backbone) -> int:
 def _gib(device) -> tuple[float, float, float]:
     """GPU memory in GiB: allocated by torch, reserved by its caching allocator (graph pools included), used on the
     device by every process; zeros for an engine off CUDA, which never starts CUDA for this."""
-    import torch
-
     device = torch.device(device)
     if device.type != "cuda" or not torch.cuda.is_available():
         return 0.0, 0.0, 0.0
@@ -221,10 +244,11 @@ class Engine:
         """On device "mlx" (the default on a Mac with Apple silicon) the engine is the MLX one, flide/apple: the
         device is chosen here, once, and nothing past this point asks which it is."""
         if cls is Engine:
-            from .env import default_device
+            from .env import check_device, default_device
 
             device = kwargs.get("device", args[2] if len(args) > 2 else None) or default_device()
             if device == "mlx":
+                check_device(device)   # without MLX, one line on what to install before the MLX engine's imports
                 from ..apple.engine import Engine as MlxEngine
 
                 return MlxEngine(*args, **kwargs)
@@ -234,14 +258,23 @@ class Engine:
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share: "Engine | None" = None, adapter: str | None = None, prefill_chunk: int = 0,
-                 **format_options):
-        """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`).
+                 stream_cache_gb: float = 2.0, **format_options):
+        """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`); NAME:N, the
+        device of the platform a package registers as NAME (`platforms`), which loads the backbone.
         `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
         a lora.Union of LoRA adapters to serve beside this checkpoint (serve --lora); this engine runs the base model.
         `share`: run on that engine's backbone as its adapter named `adapter`. `dtype`: None is the family's
         (Format.dtype), else bfloat16. `prefill_chunk`: tokens a long prefix runs in at a time on the packed path
-        (`_prefill`), a multiple of 64; 0 runs every prefix whole."""
-        device = device or "cuda:0"
+        (`_prefill`), a multiple of 64; 0 runs every prefix whole. `stream_cache_gb`: the states of live streams
+        (formats.base.Plan.stream) held at once, those fed least recently let go past it."""
+        device = str(device or getattr(share, "device", None) or "cuda:0")
+        self.device, self.platform = device, platforms.get(device)
+        if self.platform is not None:
+            self.platform.check_device(device)   # as the command line does, for an Engine made in Python
+            self.platform.set_device(device)
+            self.platform.validate_runtime(batch_invariant=batch_invariant, adapters=adapters,
+                                           prefill_chunk=prefill_chunk, session_cache_gb=session_cache_gb, share=share)
+        kernels = self.platform is None   # the kernel bundles and launcher of the GPUs flide runs itself
         if prefill_chunk < 0 or prefill_chunk % 64:
             raise ValueError(f"prefill_chunk {prefill_chunk}: a multiple of 64 tokens, or 0 to run prefixes whole")
         self.prefill_chunk = prefill_chunk
@@ -250,11 +283,11 @@ class Engine:
             settings.batch_invariant = True
         self.adapter = adapter
         self._slots = None   # the adapters' LoRA slots when several share the backbone
+        self.streams = None   # session.Streams, made at a live stream's first part
+        self.stream_bytes = int(stream_cache_gb * 2 ** 30)
         if share is not None:
             self._join(share, model, format, budget, format_options)
             return
-        from ..kernels import gpu, launcher
-        from .env import check_cuda, check_torch
 
         if str(device).startswith("cuda"):
             check_cuda()
@@ -262,15 +295,15 @@ class Engine:
         outside = check_torch()
         if outside:
             log.warning(outside)
-        launcher.install()
-        from .kcache import cache_dir, no_bundle, progress, seed, tune
-
-        seed()
-        missing = no_bundle()
-        if missing:   # said on every start, a warm Triton cache or not, so a slow first start never looks hung
-            log.info("no precompiled kernels ship for %s: kernels not yet in %s compile on first use, so the first start "
-                     "on this machine takes a few minutes and later ones read them from the cache", missing, cache_dir())
-        progress(True)   # kernels a bundle lacks (or all, without one) are counted as they compile
+        if kernels:
+            launcher.install()
+            kcache.seed()
+            missing = kcache.no_bundle()
+            if missing:   # said on every start, a warm Triton cache or not, so a slow first start never looks hung
+                log.info("no precompiled kernels ship for %s: kernels not yet in %s compile on first use, so the first "
+                         "start on this machine takes a few minutes and later ones read them from the cache", missing,
+                         kcache.cache_dir())
+            kcache.progress(True)   # kernels a bundle lacks (or all, without one) are counted as they compile
         t0 = time.perf_counter()
         self.model_dir = resolve_model(model)
         config = model_config(self.model_dir)
@@ -279,6 +312,11 @@ class Engine:
         run_dir = family.run_dir(self.model_dir)
         if run_dir != self.model_dir:   # laid out by the family: its config may be another file
             self.model_dir, config = run_dir, model_config(run_dir)
+        if not getattr(config, "model_type", None):   # a config.json of the checkpoint's own layout
+            raise ValueError(f"{self.model_dir}: its config.json names no model_type, so no backbone reads it")
+        if self.platform is None:
+            backbones.get(config.model_type)   # a model type no backbone runs is refused before the family loads it
+            refuse_quantization(config, self.model_dir)
         refuse_length_rope(config)
         if family.backbones and config.model_type not in family.backbones:
             raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {config.model_type}")
@@ -287,12 +325,20 @@ class Engine:
         if family.merge_lora:
             options["merge_lora"] = True
         tp_size = int(options.pop("tp", 1) or 1)
-        int8 = options.get("quantize") == "int8"
+        int8 = kernels and options.get("quantize") == "int8"   # (a platform quantizes in its load_backbone)
         if int8:   # read as int8, smoothed after the calibration below
             if tp_size > 1 or not hasattr(backbones.get(config.model_type), "calibrate_int8"):
                 raise ValueError(f"int8: {config.model_type}{' with tensor parallel' if tp_size > 1 else ''} is not "
                                  "supported yet")
-        if tp_size > 1:   # rank 0 here, the other ranks in worker processes (runtime/tp.py)
+        if self.platform is not None:
+            from .. import lora
+
+            with lora.serving(adapters) if adapters is not None else contextlib.nullcontext():
+                self.backbone = self.platform.load_backbone(self.model_dir, config=config, family=family, device=device,
+                                                            dtype=dtype, tp_size=tp_size, options=options)
+            if adapters is not None:
+                self._slots = lora.Slots(adapters)
+        elif tp_size > 1:   # rank 0 here, the other ranks in worker processes (runtime/tp.py)
             if adapters is not None:
                 raise ValueError("several LoRA adapters do not run under tensor parallelism yet")
             if session_cache_gb == "auto" or session_cache_gb > 0:
@@ -308,7 +354,8 @@ class Engine:
                                                                       **options)
             if adapters is not None:   # the adapters' slots, zero for this engine: the base model
                 self._slots = lora.Slots(adapters)
-        tune()   # autotuner picks from the kernel bundles, now that the kernels' modules are loaded
+        if kernels:
+            kcache.tune()   # autotuner picks from the kernel bundles, now that the kernels' modules are loaded
         if self.prefill_chunk and not getattr(self.backbone, "chunked_prefill", False):
             log.warning("--prefill-chunk: the %s backbone runs every prefix whole%s", config.model_type,
                         " under tensor parallelism" if tp_size > 1 else "")
@@ -350,13 +397,16 @@ class Engine:
         if int8:
             self._quantize_int8()
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
-        tune()
+        if kernels:
+            kcache.tune()
         if graphs is not None and capture is not False:
             limit = None if capture is True else capture
             # flat graphs take text and media requests alone or together; the sequence, branch and continuation
             # graphs are for sessions (and requests the flat graphs do not take, captured when first needed)
             if hasattr(graphs, "capture_flat"):
                 graphs.capture_flat(max_tokens=limit)
+            if self.format.whole_stream and hasattr(graphs, "capture_whole"):   # else captured when first needed
+                graphs.capture_whole(max_tokens=min(limit or self.format.whole_stream, self.format.whole_stream))
             if self.sessions is not None or not hasattr(graphs, "capture_flat"):
                 graphs.capture_all(max_tokens=limit)
             if self.sessions is not None and hasattr(graphs, "capture_sessions"):
@@ -367,18 +417,18 @@ class Engine:
         mem_graphs = _gib(self.backbone.device)
         self._capture_on = capture is not False
         if self.sessions is not None and not auto:
-            from .session import reserve
-
             if hasattr(self.backbone, "kv_arena"):
                 self._attach_store(self.sessions.budget)
             else:
                 reserve(self.sessions.budget, self.backbone.device)
         if capture is not False:
-            tune()
+            if kernels:
+                kcache.tune()
             self.warmup()
         if auto:
             self.sessions.budget = self._auto_cache()
-        progress(False)
+        if kernels:
+            kcache.progress(False)
         log.info("loaded %s as %s on %s in %.1fs", self.model_dir, family.name, config.model_type,
                  time.perf_counter() - t0)
         end = _gib(self.backbone.device)
@@ -427,11 +477,6 @@ class Engine:
         the calibration requests that ship with flide (runtime/calibration.jsonl), all at once, in 16 bits: every
         product takes its 16-bit weight from the checkpoint for the call and is then smoothed from it, so the model is
         never held in 16 bits."""
-        import json
-        from importlib.resources import files
-
-        from ..formats.schema import SystemOneRequest
-
         t0 = time.perf_counter()
         plans = []
         for line in files("flide.runtime").joinpath("calibration.jsonl").read_text().splitlines():
@@ -453,12 +498,6 @@ class Engine:
     def warmup(self) -> None:
         """One packed forward over made-up requests, so the kernels of the packed path (requests the graphs do not
         take, rounds of several requests) are compiled before the first real one instead of stalling it."""
-        import random
-
-        import torch
-
-        from ..formats.base import Read
-
         t0 = time.perf_counter()
         rng = random.Random(0)
         tok = lambda n: [rng.randrange(100, 30000) for _ in range(n)]
@@ -471,8 +510,6 @@ class Engine:
             if full:
                 self._warm_budget(tok)
             if saved is not None:   # the level-by-level path that saves and resumes session states
-                from ..backbones.pack import Job
-                from .session import Entry
 
                 p = plans[1]
                 b = pack([Job(p.prefix, p.suffixes, [p.reads], marks=(1024,))], self.backbone.device)
@@ -491,10 +528,6 @@ class Engine:
         """A packed micro-batch as large as the budget, run before the session store takes the memory left, so its work
         space counts. When it does not fit beside the model, its graphs and the store, a budget the caller did not set
         halves until it does."""
-        import torch
-
-        from ..formats.base import Read
-
         while True:
             try:
                 self.run_plans([Plan(tok(1000), [tok(20)] * 4, (Read(None),)) for _ in range(self.budget // 1080)])
@@ -517,9 +550,17 @@ class Engine:
         Requests that share a prefix run as one multi-branch plan, which computes that prefix once -- 7x on eight
         requests over a 6k prefix. That changes the shape of the prefix's computation, so the answers are bit-for-bit
         the same only with the invariant products on; without them the merge is a rounding-level approximation, so it
-        stays off unless `batch_invariant` is set."""
-        import torch
-
+        stays off unless `batch_invariant` is set. Parts of live streams (`Plan.stream`) run one at a time, in order,
+        before the rest (`_stream`)."""
+        if any(p is not None and p.stream is not None for p in plans):
+            live = {i: self._stream(p) for i, p in enumerate(plans) if p is not None and p.stream is not None}
+            plans = [None if i in live else p for i, p in enumerate(plans)]
+            rest = any(p is not None for p in plans)
+            outs, stats = self.run_plans(plans, budget, log_fn, warmup, _merge) if rest else \
+                ([None] * len(plans), {"tokens": 0, "micro_batches": 0, "forward_s": 0.0})
+            for i, out in live.items():
+                outs[i] = out
+            return outs, stats
         if _merge and settings.batch_invariant and sum(1 for p in plans if p is not None) > 1:
             from .merge import group, split
 
@@ -574,8 +615,6 @@ class Engine:
                     getattr(saved["kv"], "free", lambda: None)()
                 raise
             if self.sessions is not None and batch.saved:
-                from .session import Entry
-
                 for j, saved in batch.saved.items():
                     pre = mb.pieces[j].job.prefix
                     if self.sessions.store is not None:   # the tokens it keeps, so an agent's next save replaces it
@@ -779,10 +818,6 @@ class Engine:
         runs and saves, and dropped. The session cache's save points stay in the plan's own forward: the last
         boundary moves back to the one before the first of them, so that forward runs at most a chunk and two strides
         of the cache. Returns the plan's session (where it resumes from) and the tokens the chunks ran."""
-        from ..backbones.pack import Job
-        from ..formats.base import Read
-        from .session import Entry
-
         C = self.prefill_chunk
         s = dict(session or {"start": 0, "resume": None, "marks": ()})
         at, entry, last = s["start"], s["resume"], (len(p.prefix) - 1) // C * C
@@ -801,6 +836,61 @@ class Engine:
         if at == s["start"]:
             return session, ran
         return {**s, "start": at, "resume": entry}, ran
+
+    def _stream(self, p: Plan) -> list:
+        """A live stream's next part (formats.base.Plan.stream): its branch runs after the tokens the stream holds, from
+        the state its last part left, in one forward with a dummy branch of one token, as a `_prefill` chunk, so the
+        state before the last token can be saved; the next part computes that token again. Returns the branch's reads
+        and then the tokens the stream held before."""
+        s = p.stream
+        if not getattr(self.backbone, "chunked_prefill", False):
+            raise ValueError("this backbone does not run live streams")
+        if len(p.suffixes) != 1 or not p.prefix or _blocks(p) or p.vision is not None or p.positions is not None \
+                or p.offset:
+            raise ValueError("a live stream's part is one branch after a text start, causal")
+        if p.branch_media is not None:
+            _check_media(p, self.backbone)
+        if self.streams is None:
+            from .session import Streams
+
+            self.streams = Streams(self.stream_bytes)
+        held = self.streams.get(s.key)
+        if held is not None and held[0] != list(p.prefix):
+            raise ValueError(f"stream {s.key!r}: a part's start must be the one the stream was opened with")
+        pre, start, entry = (held[1], len(held[1]) - 1, held[2]) if held is not None else (list(p.prefix), 0, None)
+        new = p.suffixes[0]
+        tokens = pre + list(new)
+        if s.limit and len(tokens) > s.limit:
+            raise ValueError(f"stream {s.key!r}: {len(tokens)} tokens, past its {s.limit}")
+        reads = p.branch_reads(0)
+        if any(q >= 0 or -q > len(new) for r in reads for q in r.positions):
+            raise ValueError("a live stream reads inside its new part, at positions negative from its end")
+        media = p.branch_media[0] if p.branch_media is not None else None
+        if media is not None:
+            media = (tuple((a + len(pre), rows) for a, rows in media[0]), media[1])
+        P = len(tokens)
+        job = Job(tokens, [[tokens[-1]]], [tuple(Read(r.head, r.layer, tuple(q - 1 for q in r.positions))
+                                                for r in reads)],
+                  start=start, resume=entry, marks=() if s.end else (P - 1,), prefix_media=media)   # the last part saves nothing
+        batch = pack([job], self.backbone.device)
+        hidden = self.backbone.forward(batch)
+        ys = [self._host(self.heads[g.head](hidden[g.layer][g.start: g.end]) if g.head is not None
+                         else hidden[g.layer][g.start: g.end], g.head) for g in batch.groups]
+        done = copies_done(self.backbone.device)
+        if done is not None:
+            done.synchronize()
+        rows: dict[int, list] = {}
+        for g, y in zip(batch.groups, ys):
+            got, at = y.tolist(), 0
+            for _, r, n in g.owners:
+                rows[r] = got[at: at + n]
+                at += n
+        if s.end:
+            self.streams.end(s.key)
+        else:
+            saved = batch.saved[0]
+            self.streams.put(s.key, list(p.prefix), tokens, Entry(tokens[: P - 1], saved["states"], saved["kv"]))
+        return [[rows[r] for r in range(len(rows))], len(pre)]
 
     def _sessions_for(self, plans) -> dict | None:
         """Per plan index: where its prefix resumes from and where to save states."""
@@ -821,10 +911,6 @@ class Engine:
 
     def _auto_cache(self) -> int:
         """The "auto" session cache's bytes, held at once (`session.reserve`), and said in the log."""
-        import torch
-
-        from .session import auto_bytes, reserve
-
         dev = self.backbone.device
         if torch.device(dev).type != "cuda":
             return 0
@@ -885,7 +971,6 @@ class Engine:
                 if h is None:
                     return None
                 hs.append(h)
-            import torch
 
             hidden = hs[0] if len(hs) == 1 else torch.cat(hs)
             head = plan.branch_reads(0)[0].head
@@ -926,8 +1011,6 @@ class Engine:
                 return None
             hidden, snaps = out
             for pos, snap in session_saves(snaps, mark):
-                from .session import Entry
-
                 self.sessions.insert(Entry(plan.prefix[:pos], *snap), parent=entry)
             head = read[0].head
             return self.heads[head](hidden) if head is not None else hidden
@@ -1023,8 +1106,9 @@ class Engine:
             return [(s, [s[-1:]], None, True, (len(s) - 1,)) for s in plan.suffixes]
         if plan.positions is None:
             plan.positions, plan.offset = self._media_positions(plan)
-        return [(s, [s[-1:]], (plan.vision, pos, off), True, (len(s) - 1,))
-                for s, pos, off in zip(plan.suffixes, plan.positions, plan.offset)]
+        each = plan.vision if isinstance(plan.vision, list) else [plan.vision] * len(plan.suffixes)   # one per sequence
+        return [(s, [s[-1:]], (v, pos, off), True, (len(s) - 1,))
+                for s, v, pos, off in zip(plan.suffixes, each, plan.positions, plan.offset)]
 
     def _media_positions(self, plan: Plan):
         """Rotary positions of a plan holding media: its prefix's [3, P] and the offset after it; for a plan without a
@@ -1090,7 +1174,6 @@ class Engine:
                 n = len(plans[i].suffixes) if len(item) < 5 else len(item[4]) if len(item[1]) == 1 else sum(map(len, item[4]))
                 parts.setdefault(i, []).append(h[at: at + n])
                 at += n
-        import torch
 
         out = {}
         for i, hs in parts.items():
@@ -1123,7 +1206,6 @@ class Engine:
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
         if self.sessions is None or graphs is None or not hasattr(graphs, "run_sflat"):
             return {}
-        from .session import BLOCK, _Hashes
 
         cand = [i for i, p in enumerate(plans) if i not in skip and self._sflat_reads_ok(p)]
         if len(cand) < 2:
@@ -1194,8 +1276,6 @@ class Engine:
     def _sflat_rounds(self, graphs, plans, items, out, trunks) -> None:
         """Replay `items` (plan -> session flat item) in rounds that fit, in order: head outputs into `out`, each save
         point into the cache and into `trunks` (plan -> the Entry it saved)."""
-        from .session import Entry
-
         rounds, cur = [], []
         for i in items:
             if cur and graphs.sflat_shape([items[k] for k in cur + [i]]) is None:
@@ -1233,7 +1313,11 @@ class Engine:
         one replay for as many as fit (no padding between them), and the rest as "graphs"; "packed" runs one packed
         forward over all of them; "alone" is "graphs" with every plan that does not fit packed by itself, so no plan's
         numbers depend on which others share the round (bit for bit the same answers at any load)."""
-        return self.forward_collect(self.forward_launch(plans, mode))
+        outs, paths = self.forward_collect(self.forward_launch(plans, mode))
+        for out in outs:
+            if isinstance(out, Exception):
+                raise out
+        return outs, paths
 
     @_holding()
     def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
@@ -1242,9 +1326,18 @@ class Engine:
         batcher queues the next round before collecting this one, so the GPU does not wait for the host. In "batch",
         plans of the round with the same prefix run as one plan of all their branches (merge.py), the prefix once, and
         `forward_collect` hands each its own branches back (the same bits under the batch-invariant products, rounding
-        otherwise, as any batching). With the session cache on, the cache shares them instead (`_merge_groups`)."""
-        import torch
-
+        otherwise, as any batching). With the session cache on, the cache shares them instead (`_merge_groups`).
+        Parts of live streams run first, one at a time (`_stream`); one a stream refuses gets its error as its output."""
+        live = {}
+        for i, p in enumerate(plans):
+            if p is not None and p.stream is not None:
+                try:
+                    live[i] = self.run_plans([p])[0][0]
+                except Exception as exc:   # this request's error, not its round's
+                    live[i] = exc
+        if live:
+            rest = [i for i in range(len(plans)) if i not in live]
+            return _Live(live, rest, self.forward_launch([plans[i] for i in rest], mode) if rest else None, len(plans))
         self._lend(plans)
         merged = None
         if mode == "batch" and self.sessions is None and sum(p is not None for p in plans) > 1:
@@ -1314,6 +1407,14 @@ class Engine:
     @_holding(switch=False)
     def forward_collect(self, launched) -> tuple[list, list[str]]:
         """The second half of `forward`: wait for the round's head outputs and lay them out per branch and read."""
+        if isinstance(launched, _Live):
+            outs, paths = [None] * launched.n, ["packed"] * launched.n
+            if launched.launched is not None:
+                for i, out, path in zip(launched.rest, *self.forward_collect(launched.launched)):
+                    outs[i], paths[i] = out, path
+            for i, out in launched.live.items():
+                outs[i] = out
+            return outs, paths
         outs, paths, copies, merged = launched
         if copies is not None:
             host, done, counts = copies
@@ -1332,6 +1433,8 @@ class Engine:
     def _run_one(self, plan):
         self._lend([plan])
         plan = _rooted(plan)
+        if plan.stream is not None:
+            return self.run_plans([plan])[0][0], "packed"
         if settings.batch_invariant:
             outs, paths = self.forward([plan], "batch")
             return outs[0], paths[0]
@@ -1364,7 +1467,7 @@ class Engine:
         start = getattr(self.backbone, "start_vision", None)
         check_limits(self.format, request)
         plan = self.format.plan(request, start_vision=start, **options)
-        if start is not None and plan.vision is not None:
+        if start is not None and plan.vision is not None and not isinstance(plan.vision, list):
             start(plan.vision)
         t1 = time.perf_counter()
         branches, path = self._run_one(plan)

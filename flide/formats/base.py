@@ -7,6 +7,10 @@ those into the response. The runtime knows nothing about prompts, answer slots o
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import copy
+import dataclasses
 from dataclasses import dataclass
 from typing import Any, ClassVar, Sequence
 
@@ -27,6 +31,20 @@ class Read:
     head: str | None
     layer: int | None = FINAL
     positions: tuple[int, ...] = (-1,)
+
+
+@dataclass(frozen=True)
+class Stream:
+    """A live stream that a plan continues (`Plan.stream`), fed a part at a time.
+
+    key: the stream's name; the runtime holds one state per key.
+    end: the last part; the runtime lets the stream go after it.
+    limit: the most tokens the stream may hold (0: no limit).
+    """
+
+    key: str
+    end: bool = False
+    limit: int = 0
 
 
 @dataclass
@@ -65,7 +83,13 @@ class Plan:
     value): `spans` are (start, rows) pairs inside the branch's own tokens, start counted from its first token, and the
     backbone's `embed_media` turns `value` into the embeddings of all those rows, written over the spans in order (the
     branch's ids there are placeholders). A shared question then forks into one branch per clip or picture. It needs a
-    causal plan with a text prefix and a backbone with `branch_media`, and takes no session states."""
+    causal plan with a text prefix and a backbone with `branch_media`, and takes no session states.
+
+    A live stream (`stream`, a Stream): the plan holds the stream's next part, one branch of its new tokens with their
+    media and reads (positions negative from the branch's end), and as `prefix` the stream's start, the same in every
+    part. The runtime runs the branch after the tokens the stream holds (after the prefix, for a new key), from the
+    state the stream's last part left, and keeps the state after it for the next part. The outputs `finish` gets end
+    with one more item: the tokens the stream held before this part."""
 
     prefix: list[int]
     suffixes: list[list[int]]
@@ -77,6 +101,7 @@ class Plan:
     attention: str = "causal"
     segments: Any = None
     branch_media: Any = None
+    stream: Any = None
 
     @property
     def tokens(self) -> int:
@@ -93,7 +118,8 @@ def rooted(plan: Plan) -> Plan:
     at least the tokens its reads look at, and one token) becomes the prefix, so the flat graphs and the session cache
     take it (a family whose prompt is one stream read at several positions). Other plans as they are."""
     if (plan is None or plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
-            or plan.offset or not plan.suffixes or plan.branch_media is not None):
+            or plan.offset or not plan.suffixes or plan.branch_media is not None
+            or plan.stream is not None):
         return plan
     need = 1
     for b in range(len(plan.suffixes)):
@@ -109,9 +135,20 @@ def rooted(plan: Plan) -> Plan:
         n += 1
     if n < 1:
         return plan
-    import dataclasses
 
     return dataclasses.replace(plan, prefix=list(s0[:n]), suffixes=[s[n:] for s in plan.suffixes])
+
+
+def check_branch_media(plan: Plan) -> None:
+    """ValueError for media inside branches (`Plan.branch_media`) that no engine runs: a plan that is not causal with a
+    text prefix, an entry missing for a branch, or rows outside their branch."""
+    if (not plan.prefix or plan.attention != "causal" or plan.vision is not None or plan.positions is not None
+            or plan.offset or len(plan.branch_media) != len(plan.suffixes)):
+        raise ValueError("media inside branches needs a causal plan with a text prefix and one entry per branch")
+    for s, entry in zip(plan.suffixes, plan.branch_media):
+        for a, rows in (entry[0] if entry is not None else ()):
+            if a < 0 or rows < 1 or a + rows > len(s):
+                raise ValueError(f"media rows {a} to {a + rows} outside a branch of {len(s)} tokens")
 
 
 class Format:
@@ -139,6 +176,9 @@ class Format:
     backbone_options: ClassVar[dict] = {}
     # The dtype the family's checkpoints run in on a GPU when the caller names none (its release's); None is bfloat16.
     dtype: ClassVar[str | None] = None
+    # The longest request, in tokens, the family reads past the flat graphs' read slots (a stream read every step):
+    # the whole-stream graphs up to it are captured at start (as the flat ones); None, they are captured on first use.
+    whole_stream: int | None = None
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -154,8 +194,6 @@ class Format:
     def for_thread(self) -> "Format":
         """A twin that plans and finishes on another thread. It shares everything except the tokenizer, which keeps
         mutable truncation and padding state and fails ("Already borrowed") when two threads encode at once."""
-        import copy
-
         twin = copy.copy(self)
         if getattr(self, "tokenizer", None) is not None:
             twin.tokenizer = copy.deepcopy(self.tokenizer)
@@ -187,9 +225,6 @@ class Format:
 def media_bytes(ref: str, what: str = "image") -> bytes:
     """The bytes of a base64 data URL or bare base64 string; ValueError (a 422) when it is not base64 or is larger than
     `settings.max_media_bytes`."""
-    import base64
-    import binascii
-
     from .. import settings
 
     s = ref.split(",", 1)[1] if ref.startswith("data:") else ref

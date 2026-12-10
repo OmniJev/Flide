@@ -1,0 +1,278 @@
+"""Live streams (formats.base.Plan.stream) on the CPU: a backbone whose state at a token folds in every token before it,
+in order, with media rows from embed_media, and saves and resumes that state at marks, as the real ones do. A stream fed
+a part at a time reads what the whole stream read at once reads, each part computing its own tokens and the one before
+them; the engine holds the streams by key, refuses parts it cannot continue, and other plans run as before."""
+import pytest
+import torch
+
+from flide import backbones, formats
+from flide.backbones.base import Backbone
+from flide.backbones.pack import Job, pack
+from flide.formats.base import Format, Plan, Read, Stream
+from flide.formats.schema import SystemOneRequest
+from flide.runtime.engine import Engine
+from flide.runtime.session import Streams
+from flide.states import Entry
+
+MARK = 9   # the token read after each clip row
+
+
+@backbones.register
+class LiveFold(Backbone):
+    """A prefix token's state is the one before it times 1.0001 plus its input (its id, or a media row's value); a
+    branch token's folds on from its prefix's last state. `calls` records each forward's (first prefix position,
+    prefix rows) per job."""
+
+    model_types = ("live_fold",)
+    chunked_prefill = True
+    branch_media = True
+    calls: list = []
+
+    @classmethod
+    def load(cls, model_dir, device="cuda:0", dtype="bfloat16", **options):
+        b = cls()
+        b.device, b.dtype, b.num_layers = torch.device(device), torch.float32, 2
+        return b
+
+    def embed_media(self, values):
+        return torch.tensor([x for v in values for x in v["clip"]], dtype=torch.float64)[:, None]
+
+    def forward(self, batch, pad_to=None):
+        e = [float(x) for x in batch.input_ids.tolist()]
+        if batch.media_rows is not None:
+            for r, x in zip(batch.media_rows.tolist(), self.embed_media(batch.media)[:, 0].tolist()):
+                e[r] = x
+        pos, job, br = (x.tolist() for x in (batch.positions, batch.job, batch.branch))
+        resumed = {j: float(entry.states[start]["s"]) for j, entry, start in batch.resumes}
+        state, last, h = {}, {}, [0.0] * len(e)
+        for r in range(len(e)):
+            j = job[r]
+            if br[r] == -1:
+                s = state.get(j, resumed.get(j, 0.0)) * 1.0001 + e[r]
+                state[j] = last[j] = h[r] = s
+                if pos[r] + 1 in batch.marks.get(j, ()):
+                    batch.saved.setdefault(j, {"states": {}, "kv": {}})["states"][pos[r] + 1] = {
+                        "s": torch.tensor([s], dtype=torch.float64)}
+            else:
+                key = ("branch", br[r])
+                h[r] = state[key] = state.get(key, last.get(j, resumed.get(j, 0.0))) * 1.0001 + e[r]
+        rows = [[p for p, jj, b in zip(pos, job, br) if jj == j and b == -1] for j in range(batch.n_jobs)]
+        type(self).calls.append([(min(r, default=None), len(r)) for r in rows])
+        return {layer: torch.tensor([[h[r], h[r]] for r in rows.tolist()]) for layer, rows in batch.reads.items()}
+
+
+@formats.register("live_family")
+class LiveFamily(Format):
+    """The state's tokens as the start; `clips` (floats) one placeholder row each, read at the mark after it. With
+    `stream_id` the request is a live stream's part; `end` its last."""
+
+    name = "live_family"
+
+    def __init__(self, model_dir, **options):
+        pass
+
+    def load_heads(self, backbone):
+        return {"h": lambda h: h[:, :1]}
+
+    def plan(self, request, **options):
+        clips = request.clips
+        n = len(clips)
+        key = getattr(request, "stream_id", None)
+        live = None if key is None else Stream(key, end=bool(getattr(request, "end", False)),
+                                               limit=getattr(request, "limit", 0))
+        return Plan(list(request.state), [[0, MARK] * n], (Read("h", positions=tuple(2 * k + 1 - 2 * n
+                                                                                   for k in range(n))),),
+                    branch_media=[(tuple((2 * k, 1) for k in range(n)), {"clip": list(clips)})], stream=live)
+
+    def finish(self, request, plan, outputs, **options):
+        return outputs, {}
+
+
+def ask(clips, key=None, start=(3, 1, 4, 1, 5), **extra):
+    body = {"state": list(start), "questions": {"q": {"type": "noul", "instructions": "x"}}, "clips": list(clips)}
+    if key is not None:
+        body["stream_id"] = key
+    return SystemOneRequest.model_validate({**body, **extra})
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    d = tmp_path_factory.mktemp("model")
+    (d / "config.json").write_text('{"model_type": "live_fold", "hidden_size": 2, "num_hidden_layers": 2}')
+    return str(d)
+
+
+def engine(model, **options):
+    return Engine(model, format="live_family", device="cpu", capture=False, **options)
+
+
+def reads(out):
+    return [row[0] for row in out[0][0]]
+
+
+CLIPS = [0.25, -1.5, 2.0, 0.75, -0.5, 1.25]
+
+
+def test_parts_read_what_the_whole_stream_reads(model):
+    eng = engine(model)
+    whole = reads(eng.run_plans([eng.format.plan(ask(CLIPS))])[0][0])
+    LiveFold.calls = []
+    got, held = [], []
+    for part, end in ((CLIPS[:2], False), (CLIPS[2:3], False), (CLIPS[3:], True)):
+        out = eng.run_plans([eng.format.plan(ask(part, "s", end=end))])[0][0]
+        got += reads(out)
+        held.append(out[1])
+    assert got == whole
+    assert held == [5, 9, 11]   # the start's 5 tokens, then two per clip
+    # the first part from the start; each later one from the token before its own (computed again)
+    assert LiveFold.calls == [[(0, 9)], [(8, 3)], [(10, 7)]]
+    assert eng.streams.stats() == {"streams": 0, "bytes": 0}
+
+
+def test_streams_are_kept_apart_and_refused_when_they_cannot_go_on(model):
+    eng = engine(model)
+    a = reads(eng.run_plans([eng.format.plan(ask(CLIPS[:1], "a"))])[0][0])
+    b = reads(eng.run_plans([eng.format.plan(ask(CLIPS[3:4], "b"))])[0][0])
+    assert a != b
+    a2 = reads(eng.run_plans([eng.format.plan(ask(CLIPS[1:2], "a", end=True))])[0][0])
+    assert a + a2 == reads(eng.run_plans([eng.format.plan(ask(CLIPS[:2]))])[0][0])
+    with pytest.raises(ValueError, match="'a' ended"):
+        eng.run_plans([eng.format.plan(ask(CLIPS[2:3], "a"))])
+    with pytest.raises(ValueError, match="start must be the one"):
+        eng.run_plans([eng.format.plan(ask(CLIPS[4:5], "b", start=(2, 7)))])
+    with pytest.raises(ValueError, match="past its 8"):
+        eng.run_plans([eng.format.plan(ask(CLIPS[:2], "c", limit=8))])
+
+
+def test_the_least_recently_fed_stream_goes_to_make_room(model):
+    eng = engine(model, stream_cache_gb=8 / 2 ** 30)   # one state of 8 bytes
+    eng.run_plans([eng.format.plan(ask(CLIPS[:1], "old"))])
+    eng.run_plans([eng.format.plan(ask(CLIPS[:1], "new"))])
+    assert eng.streams.stats() == {"streams": 1, "bytes": 8}
+    with pytest.raises(ValueError, match="'old' went to make room"):
+        eng.run_plans([eng.format.plan(ask(CLIPS[1:2], "old"))])
+    eng.run_plans([eng.format.plan(ask(CLIPS[1:2], "new"))])
+
+
+def test_a_round_runs_parts_in_order_beside_other_plans(model):
+    eng = engine(model)
+    plain = eng.format.plan(ask(CLIPS[:3]))
+    alone = eng.run_plans([plain])[0][0]
+    whole = reads(eng.run_plans([eng.format.plan(ask(CLIPS[:2]))])[0][0])
+    for mode in ("batch", "graphs", "alone", "packed"):
+        key = f"r{mode}"
+        plans = [eng.format.plan(ask(CLIPS[:1], key)), plain, eng.format.plan(ask(CLIPS[1:2], key, end=True)),
+                 eng.format.plan(ask(CLIPS[:3]))]   # the same start as the parts: merged with `plain` alone
+        outs, paths = eng.forward(plans, mode)
+        assert reads(outs[0]) + reads(outs[2]) == whole
+        assert outs[1] == alone and outs[3] == alone
+        assert paths[0] == paths[2] == "packed"
+    # a part the engine refuses fails its own request, not the round's
+    plans = [eng.format.plan(ask(CLIPS[:1], "rbatch")), plain]
+    outs, _ = eng.forward_collect(eng.forward_launch(plans, "batch"))
+    assert isinstance(outs[0], ValueError) and outs[1] == alone
+    with pytest.raises(ValueError, match="ended"):
+        eng.forward(plans, "batch")
+
+
+def test_the_server_answers_parts_and_fails_only_a_refused_one(model):
+    from flide.runtime.online import Batcher
+
+    eng = engine(model)
+    whole = reads(eng.run_plans([eng.format.plan(ask(CLIPS[:3]))])[0][0])
+    plain = eng.format.plan(ask(CLIPS[:3]))
+    batcher = Batcher(eng, planners=1)
+    got = []
+    for part, end in ((CLIPS[:1], False), (CLIPS[1:3], True)):
+        plan = batcher.plan(ask(part, "srv", end=end)).result(timeout=30)
+        out, meta = batcher.forward(plan).result(timeout=30)
+        got += reads(out)
+        assert meta["path"] == "packed"
+    assert got == whole
+    refused = batcher.forward(batcher.plan(ask(CLIPS[:1], "srv")).result(timeout=30))
+    other = batcher.forward(batcher.plan(ask(CLIPS[:3])).result(timeout=30))
+    with pytest.raises(ValueError, match="'srv' ended"):
+        refused.result(timeout=30)
+    assert reads(other.result(timeout=30)[0]) == reads(eng.run_plans([plain])[0][0])
+
+
+def test_parts_handed_in_at_once_run_in_order(model):
+    """Parts of one stream that reach the batcher before the one ahead of them is answered (from several front ends)
+    wait for it, even where the batcher orders a round shortest first (as with a session cache)."""
+    from flide.runtime.online import Batcher
+
+    eng = engine(model)
+    whole = reads(eng.run_plans([eng.format.plan(ask(CLIPS))])[0][0])
+    batcher = Batcher(eng, planners=1)
+    batcher.ordered = True
+    batcher.forward(batcher.plan(ask(CLIPS[:3])).result(timeout=30)).result(timeout=30)   # the next round is ordered
+    batcher._computed, batcher._busy = 1, 1.0   # a token a second: a round goes by cost, the short parts first
+    batcher.window = 0.2   # the parts land in one round
+    parts = ((CLIPS[:4], False), (CLIPS[4:5], False), (CLIPS[5:], True))   # the long part first
+    plans = [batcher.plan(ask(part, "many", end=end)).result(timeout=30) for part, end in parts]
+    futures = [batcher.forward(plan) for plan in plans]
+    got = [r for f in futures for r in reads(f.result(timeout=30)[0])]
+    assert got == whole
+
+
+def test_a_part_after_a_cancelled_one_still_waits_for_the_one_before(model):
+    """A part cancelled while it waits for the one ahead of it (its client went away) leaves the part after it waiting
+    for that one too: the stream reads as if the cancelled part had never come."""
+    from flide.runtime.online import Batcher
+
+    eng = engine(model)
+    whole = reads(eng.run_plans([eng.format.plan(ask(CLIPS[:4] + CLIPS[5:]))])[0][0])
+    batcher = Batcher(eng, planners=1)
+    batcher.ordered = True
+    batcher.forward(batcher.plan(ask(CLIPS[:3])).result(timeout=30)).result(timeout=30)
+    batcher._computed, batcher._busy = 1, 1.0
+    batcher.window = 0.2
+    parts = ((CLIPS[:4], False), (CLIPS[4:5], False), (CLIPS[5:], True))
+    plans = [batcher.plan(ask(part, "gone", end=end)).result(timeout=30) for part, end in parts]
+    first = batcher.forward(plans[0])
+    assert batcher.forward(plans[1]).cancel()
+    last = batcher.forward(plans[2])
+    got = [r for f in (first, last) for r in reads(f.result(timeout=30)[0])]
+    assert got == whole
+
+
+def test_one_plan_at_a_time_and_backbones_without_saved_states(model, monkeypatch):
+    eng = engine(model)
+    out, path = eng._run_one(eng.format.plan(ask(CLIPS[:2], "one")))
+    assert path == "packed" and out[1] == 5
+    monkeypatch.setattr(LiveFold, "chunked_prefill", False)
+    with pytest.raises(ValueError, match="does not run live streams"):
+        engine(model).run_plans([eng.format.plan(ask(CLIPS[:1], "x"))])
+
+
+def test_pack_places_prefix_media_and_checks_it():
+    job = Job([5, 6, 0, 9, 0, 9], [[9]], [(Read(None),)], prefix_media=(((2, 1), (4, 1)), {"clip": [1.0, 2.0]}))
+    batch = pack([job], "cpu")
+    assert batch.media_rows.tolist() == [2, 4] and batch.media == [{"clip": [1.0, 2.0]}]
+    entry = Entry([5, 6, 0], {3: {"s": torch.zeros(1)}}, {})
+    resumed = Job([5, 6, 0, 9, 0, 9], [[9]], [(Read(None),)], start=3, resume=entry,
+                  prefix_media=(((4, 1),), {"clip": [2.0]}))
+    assert pack([resumed], "cpu").media_rows.tolist() == [1]   # stream rows start at the resume
+    for spans in (((2, 1),), ((5, 2),), ((4, 0),)):
+        with pytest.raises(ValueError, match="prefix media outside"):
+            pack([Job([5, 6, 0, 9, 0, 9], [[9]], [(Read(None),)], start=3, resume=entry,
+                      prefix_media=(spans, {"clip": [1.0, 1.0]}))], "cpu")
+
+
+def test_streams_hold_by_key():
+    s = Streams(budget=16)
+    e = Entry([1], {1: {"s": torch.zeros(1, dtype=torch.float64)}}, {})
+    assert s.get("a") is None
+    s.put("a", [1], [1, 2], e)
+    s.put("a", [1], [1, 2, 3], e)   # a new state replaces the stream's last
+    assert s.get("a") == ([1], [1, 2, 3], e) and s.stats() == {"streams": 1, "bytes": 8}
+    s.put("b", [1], [1], e)
+    s.put("c", [1], [1], e)
+    assert s.get("b") is not None and s.stats()["streams"] == 2
+    with pytest.raises(ValueError, match="'a' went to make room"):
+        s.get("a")
+    s.end("b")
+    with pytest.raises(ValueError, match="'b' ended"):
+        s.get("b")
+
+# SPDX-License-Identifier: Apache-2.0

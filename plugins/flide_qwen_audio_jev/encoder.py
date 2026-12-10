@@ -18,8 +18,12 @@ import time
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from flide.backbones.parallel import capturing
 
 
 log = logging.getLogger("flide.qwen_audio_jev")
@@ -35,7 +39,6 @@ def _kernels(device):
     """The attention kernels the encoder runs with: on a GPU not cuDNN's (see the module docstring)."""
     if device.type != "cuda":
         return contextlib.nullcontext()
-    from torch.nn.attention import SDPBackend, sdpa_kernel
 
     return sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
 
@@ -244,7 +247,6 @@ class Audio(nn.Module):
         """Built on the CPU in bfloat16 as the release's from_pretrained builds it (the rotary table in float32), the
         checkpoint's encoder and adaptor tensors read in strictly, then moved to `device`; without `weights` the
         tensors are zeros (kernels depend on shapes only)."""
-        from safetensors import safe_open
         from transformers.initialization import no_init_weights
 
         prev = torch.get_default_dtype()
@@ -333,7 +335,7 @@ class EncoderGraphs:
                 self._body(size)
                 torch.cuda.synchronize(self.dev)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self.pool):
+                with capturing(g, pool=self.pool):
                     self._body(size)
                 torch.cuda.synchronize(self.dev)
                 self.graphs[size] = g

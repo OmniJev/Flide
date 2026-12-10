@@ -14,6 +14,7 @@ memory, each front end counting in a row of its own, so every front end routes a
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import itertools
 import json
@@ -69,8 +70,15 @@ class Router:
     def load(self) -> list[int]:
         return [sum(self.loads[f * self.n + r] for f in range(self.fronts)) for r in range(self.n)]
 
-    def pick(self, state) -> int:
-        """The replica for a request with this state, counted in flight until `done`."""
+    def pick(self, state, stream: str | None = None) -> int:
+        """The replica for a request with this state, counted in flight until `done`. Every part of a live stream
+        (`stream`, its stream_id) goes to the one replica its name hashes to, in every front end: that replica holds
+        the stream."""
+        if stream is not None:
+            r = int.from_bytes(hashlib.blake2b(str(stream).encode(), digest_size=8).digest(), "little") % self.n
+            with self._lock:
+                self.loads[self.fid * self.n + r] += 1
+            return r
         keys = marks(state, self.stride)
         with self._lock:
             return self._pick(keys)
@@ -101,8 +109,6 @@ class Router:
 
     def forget(self) -> None:
         """Empty the shared table (the replicas' session caches were flushed): every state routes as new."""
-        import ctypes
-
         ctypes.memset(ctypes.addressof(self.table), 0, ctypes.sizeof(self.table))
 
 # SPDX-License-Identifier: Apache-2.0

@@ -105,6 +105,16 @@ def main():
     left = list(loads2)
     print(f"4. drop: front end 1 zeroed {left}")
     ok &= left == [i + 1 if i // REPLICAS != 1 else 0 for i in range(REPLICAS * FRONTS)]
+    # every part of a live stream goes to one replica, from every front end, whatever its state and the loads
+    table3, loads3 = shared(mp.get_context("spawn"), REPLICAS, FRONTS)
+    fronts = [Router(table3, loads3, f, REPLICAS, FRONTS, SLACK) for f in range(FRONTS)]
+    names = [f"stream-{i}" for i in range(64)]
+    picks = [{fronts[k % FRONTS].pick(f"part {k}", stream=n) for k in range(6)} for n in names]
+    one = all(len(p) == 1 for p in picks)
+    spread = len({next(iter(p)) for p in picks})
+    counted = sum(loads3) == 6 * len(names)
+    print(f"5. streams: each stream on one replica {one}, {spread} of {REPLICAS} replicas used, in flight counted {counted}")
+    ok &= one and spread == REPLICAS and counted
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

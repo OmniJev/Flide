@@ -354,4 +354,54 @@ class SessionCache:
                 "saved_tokens": self.saved_tokens, "evictions": self.evictions, "replaced": self.replaced,
                 "returning": self.returning}
 
+
+class Streams:
+    """Live streams (formats.base.Stream) by key: each one's start (the tokens it was opened with), every token it
+    holds, and the backbone state before its last token (an Entry), where its next part resumes, computing that token
+    again. When the held states pass `budget` bytes the streams fed least recently go first. A stream that ended or
+    went is remembered for a while (`GHOSTS` keys), so a part that comes after is refused rather than taken for a new
+    stream's first."""
+
+    def __init__(self, budget: int):
+        self.budget = budget
+        self.held: OrderedDict = OrderedDict()   # key -> (start, tokens, entry)
+        self.gone: OrderedDict = OrderedDict()   # key -> why it went
+        self.used = 0
+
+    def get(self, key: str):
+        """(start, tokens, entry) of a held stream, None for a new key; ValueError for one that went."""
+        if key in self.gone:
+            raise ValueError(f"stream {key!r} {self.gone[key]}; open a new one")
+        held = self.held.get(key)
+        if held is not None:
+            self.held.move_to_end(key)
+        return held
+
+    def put(self, key: str, start: list, tokens: list, entry) -> None:
+        self._drop(key, None)
+        self.held[key] = (start, tokens, entry)
+        self.used += entry.bytes
+        while self.used > self.budget and len(self.held) > 1:
+            self._drop(next(iter(self.held)), f"went to make room (the held streams passed {self.budget} bytes)")
+
+    def end(self, key: str) -> None:
+        self._drop(key, "ended")
+
+    def _drop(self, key: str, why: str | None) -> None:
+        held = self.held.pop(key, None)
+        if held is not None:
+            self.used -= held[2].bytes
+        if why is not None:
+            self.gone[key] = why
+            while len(self.gone) > GHOSTS:
+                self.gone.popitem(last=False)
+
+    def clear(self) -> None:
+        """Let every held stream go (/flush_cache): a later part of one is refused, not taken for a new stream's first."""
+        for key in list(self.held):
+            self._drop(key, "was let go by /flush_cache")
+
+    def stats(self) -> dict:
+        return {"streams": len(self.held), "bytes": self.used}
+
 # SPDX-License-Identifier: Apache-2.0

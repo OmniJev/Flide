@@ -3,7 +3,7 @@
     POST /v1/systemone   answer typed questions about a state; {"requests": [...]} answers several in one body
     GET  /v1/models      served model, its aliases and the LoRA adapters served beside it
     GET  /health
-    POST /flush_cache    empty the session cache
+    POST /flush_cache    empty the session cache and let live streams go
     GET  /               playground
 
 Requests that arrive together share a GPU round (`flide.runtime.online.Batcher`); planning and
@@ -168,7 +168,25 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
             requested = model_name
         return (requested, *models_[requested]) if requested in models_ else None
 
+    streams: dict = {}   # (model, stream_id) -> [a lock, the parts holding or awaiting it]
+
     async def answer(req, use, **options):
+        """The parts of a live stream one after another, in the order they came (asyncio's lock wakes its waiters
+        first come, first served): each part continues the state the one before it left."""
+        key = getattr(req, "stream_id", None)
+        if key is None:
+            return await _answer(req, use, **options)
+        held = streams.setdefault((use[0], key), [asyncio.Lock(), 0])
+        held[1] += 1
+        try:
+            async with held[0]:
+                return await _answer(req, use, **options)
+        finally:
+            held[1] -= 1
+            if not held[1]:
+                streams.pop((use[0], key), None)
+
+    async def _answer(req, use, **options):
         _, eng, batcher = use
         if batcher is None:
             # Cancelling to_thread does not stop its thread; keep the slot until it returns.
@@ -348,8 +366,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
 
     @app.api_route("/flush_cache", methods=["GET", "POST"])
     async def flush_cache():
-        """Empty the session cache (nothing to do without one), as SGLang's /flush_cache; for when no request is in
-        flight, e.g. between benchmark runs. A front end asks the GPU process to."""
+        """Empty the session cache (nothing to do without one) and let live streams go, as SGLang's /flush_cache; for
+        when no request is in flight, e.g. between benchmark runs. A front end asks the GPU process to."""
         remote = getattr(batcher, "flush_sessions", None)
         if remote is not None:
             return {"status": "ok", "sessions": await asyncio.wrap_future(remote())}
@@ -357,6 +375,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         for eng, _ in models_.values():
             if getattr(eng, "sessions", None) is not None:
                 eng.sessions.clear()
+            if getattr(eng, "streams", None) is not None:
+                eng.streams.clear()
         return {"status": "ok", "sessions": sessions.stats() if sessions is not None else None}
 
     @app.get("/stats")
