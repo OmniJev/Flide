@@ -24,8 +24,13 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import string
 from typing import Any
+
+import torch
+import transformers
+from PIL import Image
 
 from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
@@ -33,6 +38,7 @@ from .schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneReques
 from .registry import register
 from .base import Format, Plan, Read, media_bytes
 from .tokens import Pieces
+from .. import settings
 
 log = logging.getLogger("flide.next_token")
 
@@ -57,16 +63,12 @@ class TokenRows:
     """Output-head rows of some token ids, in float32: their logits for final-norm hidden states."""
 
     def __init__(self, weight, ids: list[int], bias=None, softcap: float | None = None):
-        import torch
-
         idx = torch.tensor(ids, device=weight.device)
         self.weight = weight.detach().index_select(0, idx).float().contiguous()
         self.bias = None if bias is None else bias.detach().index_select(0, idx).float()
         self.softcap = softcap
 
     def __call__(self, hidden):
-        from .. import settings
-
         if settings.batch_invariant:
             from ..kernels.invariant import mm
 
@@ -85,8 +87,6 @@ class NextToken(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, max_branch_tokens: int = 32768, max_request_tokens: int = 65536,
                  style: str = "vllm"):
-        import transformers
-
         if style not in ("flide", "vllm", "sglang"):
             raise ValueError(f"next_token style {style!r}: flide, vllm or sglang")
         self.style = style
@@ -272,14 +272,11 @@ class NextToken(Format):
     def processor(self):
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = self._processor = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
                 if "orchvision" not in str(e):
                     raise
-                import torch
 
                 cuda = torch.version.cuda
                 where = f" --index-url https://download.pytorch.org/whl/cu{cuda.replace('.', '')}" if cuda else ""
@@ -291,8 +288,6 @@ class NextToken(Format):
 
     @staticmethod
     def _open(ref: Any):
-        from PIL import Image
-
         if not isinstance(ref, str):
             raise ValueError("images: each image is a data URL or base64 string")
         raw = media_bytes(ref)
@@ -306,8 +301,6 @@ class NextToken(Format):
         """The prefix with each image placeholder repeated once per merged patch, and the pixel tensors. Processors
         other than Qwen's (Gemma 4: begin and end tokens around each image's soft tokens) expand the first prompt
         `text` whole, which must end with that prompt's `suffix`."""
-        import torch
-
         proc = self.processor
         ip = proc.image_processor
         if not type(ip).__name__.startswith("Qwen2VL"):
@@ -316,7 +309,8 @@ class NextToken(Format):
             n = len(ids) - len(suffix)
             if ids[n:] != suffix:
                 raise ValueError("the images must sit in the state, before every question")
-            vision = {k: out[k] for k in ("pixel_values", "image_grid_thw", "image_position_ids") if k in out}
+            vision = {k: out[k] for k in ("pixel_values", "image_grid_thw", "image_position_ids", "spatial_shapes",
+                                          "pixel_attention_mask") if k in out}   # the last two: LFM2-VL's tiles
             if "mm_token_type_ids" in out:
                 vision["mm_token_type_ids"] = out["mm_token_type_ids"][:, :n]
             return ids[:n], vision
@@ -466,8 +460,6 @@ class NextToken(Format):
         return Plan(head + tails[0][:m], suffixes, reads, data)
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
-        import math
-
         answers = {}
         for (qid, kind, names), out in zip(plan.data, outputs):
             if self.style != "flide":
