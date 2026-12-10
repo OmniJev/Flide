@@ -33,6 +33,10 @@ import time
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
+from transformers.initialization import no_init_weights
+
+from .. import lora
 
 log = logging.getLogger("flide.load")
 
@@ -84,8 +88,6 @@ def _set_dtype(config, dtype) -> None:
 
 def build(cls, config, device, dtype, lean=None):
     """The model on `device` with initialization skipped; parameters `lean(name)` picks stay on the meta device."""
-    from transformers.initialization import no_init_weights
-
     _set_dtype(config, dtype)
     prev = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
@@ -126,15 +128,23 @@ def _init_buffers(model) -> None:
 
 
 @torch.inference_mode()
-def blank(model, device=None, lean=None, fp8: dict | None = None, quant=None, keep: tuple = ()) -> None:
+def blank(model, device=None, lean=None, fp8: dict | None = None, quant=None, keep: tuple = (),
+          blocks: bool = False) -> None:
     """Zeros for every parameter, buffers as loading sets them: a model that runs every kernel of the real one
     without reading its weights (kernels depend on shapes only; `flide kernels export --no-weights`). With `lean`
-    (a model built lean, see `build`), the parameters it picks go into `fp8` as float8 zeros (or zeros through `quant`),
-    as `load_into` would put them."""
+    (a model built lean, see `build`), the parameters it picks go into `fp8` as float8 zeros (or zeros through `quant`,
+    or with `blocks` float8 zeros with block scales, kernels/fp8_block.py), as `load_into` would put them."""
     for name, p in model.named_parameters():
         if keep and name.startswith(keep):   # tensors the backbone fills itself (left on the meta device)
             continue
-        if lean is not None and lean(name) and quant is not None:
+        if lean is not None and lean(name) and blocks and p.ndim == 2:
+            from ..kernels.fp8 import FP8
+            from ..kernels.fp8_block import GROUP, Blocks
+
+            n, k = p.shape
+            fp8[name] = Blocks(torch.zeros(p.shape, dtype=FP8, device=device),
+                               torch.ones(-(-n // GROUP), -(-k // GROUP), device=device))
+        elif lean is not None and lean(name) and quant is not None:
             fp8[name] = quant(torch.zeros(p.shape, dtype=p.dtype, device=device))
         elif lean is not None and lean(name):
             from ..kernels.fp8 import FP8
@@ -165,8 +175,6 @@ def _read_part(f, key: str, idx, dim: int):
 def load_into(model, model_dir: str, device, key_map: list[tuple[str, str]] | None = None,
               skip: tuple[str, ...] = (), lean=None, fp8: dict | None = None, merge: bool = False,
               cut=None, held: dict | None = None, quant=None) -> dict:
-    from .. import lora
-
     adapter = lora.load(model_dir, device, merge)
     if adapter is None:
         return _load_into(model, model_dir, device, key_map, skip, lean, fp8, None, cut, held, quant)
@@ -178,6 +186,33 @@ def load_into(model, model_dir: str, device, key_map: list[tuple[str, str]] | No
         raise RuntimeError(f"{model_dir}: with its LoRA adapter: {exc}") from exc
     log.info("a LoRA adapter %s the weights (%d tensors)", "merged into" if merge else "beside", len(adapter))
     return out
+
+
+def read_whole(arch, model_dir: str, why: Exception | None = None, **kwargs):
+    """`arch.from_pretrained`, the backbones' second reader: after the direct read failed for `why`, or with loader
+    "hf". It gives a weight the checkpoint does not fill a fresh initialization and only logs it, and it keeps a
+    quantized checkpoint's weights in its own quantized modules, which the backbones do not run; a model read either
+    way is refused, with the direct read's reason."""
+    first = f"the direct read failed ({why}), and " if why is not None else ""
+    try:
+        model, info = arch.from_pretrained(model_dir, output_loading_info=True, local_files_only=True,
+                                           use_kernels=False, **kwargs)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        if why is None:
+            raise
+        raise ValueError(f"{model_dir}: {first}transformers' loader failed too: {type(exc).__name__}: {exc}") from exc
+    missing = sorted(info.get("missing_keys") or ())
+    mismatched = sorted(k[0] if isinstance(k, tuple) else k for k in info.get("mismatched_keys") or ())
+    kept = sorted({str(p.dtype) for p in model.parameters()
+                   if p.dtype not in (torch.float32, torch.bfloat16, torch.float16)})
+    found = ([f"left {len(missing)} weights at their initialization, e.g. {missing[:5]}"] if missing else []) + \
+        ([f"found {len(mismatched)} with other shapes, e.g. {mismatched[:5]}"] if mismatched else []) + \
+        ([f"kept weights quantized ({', '.join(kept)})"] if kept else [])
+    if found:
+        raise ValueError(f"{model_dir}: {first}transformers' loader {'; '.join(found)}, so flide does not run it")
+    return model
 
 
 def _expert_slice(name, targets):
@@ -203,6 +238,13 @@ def _expert_slice(name, targets):
 
 class FP8CheckpointError(RuntimeError):
     """A recognized FP8 tensor cannot be interpreted safely by this loader."""
+
+
+def _as_stored(adapter, key: str, src) -> None:
+    """A float8 tensor is read as stored, so an adapter that would change it (merge its LoRA, replace it) is refused."""
+    if adapter is not None and src.dtype == torch.float8_e4m3fn and adapter.changes(key):
+        raise ValueError(f"{key} is stored in float8 and the adapter merges into or replaces it, which needs the 16-bit "
+                         "checkpoint")
 
 
 def _check_fp8_dtype(src, key):
@@ -234,6 +276,29 @@ def _row_scales(weight, scale, key):
         "only scalar, per-expert, or per-output-row scales are supported (not block scales)")
 
 
+def _block_expert(fp8: dict, name: str, shape, index: int, rows: slice, q, blocks, key: str) -> None:
+    """One expert's float8 projection with its block scales [ceil(rows / 128), ceil(columns / 128)] into the fused
+    experts `name` of `shape` [E, N, K]: weights and scales [E, ceil(N / 128), ceil(K / 128)] in fp8[name]."""
+    from ..kernels.moe_block8 import GROUP
+
+    n, k = q.shape
+    if tuple(blocks.shape) != (-(-n // GROUP), -(-k // GROUP)):
+        raise FP8CheckpointError(f"{key}: block scales {tuple(blocks.shape)} for weight {tuple(q.shape)}; "
+                                 f"only {GROUP} x {GROUP} blocks are supported")
+    if (rows.start or 0) % GROUP:
+        raise FP8CheckpointError(f"{key}: a fused projection's part starts inside a {GROUP}-row block")
+    if name not in fp8:
+        E, N, K = shape
+        fp8[name] = (torch.empty(shape, device=q.device, dtype=q.dtype),
+                     torch.empty(E, -(-N // GROUP), -(-K // GROUP), device=q.device, dtype=torch.float32))
+    weights, scales = fp8[name]
+    if scales.ndim != 3:
+        raise FP8CheckpointError(f"{key}: block scales beside experts with one scale a row")
+    first = (rows.start or 0) // GROUP
+    weights[index, rows].copy_(q)
+    scales[index, first:first + blocks.shape[0]].copy_(blocks.float())
+
+
 def _quantize_weight(src):
     if src.ndim == 3:
         from ..kernels.moe import quantize_experts
@@ -245,8 +310,6 @@ def _quantize_weight(src):
 
 
 def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=None, held=None, quant=None) -> dict:
-    from safetensors import safe_open
-
     t0 = time.perf_counter()
     if lean is not None:
         from ..kernels.fp8 import FP8, quantize_rows
@@ -256,6 +319,10 @@ def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=
     expert_parts, seen = {}, set()
     where = tensor_files(model_dir)
     files = checkpoint_files(model_dir)
+    with safe_open(str(files[0]), framework="pt", device="cpu") as f:   # MLX's conversions name and lay out the
+        if (f.metadata() or {}).get("format") == "mlx":                   # tensors its own way (convolutions)
+            raise ValueError(f"{model_dir}: its safetensors are MLX's (format mlx), named and laid out for MLX; "
+                             "flide reads them as PyTorch saves them")
     if not where and len(files) > 1:
         for path in files:
             with safe_open(str(path), framework="pt", device="cpu") as f:
@@ -283,12 +350,24 @@ def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=
                         raise FP8CheckpointError(f"{key}: missing {k} in {where[k]}")
                     return g.get_tensor(k)
 
+            def block_scale_of(key):
+                """A float8 weight's block scales (`weight_scale_inv`, one per 128 x 128), else None."""
+                k = key + "_scale_inv"
+                if k in here:
+                    return f.get_tensor(k)
+                if k not in where:
+                    return None
+                with safe_open(str(where[k]), framework="pt", device=str(device)) as g:
+                    return g.get_tensor(k)
+
             for key in f.keys():
                 name = key
                 for rx, rep in rules:
                     name = rx.sub(rep, name)
                 if name.startswith(skip) or (name not in targets and key.endswith("_scale")
                                             and (key[:-6] in here or key[:-6] in where)):
+                    continue
+                if name not in targets and key.endswith("_scale_inv") and (key[:-10] in here or key[:-10] in where):
                     continue
                 t = targets.get(name)
                 expert = _expert_slice(name, targets) if t is None else None
@@ -312,6 +391,11 @@ def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=
                     _check_fp8_dtype(src, key)
                     if tuple(src.shape) != tuple(t.shape):
                         raise ValueError(f"{key}: checkpoint shape {tuple(src.shape)}, model {tuple(t.shape)}")
+                    blocks = block_scale_of(key) if src.dtype == FP8 else None
+                    if blocks is not None:   # block scales stay as they are: kernels/moe_block8.py reads them
+                        _block_expert(fp8, name, targets[name].shape, part_id[0], rows, src, blocks, key)
+                        nbytes += src.numel() * src.element_size()
+                        continue
                     if src.dtype == FP8:
                         q, scale = src, _row_scales(src, scale_of(key), key)
                     else:
@@ -346,6 +430,7 @@ def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=
                         raise ValueError(f"{key}: checkpoint shape {tuple(src.shape)}, model {tuple(t.shape)}")
                     if cut is not None:   # tensor parallel with a float8 checkpoint or a LoRA: read whole, then cut
                         dim, idx, to_fp8 = cut(name)
+                        _as_stored(adapter, key, src)
                         if src.dtype == FP8:
                             scale = _row_scales(src, scale_of(key), key)
                             if to_fp8:
@@ -363,11 +448,20 @@ def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=
                         nbytes += src.numel() * src.element_size()
                         filled.add(name)
                         continue
+                    _as_stored(adapter, key, src)
                     if adapter is not None and src.dtype != FP8:
                         src = adapter.apply(key, src)
                     if src.dtype == FP8 and quant is not None:
                         raise ValueError(f"{key} is stored in float8; load this checkpoint with FP8 (--quantize fp8)")
-                    if src.dtype == FP8:
+                    blocks = block_scale_of(key) if src.dtype == FP8 and src.ndim == 2 else None
+                    if blocks is not None:   # block scales stay as they are: kernels/fp8_block.py reads them
+                        from ..kernels.fp8_block import GROUP, Blocks
+
+                        if tuple(blocks.shape) != (-(-src.shape[0] // GROUP), -(-src.shape[1] // GROUP)):
+                            raise FP8CheckpointError(f"{key}: block scales {tuple(blocks.shape)} for weight "
+                                                     f"{tuple(src.shape)}; only {GROUP} x {GROUP} blocks are supported")
+                        fp8[name] = Blocks(src, blocks.float())
+                    elif src.dtype == FP8:
                         fp8[name] = (src, _row_scales(src, scale_of(key), key))
                     else:
                         fp8[name] = (quant or _quantize_weight)(src.to(t.dtype))
@@ -379,8 +473,14 @@ def _load_into(model, model_dir, device, key_map, skip, lean, fp8, adapter, cut=
                 if src.dtype == torch.float8_e4m3fn:
                     if lean is None:
                         raise ValueError(f"{key} is stored in float8; load this checkpoint with FP8 (--quantize fp8)")
-                    scale = _row_scales(src, scale_of(key), key)
-                    src = (src.float() * (scale.unsqueeze(-1) if src.ndim == 3 else scale)).to(t.dtype)
+                    blocks = block_scale_of(key) if src.ndim == 2 else None
+                    if blocks is not None:   # a block float8 weight the decoder keeps in 16 bits
+                        from ..kernels.fp8_block import dequantized
+
+                        src = dequantized(src, blocks, t.dtype)
+                    else:
+                        scale = _row_scales(src, scale_of(key), key)
+                        src = (src.float() * (scale.unsqueeze(-1) if src.ndim == 3 else scale)).to(t.dtype)
                 if adapter is not None:
                     src = adapter.apply(key, src)
                 if tuple(src.shape) != tuple(t.shape):
@@ -420,10 +520,6 @@ class Reader:
 
     def __init__(self, model_dir: str, device, dtype, key_map: list[tuple[str, str]] | None = None,
                  merge: bool = False):
-        from safetensors import safe_open
-
-        from .. import lora
-
         self.device, self.dtype = device, dtype
         self.adapter = lora.load(model_dir, device, merge)
         rules = [(re.compile(a), b) for a, b in (key_map or [])]
@@ -438,8 +534,6 @@ class Reader:
 
     @torch.inference_mode()
     def __call__(self, names: list[str]) -> list[torch.Tensor]:
-        from safetensors import safe_open
-
         out = []
         for name in names:
             if name not in self.where:
@@ -513,8 +607,6 @@ def _vllm_rows(model, tensors: dict, mod_name: str, pn: str):
 
 def _check_rows(model, model_dir: str, key_map, layers: int) -> None:
     """The first and last rows of some of `model`'s weights against the checkpoint's, bit for bit (share_into)."""
-    from safetensors import safe_open
-
     rules = [(re.compile(a), b) for a, b in (key_map or [])]
     where = {}
     for path in checkpoint_files(model_dir):

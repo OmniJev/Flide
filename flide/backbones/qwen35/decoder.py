@@ -22,17 +22,26 @@ concatenated and split again. The last layer runs at the read rows only.
 from __future__ import annotations
 
 
+import logging
+import re
+
 import numpy as np
 import torch
+import transformers
 
 from ... import lora
 from ...formats.base import FINAL
 from ..pack import PackedBatch
 from ..base import Backbone, norm_eps, stamp_eps
-from ...kernels import attention as attn_kernel
+from ...kernels import attention as attn_kernel, fp8, fp8_block, gdn, int8, int8 as i8
 from ...kernels.fp8 import mm
 from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, lerp, merge, qk_norm_rope, rms, rows_ranges, swiglu
 from .ops import gate as gate_out
+from ..parallel import split
+from ..load import blank, build, load_into, part, read_whole
+from .. import quant
+from .vision import mrope_positions, pixels
+from ..quant import Slot
 
 
 _FP8_RE = None
@@ -43,11 +52,32 @@ def _fp8_target(name: str) -> bool:
     (but its small gate projections) and output projections."""
     global _FP8_RE
     if _FP8_RE is None:
-        import re
-
         _FP8_RE = re.compile(r"(^|\.)layers\.\d+\.(mlp\.(gate_proj|up_proj|down_proj)|linear_attn\.(in_proj_qkv|"
                              r"in_proj_z|out_proj)|self_attn\.(q_proj|k_proj|v_proj|o_proj))\.weight$")
     return "visual" not in name and _FP8_RE.search(name) is not None
+
+
+def _unquantized(quant_config: dict, key_map):
+    """Whether a module (named as the model names it after `key_map`) is one a float8 checkpoint keeps in 16 bits: its
+    `ignored_layers` (or `modules_to_not_convert`) entry names it, names a module it is inside, or is "re:" and a
+    regular expression matching its name from the start, as vLLM and compressed-tensors read them."""
+    rules = [(re.compile(a), b) for a, b in (key_map or [])]
+    names, patterns = set(), []
+    for name in quant_config.get("ignored_layers") or quant_config.get("modules_to_not_convert") or []:
+        name = str(name)
+        if name.startswith("re:"):
+            patterns.append(re.compile(name[3:]))
+            continue
+        name += ".weight"
+        for rx, rep in rules:
+            name = rx.sub(rep, name)
+        names.add(name[: -len(".weight")])
+
+    def kept(module: str) -> bool:
+        parts = module.split(".")
+        return any(".".join(parts[:i]) in names for i in range(1, len(parts) + 1)) or \
+            any(rx.match(module) for rx in patterns)
+    return kept
 
 
 _TP_RE = None
@@ -58,8 +88,6 @@ def _tp_target(name: str) -> bool:
     DeltaNet's projections, convolution and per-head decay."""
     global _TP_RE
     if _TP_RE is None:
-        import re
-
         _TP_RE = re.compile(r"(^|\.)layers\.\d+\.(mlp\.(gate_proj|up_proj|down_proj)\.weight|linear_attn\.(in_proj_qkv|"
                             r"in_proj_z|in_proj_b|in_proj_a|out_proj|conv1d)\.weight|linear_attn\.(A_log|dt_bias)|"
                             r"self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight)$")
@@ -72,8 +100,6 @@ def _tp_cuts(layers, layer_types, rank: int, size: int) -> list[dict]:
     that read the layer input, the matching input columns of the products that write the residual stream. Attention
     heads and their key and value heads split evenly; Gated DeltaNet keeps whole groups (a key head with its value
     heads)."""
-    from ..parallel import split
-
     out = []
     for i, layer in enumerate(layers):
         mlp = layer.mlp
@@ -107,10 +133,6 @@ def _read_tp(arch, cfg, model_dir: str, device: str, dtype: str, tp: tuple[int, 
     """(model, float8 store, the parts): the model holding only this rank's part of the tensors `_tp_cuts` cuts, each
     cut as it is read (load.py), so a rank never holds the whole model; with `to_fp8` the projections FP8 takes go into
     the store as the lean FP8 load puts them, the rest stay in 16 bits."""
-    import re
-
-    from ..load import build, load_into
-
     dev = torch.device(device)
     model = build(arch, cfg, dev, getattr(torch, dtype), lean=_tp_target)
     text = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
@@ -224,13 +246,16 @@ class Qwen35(Backbone):
         they are read (flide/lora.py). `weights_prefix`: the checkpoint keeps the decoder's tensors under this name
         prefix, beside modules of its own (a decision checkpoint with its own encoders and heads); the direct loader
         reads them without it and leaves the other tensors out."""
-        import transformers
-
-        from .. import quant
-
-        if torch.device(device).type == "cuda":   # before any weight is read as float8 or int8
-            quant.check(quantize, torch.device(device), "qwen3_5")
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
+        quant_config = getattr(config, "quantization_config", None) or {}
+        checkpoint_fp8 = quant_config.get("quant_method") == "fp8"
+        if checkpoint_fp8:   # float8 weights as stored: read as they are, as Qwen4's are
+            if tp is not None and tp[1] > 1:
+                raise NotImplementedError("Qwen3.5: a float8 checkpoint runs on one GPU; --tp reads 16-bit checkpoints")
+            if quantize == "int8":
+                raise ValueError("Qwen3.5: a float8 checkpoint runs with --quantize fp8, not int8")
+            quantize = "fp8"
+        quant.check(quantize, device, "qwen3_5")   # before any weight is read as float8 or int8
         if vision is None:
             vision = getattr(config, "vision_config", None) is not None
         archs = getattr(config, "architectures", None) or []
@@ -248,7 +273,6 @@ class Qwen35(Backbone):
             arch, cfg = getattr(transformers, f"{pre}ForCausalLM"), config.get_text_config()
             key_map, skip = [(r"^model\.language_model\.", "model.")], ("model.visual.", "mtp.")
         if weights_prefix:   # the other tensors go under a name no module has, then are skipped
-            import re
 
             if loader != "direct":
                 raise ValueError(f"weights_prefix needs the direct loader, not {loader!r}")
@@ -258,40 +282,42 @@ class Qwen35(Backbone):
         held = cls._load_held(config)   # tensors the backbone reads itself (Qwen4's n-gram table), left to it
         if held:
             skip = tuple(skip) + held
-        model, cut = None, None
-        quant_config = getattr(config, "quantization_config", None) or {}
-        checkpoint_fp8 = quant_config.get("quant_method") == "fp8"
+        model, cut, why = None, None, None
         native_moe_fp8 = moe and checkpoint_fp8 and quantize == "fp8" and tp is None
-        if native_moe_fp8 and quant_config.get("weight_block_size"):
-            raise NotImplementedError("Qwen3.5 MoE: prequantized block FP8 is not supported; use tensor/row scales")
+        if native_moe_fp8 and quant_config.get("weight_block_size") not in (None, [128, 128]):
+            raise NotImplementedError("Qwen3.5 MoE: prequantized FP8 in blocks other than 128 x 128 is not supported")
         lean_fp8 = quantize == "fp8" and tp is None and (not moe or native_moe_fp8)
+        dense_block_fp8 = lean_fp8 and not moe and checkpoint_fp8 and quant_config.get("weight_block_size") is not None
+        if dense_block_fp8 and quant_config.get("weight_block_size") != [128, 128]:
+            raise NotImplementedError("Qwen3.5: prequantized FP8 in blocks other than 128 x 128 is not supported")
         lean_int8 = quantize == "int8" and tp is None and not moe and loader in ("none", "direct")
-        quant = None
+        row_quant = None
         if lean_int8:
-            from ...kernels import int8
-
-            quant = int8.quantize_rows
+            row_quant = int8.quantize_rows
         store = {} if lean_fp8 or lean_int8 else None
         if lean_fp8 and moe:
             lean = lambda name: name.endswith((".experts.gate_up_proj", ".experts.down_proj"))
         else:
             lean = _fp8_target if lean_fp8 or lean_int8 else None
+        if dense_block_fp8:   # the projections the checkpoint keeps in 16 bits stay in 16 bits
+            kept = _unquantized(quant_config, key_map)
+            lean = lambda name, _t=lean: _t(name) and not kept(name[: -len(".weight")])
         reread = None
         built = lean   # what build leaves on the meta device: the held tensors too, until the backbone reads them
         if held:
             built = lambda name, _q=lean: name.startswith(held) or (_q is not None and _q(name))
         if loader == "none":
-            from ..load import blank, build
-
             model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=built)
             if lean_int8:   # zeros again in 16 bits where the checkpoint would be read
                 shapes = {n: p.shape for n, p in model.named_parameters() if lean(n)}
                 reread = lambda names: [torch.zeros(shapes[n], device=device, dtype=getattr(torch, dtype))
                                         for n in names]
-            blank(model, torch.device(device), lean=lean, fp8=store, quant=quant, keep=held)
+            blank(model, torch.device(device), lean=lean, fp8=store, quant=row_quant, keep=held, blocks=dense_block_fp8)
+            if native_moe_fp8 and quant_config.get("weight_block_size"):   # the checkpoint's block scales' shapes
+                for k, (q, _) in store.items():
+                    store[k] = (q, torch.ones(q.shape[0], -(-q.shape[1] // 128), -(-q.shape[2] // 128),
+                                              device=q.device))
         elif loader == "direct":
-            from ..load import build, load_into
-
             try:
                 if tp is not None and tp[1] > 1:   # each rank reads its part only
                     model, store, cut = _read_tp(arch, cfg, model_dir, device, dtype, tp, quantize == "fp8", key_map,
@@ -299,26 +325,24 @@ class Qwen35(Backbone):
                 else:
                     model = build(arch, cfg, torch.device(device), getattr(torch, dtype), lean=built)
                     load_into(model, model_dir, device, key_map=key_map, skip=skip, lean=lean, fp8=store,
-                              merge=merge_lora, quant=quant)
+                              merge=merge_lora, quant=row_quant)
                     if lean_int8:
                         from ..load import Reader
 
                         reread = Reader(model_dir, device, getattr(torch, dtype), key_map, merge_lora)
             except (ValueError, FileNotFoundError) as exc:
-                if native_moe_fp8:
-                    raise RuntimeError(f"FP8 MoE direct load failed: {exc}") from exc
+                if checkpoint_fp8:   # transformers would read the float8 weights into modules the forward cannot run
+                    raise RuntimeError(f"float8 checkpoint: direct load failed: {exc}") from exc
                 if weights_prefix:   # transformers would not find the decoder under its prefix
                     raise
-                import logging
 
                 logging.getLogger("flide.load").warning("direct load failed (%s); using transformers", exc)
-                model, store, cut, reread = None, ({} if lean_fp8 else None), None, None
+                model, store, cut, reread, why = None, ({} if lean_fp8 else None), None, None, exc
                 torch.cuda.empty_cache()
         if model is None:
             store = None   # transformers loads 16 bits; the forward quantizes them after
-            model = arch.from_pretrained(model_dir, config=cfg, dtype=getattr(torch, dtype),
-                                         device_map={"": str(device)}, low_cpu_mem_usage=True, local_files_only=True,
-                                         use_kernels=False)
+            model = read_whole(arch, model_dir, why, config=cfg, dtype=getattr(torch, dtype),
+                               device_map={"": str(device)}, low_cpu_mem_usage=True)
             model.eval()
         names = {id(m): n for n, m in model.named_modules()}
         if headless:
@@ -341,12 +365,14 @@ class Qwen35(Backbone):
 
     def __init__(self, causal_lm, cuda_graphs: bool = False, quantize: str | None = None, fp8_store=None,
                  tp: tuple[int, int] | None = None, float32_residual: bool = False, tp_cut: list | None = None,
-                 float32_vision: bool = False, int8_reread=None):
+                 float32_vision: bool = False, int8_reread=None, share_vision: bool = False):
         """`float32_residual`: the residual stream stays in float32 between the layers; each norm rounds the input of
         the products that read it once, and the final norm's output stays in float32 (off by default). `tp_cut`: the
         parts the loader already cut the weights to (`_read_tp`). `float32_vision`: the vision tower in float32, its
         products on TF32 tensor cores in the vision graphs, its features rounded once as they enter the decoder (off by
-        default). `int8_reread`: reads the 16-bit weights of int8 projections again by name (`calibrate_int8`)."""
+        default). `int8_reread`: reads the 16-bit weights of int8 projections again by name (`calibrate_int8`).
+        `share_vision`: sequences that carry the same pixel tensor take its features from one run of the tower over
+        it alone (off by default; for a family whose sequences repeat one request's pictures)."""
         self.causal_lm = causal_lm
         inner = causal_lm.model
         self.vlm = inner if hasattr(inner, "visual") else None   # Qwen3_5Model: vision tower and M-RoPE indexing
@@ -360,6 +386,7 @@ class Qwen35(Backbone):
         p0 = next(causal_lm.parameters())
         self.device, self.dtype = p0.device, p0.dtype
         self.float32_vision = bool(float32_vision) and self.vlm is not None
+        self.share_vision = bool(share_vision)
         if self.float32_vision:
             self.vlm.visual.float()
         self.float32_residual = bool(float32_residual)
@@ -392,8 +419,6 @@ class Qwen35(Backbone):
         `_tp_cuts`). A LoRA keeps the same rows of its B where its weight keeps rows, and the same columns of its A
         where it keeps columns (the ranks' partial sums add up). `cuts`: the parts the loader cut the weights to already
         (`_read_tp`), so only the LoRA parts and the layer sizes change here."""
-        from ..load import part
-
         weights = cuts is None
         if weights:
             cuts = _tp_cuts(self.layers, self.layer_types, rank, size)
@@ -420,13 +445,26 @@ class Qwen35(Backbone):
 
     def request_graphs(self):
         """CUDA graphs for one request at a time (graphs.py), built on first use; None without CUDA graphs."""
-        if not self.cuda_graphs or self.device.type != "cuda":
+        if not self.cuda_graphs or self.device.type != "cuda" or not self._graphs_fit():
             return None
         if getattr(self, "_graphs", None) is None:
             from .graphs import RequestGraphs
 
             self._graphs = RequestGraphs(self)
         return self._graphs
+
+    def _graphs_fit(self) -> bool:
+        """Whether the request graphs run this model: their convolution L2-normalizes key heads of one 128-channel block
+        itself, where the eager path normalizes other widths after it. Said once when they do not."""
+        widths = {layer.linear_attn.head_k_dim for layer, kind in zip(self.layers, self.layer_types)
+                  if kind == "linear_attention"}
+        if widths <= {128}:
+            return True
+        if not getattr(self, "_graphs_unfit_said", False):
+            logging.getLogger("flide.graphs").warning(
+                "key heads of %s channels: CUDA graphs need 128, running without them", sorted(widths - {128}))
+            self._graphs_unfit_said = True
+        return False
 
     def output_head(self):
         head = self.causal_lm.get_output_embeddings()
@@ -450,7 +488,6 @@ class Qwen35(Backbone):
         (position P + offset): the checkpoint's own M-RoPE indexing (`get_rope_index`), vectorized (vision.py)."""
         if self.vlm is None:
             raise ValueError("this checkpoint was loaded without its vision tower")
-        from .vision import mrope_positions
 
         types = vision.get("mm_token_type_ids")
         types = types.reshape(-1).numpy() if types is not None else np.zeros(len(ids), np.int64)
@@ -497,11 +534,12 @@ class Qwen35(Backbone):
 
     @torch.inference_mode()
     def encode_vision(self, ids: torch.Tensor, h: torch.Tensor, visions: list, graphs=None,
-                      host_ids=None) -> torch.Tensor:
+                      host_ids=None, memo: dict | None = None) -> torch.Tensor:
         """Token embeddings with the vision features written into the image and video placeholders, as the
         checkpoint's own forward does; `visions` are the jobs' inputs in the order their prefixes appear.
         `graphs` (one request) runs the tower from VisionGraphs. `host_ids`, the same tokens on the host, lets the
-        placeholder count be checked there, so nothing here waits for the device."""
+        placeholder count be checked there, so nothing here waits for the device. With `share_vision`, `memo` keeps
+        the features of each object across the calls of one forward (a fresh one per call when None)."""
         early = getattr(self, "_early_vision", None)
         early = early[1] if graphs is not None and early is not None and len(visions) == 1 and visions[0] is early[0] \
             else None
@@ -513,6 +551,9 @@ class Qwen35(Backbone):
                 continue
             if early is not None and token in early:
                 feats = early[token].to(h.dtype)
+            elif self.share_vision:
+                memo = {} if memo is None else memo
+                feats = torch.cat([self._features(v, pix, grid, token, graphs, memo) for v in items]).to(h.dtype)
             elif graphs is not None:
                 pv = torch.cat([self._pixels(v, pix) for v in items])
                 feats = graphs(pv, torch.cat([v[grid] for v in items])).to(h.dtype)
@@ -527,6 +568,19 @@ class Qwen35(Backbone):
             h = h.masked_scatter(mask[:, None], feats)
         return h
 
+    def _features(self, v: dict, pix: str, grid: str, token: int, graphs, memo: dict) -> torch.Tensor:
+        """One request's pictures' or clips' tower features, run on them alone once per pixel tensor in `memo`
+        (share_vision: a family's sequences may each hold their own dict around the same pixels)."""
+        key = (token, *(id(v.get(k)) for k in (pix, pix + "_u8", "pixel_images_u8")))
+        if key not in memo:
+            pv = self._pixels(v, pix)
+            if graphs is not None:
+                memo[key] = graphs(pv, v[grid])
+            else:
+                gr = v[grid].to(self.device)
+                memo[key] = torch.cat(self.vlm.get_image_features(pv, gr, return_dict=True).pooler_output, 0)
+        return memo[key]
+
     def place_media(self, h: torch.Tensor, rows: torch.Tensor, values: list) -> torch.Tensor:
         """`h`, token embeddings, with the rows of media inside branches (formats.base.Plan.branch_media) written over
         in place: `rows` the stream rows, `values` what `embed_media` turns into them, in the same order."""
@@ -537,8 +591,6 @@ class Qwen35(Backbone):
 
     def _pixels(self, v: dict, pix: str) -> torch.Tensor:
         """A request's pixel patches on the device, as the image processor gives them (vision.pixels)."""
-        from .vision import pixels
-
         return pixels(v, pix, self.device)
 
     def stream(self, h):
@@ -594,9 +646,6 @@ class Qwen35(Backbone):
         their scales; the gate projections of Gated DeltaNet's input projection as 16-bit tail rows). `int8`: the
         copies are int8 (kernels/int8.py), unsmoothed until `calibrate_int8`, which reads them again by the names kept
         here."""
-        from ...kernels import fp8
-        from ...kernels import int8 as i8
-
         weight = i8.Int8Weight if int8 else fp8.Fp8Weight
         key_of = {}
 
@@ -606,7 +655,15 @@ class Qwen35(Backbone):
         def joined(mods, tail=None, tail_mods=None):
             if int8:
                 self._int8_names[key_of["k"]] = [names[id(m)] + ".weight" for m in mods]
-            qs, ss = zip(*(get(m) for m in mods))
+            parts = [get(m) for m in mods]
+            blocks = [isinstance(p, fp8_block.Blocks) for p in parts]
+            if any(blocks):   # a block float8 checkpoint's projections as stored (kernels/fp8_block.py)
+                if not all(blocks):
+                    raise ValueError(f"layer {key_of['k'][0]} {key_of['k'][1]}: merged projections stored partly "
+                                     "in block float8")
+                return lora.attached(fp8_block.Fp8BlockWeight.joined(parts, tail, self.dtype),
+                                     mods + (tail_mods or []))
+            qs, ss = zip(*parts)
             return lora.attached(weight(torch.cat(qs), torch.cat(ss), tail, self.dtype), mods + (tail_mods or []))
 
         for i, layer in enumerate(self.layers):
@@ -627,6 +684,11 @@ class Qwen35(Backbone):
                 parts.update({"qkv": ([m.q_proj, m.k_proj, m.v_proj],), "o": ([m.o_proj],)})
             for k, args in parts.items():
                 key_of["k"] = (i, k)
+                held = [names[id(m)] + ".weight" in store for m in args[0]]
+                if not any(held):   # read in 16 bits (projections a block float8 checkpoint keeps so)
+                    continue
+                if not all(held):
+                    raise ValueError(f"layer {i} {k}: merged projections stored partly in float8")
                 w[k] = joined(*args)
         store.clear()
         if int8:
@@ -641,8 +703,6 @@ class Qwen35(Backbone):
         input projection), the embedding, the output head and the vision tower stay in 16 bits. In a mixture of experts
         only the routed experts go to float8 (kernels/moe.py). The 16-bit copies are freed. Returns the number of
         weights converted."""
-        from .. import quant
-
         quant.check("fp8", self.device, "qwen3_5")
         n = 0
         for i, layer in enumerate(self.layers):
@@ -659,8 +719,6 @@ class Qwen35(Backbone):
         projections, Gated DeltaNet's merged input projection (its small gate projections, its last rows, stay in 16
         bits) and its output projection, attention's merged query, key and value projection and its output
         projection."""
-        from ..quant import Slot
-
         slots = []
         for i, layer in enumerate(self.layers):
             w = self._w[i]
@@ -684,8 +742,6 @@ class Qwen35(Backbone):
         """The products quantize_fp8 converts in a dense model, as int8 weights with per-row scales (kernels/int8.py),
         whose int32 sums keep their bits at any load. `input_max` {(layer, key): per-channel max |input|} smooths each
         product's input (SmoothQuant, kernels/int8.smoothing). No mixture of experts yet."""
-        from .. import quant
-
         quant.check("int8", self.device, "qwen3_5")
         if any("experts" in w for w in self._w):
             raise ValueError("int8: no mixture of experts yet (--quantize fp8 quantizes their experts)")
@@ -713,8 +769,6 @@ class Qwen35(Backbone):
         forwards calibration requests in 16 bits. When the weights were read as int8, each product takes its 16-bit weight
         from the checkpoint for the call (one product's at a time), and is then smoothed and quantized in its place from the
         weight read once more. `run()` should forward the requests at once: every micro-batch reads every weight."""
-        from ...kernels import int8
-
         if any("experts" in w for w in self._w):
             raise ValueError("int8: no mixture of experts yet (--quantize fp8 quantizes their experts)")
         if self.int8 and self._int8_reread is None:
@@ -888,7 +942,6 @@ class Qwen35(Backbone):
         from their saved states and convolution windows, then the branches from their prefix's final states. States
         at the save points go into `b.saved`, the convolution window in its three parts (queries, keys, values), each
         [channels, 4] with the latest input last."""
-        from ...kernels import gdn
         from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
         from ...kernels.fla.utils.hardware import custom_device_ctx
 
@@ -916,7 +969,7 @@ class Qwen35(Backbone):
             if not fused:
                 q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
             o, ht = gdn.flat(q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, lay["cu"],
-                             lay["chunks"], lay["levels"], lay["h0"], resume=S0, resume_idx=lay["first"], prepared=True)
+                             lay["chunks"], lay["levels"], lay["h0"], resume=S0, resume_idx=lay["first"])
         if lay["saves"]:
             idx = lay["window"]
             rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))

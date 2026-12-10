@@ -36,16 +36,39 @@ def table(weights: list[dict], mods: list[dict]) -> list[Slot]:
             for i, (w, layer) in enumerate(zip(weights, mods)) for k, m in layer.items()]
 
 
+def float8(q: dict) -> bool:
+    """Whether a checkpoint's quantization_config stores float8 weights with their scales (quant_method fp8, or
+    compressed-tensors float-quantized at 8 bits): backbones/load.py reads them as stored."""
+    bits = {w.get("num_bits") for g in (q.get("config_groups") or {}).values() if isinstance(g, dict)
+            for w in [g.get("weights") or {}]}
+    method = str(q.get("quant_method") or "")
+    return method == "fp8" or (method == "compressed-tensors" and q.get("format") == "float-quantized" and bits <= {8})
+
+
+def configs(config):
+    """The quantization_config dicts of a model config and its text config (as many as set one)."""
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    for c in (config, text):
+        q = getattr(c, "quantization_config", None)
+        if q is not None:
+            yield q.to_dict() if hasattr(q, "to_dict") else vars(q) if hasattr(q, "__dict__") else dict(q)
+
+
+def stored_float8(config) -> dict | None:
+    """The quantization_config of a checkpoint whose weights are stored in float8 (`float8`), else None."""
+    return next((q for q in configs(config) if float8(q)), None)
+
+
 def check(mode: str | None, device, name: str) -> None:
-    """Raises when `mode` is not a quantization this part runs."""
+    """Raises when `mode` is not a quantization this part runs on `device`."""
     if mode is None:
         return
     if mode not in MODES:
         raise ValueError(f"{name}: quantize {mode!r}, expected fp8 or int8")
     if mode == "fp8" and not gpu.fp8(device):
-        raise RuntimeError(f"{name}: FP8 needs float8 products (NVIDIA Ada, Hopper or Blackwell)")
+        raise RuntimeError(f"{name}: FP8 needs float8 products (NVIDIA Ada, Hopper or Blackwell), not {device}")
     if mode == "int8" and not gpu.int8(device):
-        raise RuntimeError(f"{name}: int8 needs int8 products (NVIDIA Ampere or newer, AMD CDNA)")
+        raise RuntimeError(f"{name}: int8 needs int8 products (NVIDIA Ampere or newer, AMD CDNA), not {device}")
 
 
 def _put(slot: Slot, make) -> None:

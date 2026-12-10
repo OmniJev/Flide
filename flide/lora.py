@@ -23,6 +23,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
+
+from . import settings
 
 CONFIG = "adapter_config.json"
 WEIGHTS = "adapter_model.safetensors"
@@ -65,6 +68,8 @@ def view(model_dir: str, resolve) -> str:
     cfg = json.loads((peft / CONFIG).read_text())
     if not (peft / WEIGHTS).is_file():
         raise FileNotFoundError(f"{peft}: {CONFIG} without {WEIGHTS}")
+    if not cfg.get("base_model_name_or_path"):
+        raise ValueError(f"{peft}: {CONFIG} names no base model (base_model_name_or_path)")
     base = Path(resolve(cfg["base_model_name_or_path"])).resolve()
     key = hashlib.sha256(f"{src}\n{base}".encode()).hexdigest()[:16]
     out = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / SUB / _hub_name(src) / key
@@ -107,8 +112,6 @@ class Adapter:
     projections their LoRA; `check()` raises if a part of the adapter found no tensor or module of the checkpoint."""
 
     def __init__(self, model_dir: str, device, merge: bool = False):
-        from safetensors import safe_open
-
         d = Path(model_dir) / SUB
         cfg = json.loads((d / CONFIG).read_text())
         if cfg.get("use_dora") or cfg.get("fan_in_fan_out") or cfg.get("lora_bias"):
@@ -152,6 +155,11 @@ class Adapter:
 
     def __len__(self) -> int:
         return len(self.pairs) + len(self.full)
+
+    def changes(self, key: str) -> bool:
+        """Whether `apply` changes this checkpoint tensor: a module saved whole, a merged LoRA, an embedding's LoRA."""
+        name = canonical(key)
+        return name in self.full or (name in self.pairs and (self.merge or self.pairs[name][2]))
 
     def apply(self, key: str, t):
         name = canonical(key)
@@ -244,7 +252,6 @@ class LowRank:
         self.shape = tuple(base.shape)
 
     def __call__(self, x: torch.Tensor, prod=None) -> torch.Tensor:
-        from . import settings
         from .kernels.fp8 import mm
 
         if prod is not None or settings.batch_invariant:
@@ -253,7 +260,6 @@ class LowRank:
         return mm(x, self.base).addmm_(mm(x, self.A), self.B.T)
 
     def into(self, x: torch.Tensor, out: torch.Tensor) -> None:
-        from . import settings
         from .kernels.fp8 import mm, mm_into
 
         mm_into(x, self.base, out)
@@ -335,10 +341,16 @@ class Union:
     def __len__(self) -> int:
         return len(self.shapes)
 
+    def changes(self, key: str) -> bool:
+        return False
+
     def apply(self, key: str, t):
         return t
 
     def attach(self, model) -> None:
+        """A weight read as float8 or int8 leaves its module's 16-bit weight on the meta device: the slots go on the
+        device of the model's other parameters."""
+        real = next((p.device for p in model.parameters() if p.device.type != "meta"), None)
         for mname, mod in model.named_modules():
             name = canonical(mname + ".weight")
             if name in self.shapes and isinstance(mod, torch.nn.Linear):
@@ -346,8 +358,9 @@ class Union:
                 if (out, inp) != tuple(mod.weight.shape):
                     raise ValueError(f"LoRA {name}: {out} x {inp}, model {tuple(mod.weight.shape)}")
                 w = mod.weight
-                mod.lora = (torch.zeros(r, inp, device=w.device, dtype=w.dtype),
-                            torch.zeros(out, r, device=w.device, dtype=w.dtype))
+                dev = real if w.device.type == "meta" and real is not None else w.device
+                mod.lora = (torch.zeros(r, inp, device=dev, dtype=w.dtype),
+                            torch.zeros(out, r, device=dev, dtype=w.dtype))
                 mod.lora_views = [mod.lora]   # with each stacked copy `attached` makes of it (a backbone may fuse twice)
                 mod.register_forward_hook(_hook)
                 self.modules[name] = mod
