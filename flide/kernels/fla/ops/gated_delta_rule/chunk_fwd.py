@@ -1,13 +1,10 @@
 """Copied from flash-linear-attention 0.6.0 (fla/ops/gated_delta_rule/chunk_fwd.py), forward path only. Copyright (c) 2023-2026
 Songlin Yang, Yu Zhang, Zhiyuan Li; MIT license (THIRD_PARTY_NOTICES)."""
 
-import torch
 import triton
 import triton.language as tl
-from flide.kernels.fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
-from flide.kernels.fla.ops.utils import prepare_chunk_indices
 from flide.kernels.fla.ops.utils.op import exp2
-from flide.kernels.fla.utils import IS_INTEL, IS_TF32_SUPPORTED
+from flide.kernels.fla.utils import IS_TF32_SUPPORTED
 
 
 if IS_TF32_SUPPORTED:
@@ -318,89 +315,5 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     tl.store(p_A31, b_Ai31.to(A.dtype.element_ty), mask=m_A31)
     tl.store(p_A32, b_Ai32.to(A.dtype.element_ty), mask=m_A32)
     tl.store(p_A33, b_Ai33.to(A.dtype.element_ty), mask=m_A33)
-
-
-def chunk_gated_delta_rule_fwd_intra(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor | None = None,
-    beta: torch.Tensor | None = None,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_size: int = 64,
-    chunk_indices: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    r"""
-    GDN intra-chunk forward: fused or unfused kkt + solve_tril + recompute_w_u.
-
-    For ``chunk_size == 64``, this uses the fused kkt + solve_tril path. For
-    other supported chunk sizes, it computes the mathematically equivalent
-    representation with ``chunk_scaled_dot_kkt_fwd`` followed by ``solve_tril``.
-
-    Args:
-        k (torch.Tensor):
-            The key tensor of shape `[B, T, H, K]`.
-        v (torch.Tensor):
-            The value tensor of shape `[B, T, HV, V]`.
-        g (torch.Tensor):
-            The cumulative sum of the gate tensor of shape `[B, T, HV]`. Default: `None`.
-        beta (torch.Tensor):
-            The beta tensor of shape `[B, T, HV]`.
-        cu_seqlens (torch.LongTensor):
-            The cumulative sequence lengths. Default: `None`.
-        chunk_size (int):
-            The chunk size. Default: 64.
-        chunk_indices (torch.LongTensor):
-            Precomputed chunk indices. Default: `None`.
-
-    Returns:
-        w (torch.Tensor): shape `[B, T, HV, K]`
-        u (torch.Tensor): shape `[B, T, HV, V]`
-        A (torch.Tensor): shape `[B, T, HV, BT]`, the solved (I+A)^{-1} matrix
-    """
-    if chunk_size not in (16, 32, 64):
-        raise ValueError(f"`chunk_size` must be 16, 32, or 64, got {chunk_size}.")
-
-    B, T, H, K, HV = *k.shape, beta.shape[2]
-    BT = chunk_size
-
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-
-    # The fused kernel keeps ten [BC, BC] fp32 accumulators live across the K loop.
-    # That fits NVIDIA's register file but spills on Intel GPUs, where the unfused
-    # two-kernel path measures 2.3-3.0x faster despite the extra HBM round-trip.
-    if BT == 64 and not IS_INTEL:
-        # Step 1: fused kkt + solve_tril
-        BC = 16
-        NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-        A = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
-        chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * HV)](
-            k=k,
-            g=g,
-            beta=beta,
-            A=A,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            T=T,
-            H=H,
-            HV=HV,
-            K=K,
-            BT=BT,
-            BC=BC,
-        )
-    else:
-        raise ValueError("only the fused kkt + solve path (chunk size 64, not on Intel GPUs) is copied")
-
-    # Step 2: recompute_w_u
-    w, u = recompute_w_u_fwd(
-        k=k,
-        v=v,
-        beta=beta,
-        A=A,
-        g=g,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
-    return w, u, A
 
 # SPDX-License-Identifier: MIT
