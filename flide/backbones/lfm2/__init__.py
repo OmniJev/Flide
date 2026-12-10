@@ -10,14 +10,20 @@ pixel-unshuffled and projected, replace the image placeholder tokens; positions 
 """
 from __future__ import annotations
 
+import logging
+
 import torch
+import transformers
 
 from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
 from ..base import Backbone, stamp_eps
+from ..load import read_whole
 from .meta import _Meta
+from .. import quant
+from .fused import FusedDecoder, conv_prev
 
 
 class Lfm2(Backbone):
@@ -30,8 +36,6 @@ class Lfm2(Backbone):
         """Checkpoints with a vision tower load it (`vision` None) unless `vision` is False; then only the language
         model loads. `loader` "direct" reads the safetensors straight onto the device (flide.backbones.load), "hf"
         uses transformers' from_pretrained, "none" reads no weights (zeros)."""
-        import transformers
-
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
         if vision is None:
             vision = getattr(config, "vision_config", None) is not None
@@ -43,7 +47,7 @@ class Lfm2(Backbone):
         else:
             arch, cfg = transformers.Lfm2ForCausalLM, config.get_text_config()
             key_map = [(r"^model\.language_model\.", "model.")]
-        model = None
+        model = why = None
         if loader == "none":
             from ..load import blank, build
 
@@ -56,16 +60,13 @@ class Lfm2(Backbone):
                 model = build(arch, cfg, torch.device(device), getattr(torch, dtype))
                 load_into(model, model_dir, device, key_map=key_map, merge=merge_lora)
             except (ValueError, FileNotFoundError) as exc:
-                import logging
-
                 logging.getLogger("flide.load").warning("direct load failed (%s); using transformers", exc)
-                model = None
+                model, why = None, exc
                 torch.cuda.empty_cache()
         if model is None:
             arch = transformers.Lfm2ForCausalLM if config.model_type == "lfm2" else transformers.Lfm2VlForConditionalGeneration
-            model = arch.from_pretrained(model_dir, config=config, dtype=getattr(torch, dtype),
-                                         device_map={"": str(device)}, low_cpu_mem_usage=True, local_files_only=True,
-                                         use_kernels=False)
+            model = read_whole(arch, model_dir, why, config=config, dtype=getattr(torch, dtype),
+                               device_map={"": str(device)}, low_cpu_mem_usage=True)
         for sub in ("vision_config",):   # the tower keeps transformers' own attention
             c = getattr(model.config, sub, None)
             if c is not None:
@@ -76,8 +77,6 @@ class Lfm2(Backbone):
     def __init__(self, model, cuda_graphs: bool = False, quantize: str | None = None, tp=None, **_):
         """`quantize` "fp8": the decoder's products to float8 once read (backbones/quant.py); "int8": kept in 16 bits
         until the engine's `calibrate_int8` takes them to int8 smoothed by its calibration requests."""
-        from .. import quant
-
         if tp is not None and tp[1] > 1:
             raise NotImplementedError("lfm2: tensor parallel is not supported yet")
         self.model = model
@@ -98,8 +97,6 @@ class Lfm2(Backbone):
             self.quantize_fp8()
 
     def decoder(self):
-        from .fused import FusedDecoder
-
         if self._fused is None or self._fused.dtype != self.lm.layers[0].feed_forward.w1.weight.dtype:
             self._fused = FusedDecoder(self.lm)
         return self._fused
@@ -108,8 +105,6 @@ class Lfm2(Backbone):
         """The fused decoder's products quantization converts (backbones/quant.py): the merged gate and up projection
         and the down projection, an attention layer's merged query, key and value projection and output projection,
         a convolution layer's input and output projections."""
-        from .. import quant
-
         mods = []
         for layer in self.lm.layers:
             ff = layer.feed_forward
@@ -123,13 +118,9 @@ class Lfm2(Backbone):
         return quant.table(self.decoder().w, mods)
 
     def quantize_fp8(self) -> int:
-        from .. import quant
-
         return quant.fp8(self._slots())
 
     def calibrate_int8(self, run, alpha: float = 0.75) -> int:
-        from .. import quant
-
         return quant.calibrate_int8(self._slots(), run, alpha)
 
     def vision_positions(self, ids, vision):
@@ -169,8 +160,6 @@ class Lfm2(Backbone):
 
     @torch.inference_mode()
     def forward(self, b: PackedBatch, pad_to: int | None = None) -> dict:
-        from .fused import conv_prev
-
         if b.ctx is not None or b.resumes or b.marks:
             raise NotImplementedError("lfm2: the session cache is not supported yet")
         if any(j.blocks or j.prefix_two_way for j in b.jobs):

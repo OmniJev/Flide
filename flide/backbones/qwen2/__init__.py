@@ -4,8 +4,10 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.nn import functional as F
+from transformers import AutoConfig, Qwen2ForCausalLM, Qwen2Model
 
 from ... import lora, settings
 from ...formats.base import FINAL
@@ -14,8 +16,12 @@ from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
 from ..pack import PackedBatch
 from ..base import Backbone, norm_eps, stamp_eps
-from ..load import blank, build, load_into, share_into
+from ..load import blank, build, load_into, read_whole, share_into
 from .ops import ArenaContext, rotary
+from ...states import ArenaRows, KVArena
+from ..parallel import RowParallel
+from .. import quant
+from ..quant import Slot
 
 
 def _merge(linears):
@@ -89,10 +95,6 @@ class _Context:
 
 def _arena_context(batch):
     """Reuse the session graph's fused gather and save in packed forwards with arena-backed entries."""
-    import numpy as np
-
-    from ...states import ArenaRows
-
     resumes = [(job, start, entry.kv) for job, entry, start in batch.resumes]
     saves = [(job, max(marks), batch.saved.get(job, {}).get("kv")) for job, marks in batch.marks.items()]
     records = resumes + saves
@@ -128,20 +130,14 @@ class Qwen2(Backbone):
 
     @staticmethod
     def _config(model_dir: str):
-        from transformers import AutoConfig
-
         return AutoConfig.from_pretrained(model_dir, local_files_only=True)
 
     @staticmethod
     def _architecture(config):
-        from transformers import Qwen2ForCausalLM, Qwen2Model
-
         return Qwen2Model if "Qwen2Model" in (config.architectures or ()) else Qwen2ForCausalLM
 
     @staticmethod
     def _mlp_weights(mlp, tensor_parallel):
-        from ..parallel import RowParallel
-
         down = lora.attached(mlp.down_proj.weight, [mlp.down_proj])
         return _merge((mlp.gate_proj, mlp.up_proj)), RowParallel(down) if tensor_parallel else down
 
@@ -160,8 +156,6 @@ class Qwen2(Backbone):
         to int8 smoothed by its calibration requests. `vllm_weights`: the directory of a vLLM process's FlideConnector
         on this GPU; its weights.pt, when it serves this checkpoint in this dtype, gives the weights in place of the
         files (load.share_into), else they are read as without it."""
-        from .. import quant
-
         config = cls._config(model_dir)
         name = config.model_type
         if name not in cls.text_types:
@@ -198,7 +192,7 @@ class Qwen2(Backbone):
 
             return cls(read_shard(arch, config, model_dir, device, dtype, tp, merge_lora),
                        cuda_graphs=cuda_graphs, tensor_parallel=True)
-        model = None
+        model = why = None
         if vllm_weights is not None:
             model = cls._shared(arch, config, model_dir, device, dtype, vllm_weights, quantize, merge_lora, loader)
         if model is None and loader == "none":
@@ -210,15 +204,11 @@ class Qwen2(Backbone):
                 load_into(model, model_dir, device, cls.key_map, merge=merge_lora)
             except FileNotFoundError as exc:
                 logging.getLogger("flide.load").warning("direct load failed (%s); using transformers", exc)
-                model = None
+                model, why = None, exc
         if model is None:
             if (Path(model_dir) / lora.SUB / lora.CONFIG).is_file():
                 raise ValueError(f"{model_dir}: loading a LoRA adapter requires the direct safetensors loader")
-            model, info = arch.from_pretrained(model_dir, config=config, dtype=dtype, device_map={"": str(device)},
-                                               local_files_only=True, output_loading_info=True, use_kernels=False)
-            missing = info["missing_keys"]
-            if missing:
-                raise ValueError(f"{model_dir}: missing checkpoint weights, e.g. {sorted(missing)[:5]}")
+            model = read_whole(arch, model_dir, why, config=config, dtype=dtype, device_map={"": str(device)})
             model.eval()
         backbone = cls(model, cuda_graphs=cuda_graphs)
         if quantize == "fp8":
@@ -251,8 +241,6 @@ class Qwen2(Backbone):
         return None
 
     def __init__(self, model, cuda_graphs: bool = False, tensor_parallel: bool = False):
-        from ..parallel import RowParallel
-
         self.model = model
         self.lm = getattr(model, "model", model)
         self.device, self.dtype = model.device, model.dtype
@@ -296,8 +284,6 @@ class Qwen2(Backbone):
     def _slots(self) -> list:
         """The products quantization converts (backbones/quant.py): per layer the merged query, key and value
         projection, the output projection, and a dense MLP's merged gate and up projection and its down projection."""
-        from ..quant import Slot
-
         where = {"qkv": (0, None), "o": (2, None), "gate_up": (3, 0), "down": (3, 1)}   # (place, place in the MLP's)
 
         def getter(i, name):
@@ -334,8 +320,6 @@ class Qwen2(Backbone):
     def quantize_fp8(self) -> int:
         """The products to float8 (backbones/quant.py): every one listed by `_slots`, or in a mixture of experts its
         routed experts alone. Returns the number converted."""
-        from .. import quant
-
         moe = self._experts()
         if moe:
             for weights, mlp in moe:
@@ -350,8 +334,6 @@ class Qwen2(Backbone):
         (backbones/quant.calibrate_int8). Returns the number converted. SmoothQuant's alpha 0.5 here, where Qwen3.5's
         is 0.75: on Qwen3-1.7B (H100, 16 rows each of MultiRC, RACE and QuALITY against a float32 referee) 0.5 gave 44,
         2 and 2 clear flips against 55, 10 and 3 at 0.75, 62, 5 and 2 at 0.85, and 68, 10 and 3 unsmoothed."""
-        from .. import quant
-
         if self._experts():
             raise ValueError("int8: no mixture of experts yet (--quantize fp8 quantizes their experts)")
         return quant.calibrate_int8(self._slots(), run, alpha, rewire=self._rewire)
@@ -367,8 +349,6 @@ class Qwen2(Backbone):
         return {"full": mark}
 
     def kv_arena(self, nbytes: int):
-        from ...states import KVArena
-
         row = (self.config.num_key_value_heads, self.head_dim)
         layers = {i: ("full", row, row) for i in range(self.num_layers)}
         return KVArena(layers, nbytes, self.device, self.dtype, {"full": 1.0})
