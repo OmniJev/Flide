@@ -58,6 +58,11 @@ def test_other_inputs_reach_the_request():
     assert req.audio == ["a.wav", "b.wav"] and req.audio_roles == ["input", "reference"]
 
 
+def test_a_false_reaches_the_request_and_a_null_does_not():
+    req = _request({"state": "s", "streaming": False, "pad_final_chunk": 0, "images": None, "questions": QUESTIONS})
+    assert req.streaming is False and req.pad_final_chunk == 0 and not hasattr(req, "images")
+
+
 def test_bookkeeping_keys_stay_out():
     req = _request({"id": "a1", "label": True, "state": "s", "questions": QUESTIONS})
     assert not hasattr(req, "id") and not hasattr(req, "label") and not hasattr(req, "images")

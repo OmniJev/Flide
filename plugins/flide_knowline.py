@@ -1,5 +1,7 @@
 """KnowLine family (PelaAI/KnowLine-26B-A4B-Gen2.5 on Gemma 4 26B-A4B, and the other KnowLine releases): the release's
-own front end, knowline_server.py with knowline_layout.py, in its default setting (chat style, temperature 1, read twice).
+own front end, knowline_server.py with knowline_layout.py, in its default setting (chat style, temperature 1, read twice
+when that front end has --read-twice on by default, as every release with knowline_layout.py does; the earlier front ends
+of KnowLine-4B-Gen1 to Gen5, 26B-A4B-Gen1 and Gen2 and 35B-A3B-Gen1 read once).
 Poindexter-Labs/Copernicus-31B ships the same front end as copernicus_server.py with copernicus_layout.py and is served
 the same way.
 
@@ -22,13 +24,18 @@ image. A request with images is read once, without the header, and its images si
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import itertools
 import json
 import math
 import re
 import string
+import struct
 from pathlib import Path
 from typing import Any
+
+import transformers
 
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
@@ -140,8 +147,6 @@ def _format_name(name: str, fmt: Any) -> str:
 
 def image_info(name: str, data: bytes) -> tuple[str, int, int]:
     """(format, width, height) from the PNG or JPEG header."""
-    import struct
-
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         if len(data) < 24 or data[12:16] != b"IHDR":
             raise ValueError(f"asset {name!r} is a PNG without an IHDR header")
@@ -186,9 +191,6 @@ def check_image(name: str, data: bytes, declared: str | None = None) -> tuple[st
 
 
 def _b64(name: str, s: str) -> bytes:
-    import base64
-    import binascii
-
     try:
         return base64.b64decode("".join(s.split()), validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -205,8 +207,6 @@ def _data_url(name: str, url: str) -> tuple[bytes, str | None]:
 
 def load_asset(name: str, spec: Any) -> tuple[str, int]:
     """One Jev asset as a data URL of its checked bytes, and its size."""
-    import base64
-
     if isinstance(spec, str):
         spec = {"url": spec}
     if not isinstance(spec, dict):
@@ -444,21 +444,32 @@ class KnowLine(Format):
     _open = staticmethod(NextToken._open)
     _vision = NextToken._vision
 
-    def __init__(self, model_dir: str, tokenizer=None, read_twice: bool = True, twice_max_tokens: int = 3000,
+    def __init__(self, model_dir: str, tokenizer=None, read_twice: bool | None = None, twice_max_tokens: int | None = None,
                  temperature: float = 1.0, header_when_long: int | None = None, temperatures: str | dict | None = None,
                  max_questions: int = MAX_QUESTIONS):
-        import transformers
-
         self.max_questions = int(max_questions)
         if self.max_questions < 1:
             raise ValueError("max_questions must be positive")
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-        self.read_twice = bool(read_twice)
-        self.twice_max_tokens = int(twice_max_tokens)
         self.temperature = float(temperature)
         serve = Path(model_dir) / "serve_knowline.sh"
         script = serve.read_text() if serve.is_file() else ""
+        server = next((Path(model_dir) / f for f in SERVERS if (Path(model_dir) / f).is_file()), None)
+        front = server.read_text() if server is not None else ""
+        if read_twice is None:   # as the release's front end starts: its --read-twice default, or what serve_knowline.sh sets
+            m = re.search(r'add_argument\(\s*"--read-twice"[^)]*?default=(True|False)', front)
+            read_twice = m is not None and m[1] == "True"
+            if re.search(r"--no-read-twice\b", script):
+                read_twice = False
+            elif re.search(r"--read-twice\b", script):
+                read_twice = True
+        if twice_max_tokens is None:
+            m = (re.search(r"--twice-max-tokens\s+(\d+)", script)
+                 or re.search(r'add_argument\(\s*"--twice-max-tokens"[^)]*?default=(\d+)', front))
+            twice_max_tokens = int(m[1]) if m else 3000
+        self.read_twice = bool(read_twice)
+        self.twice_max_tokens = int(twice_max_tokens)
         if header_when_long is None:   # as the release's serve_knowline.sh starts its front end
             m = re.search(r"--header-when-long\s+(\d+)", script)
             header_when_long = int(m[1]) if m else 0
@@ -470,8 +481,7 @@ class KnowLine(Format):
         self.temperatures = {k: float(v) for k, v in (temperatures or {}).items()}
         config = json.loads((Path(model_dir) / "config.json").read_text())
         self.vision = config.get("vision_config") is not None
-        server = next((Path(model_dir) / f for f in SERVERS if (Path(model_dir) / f).is_file()), None)
-        self.assets = server is not None and "def load_assets(" in server.read_text()
+        self.assets = "def load_assets(" in front
         self._pieces = Pieces(self.tokenizer)
         self._cut_checks = 0
         prefix, _, ending, _ = self._scaffold("x", False)

@@ -22,6 +22,10 @@ import math
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+from safetensors.torch import load_file
+
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -136,8 +140,6 @@ class D3(Format):
     backbone_options = {"float32_residual": True}
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 262144):
-        import transformers
-
         self.model_dir = model_dir
         d = Path(model_dir)
         dc = json.loads((d / "decision_config.json").read_text())
@@ -150,7 +152,8 @@ class D3(Format):
         t = dc.get("temperature_by_questions")
         self.by_questions = None if not t else (tuple(t["max_questions"]), tuple(float(x) for x in t["temperature"]))
         self.header = dc.get("prompt_layout") == "header-v1"
-        self.cap = dc.get("validated_length")
+        v, m = dc.get("validated_length"), dc.get("max_length")   # a question's cap, as the release's question_cap
+        self.cap = min(int(v), int(m)) if v and m else int(v or m) if v or m else None
         self.max_request_tokens = int(max_request_tokens)
 
     @classmethod
@@ -239,8 +242,6 @@ class D3(Format):
         return list(enc["input_ids"]), n
 
     def load_heads(self, backbone) -> dict[str, Any]:
-        from safetensors.torch import load_file
-
         from flide import settings
 
         if settings.batch_invariant:
@@ -293,7 +294,7 @@ class D3(Format):
             for (name, *_), b in zip(items, branches):
                 if len(prefix) + len(b) > self.cap:
                     raise ValueError(f"question {name!r}: its prompt has {len(prefix) + len(b)} tokens, over the "
-                                     f"{self.cap} validated")
+                                     f"checkpoint's {self.cap}")
         total = len(prefix) + sum(len(b) for b in branches)
         if total > self.max_request_tokens:
             raise ValueError(f"request is {total} tokens, limit is {self.max_request_tokens}")
@@ -301,8 +302,6 @@ class D3(Format):
         return Plan(prefix, branches, (Read(HEAD),), data, vision=vision, attention="blocks")
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
-        import torch
-
         h = torch.stack([out[0][0] for out in outputs]).float()
         logits = (h @ self.readout.T).tolist()
         t = self.temperature_for(len(plan.data))

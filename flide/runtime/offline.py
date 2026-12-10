@@ -20,12 +20,15 @@ percentile, peak GPU memory, the session cache's hits), and DIR/timing.json hold
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import gzip
 import importlib
 import json
 import multiprocessing as mp
 import os
 import pickle
+import resource
+import subprocess
 import sys
 import time
 from collections import deque
@@ -34,9 +37,10 @@ from itertools import islice
 from pathlib import Path
 
 from .. import formats
-from .env import default_device
+from .env import default_device, device_mask, visible_devices
 from .session import cache_size as _cache_size
 from ..formats.base import check_limits
+from . import kcache
 
 _worker = None
 _DROP = ("payload", "response", "raw_output", "status", "error", "started_utc", "completed_utc", "total_wall_ms",
@@ -95,15 +99,26 @@ def parse_kv(items) -> dict:
 
 
 # Request inputs the families read besides state and questions; the server passes them through as sent.
-_INPUTS = ("media", "images", "videos", "video", "assets", "audio", "audio_roles")
+_INPUTS = ("media", "images", "videos", "video", "assets", "audio", "audio_roles", "streaming", "pad_final_chunk")
+
+
+def _response(name: str, resp) -> dict:
+    """A row's answers, and a streamed request's steps (`stream`) as the server gives them."""
+    out = {"model": name, "answers": resp.model_dump()["answers"]}
+    stream = getattr(resp, "stream", None)
+    if stream is not None:
+        out["stream"] = stream.model_dump() if hasattr(stream, "model_dump") else stream
+    return out
 
 
 def _request(row):
     from ..formats.schema import SystemOneRequest
 
+    if row.get("stream_id") is not None:
+        raise ValueError("stream_id: live streams, a part at a time, run on `flide serve`; a row here is a whole request")
     req = {"model": "flide", "state": row.get("state"), "questions": row["questions"]}
-    for key in _INPUTS:
-        if row.get(key):
+    for key in _INPUTS:   # as `serve` reads the request: a false or 0 is given, a null or an empty list is not
+        if row.get(key) is not None and row[key] != [] and row[key] != {}:
             req[key] = row[key]
     return SystemOneRequest.model_validate(req)
 
@@ -232,7 +247,7 @@ def _result(row, st, err, plan, output, engine, args, plan_args, ms):
     if st == "ok":
         try:
             resp, _ = engine.format.finish(_request(row), plan, output, **plan_args)
-            result.update(status="ok", response={"model": args.name, "answers": resp.model_dump()["answers"]})
+            result.update(status="ok", response=_response(args.name, resp))
         except Exception as exc:
             result.update(status="error", error=f"{type(exc).__name__}: {exc}")
     else:
@@ -271,11 +286,7 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
     --max-pending rows ahead (two blocks by default), the GPU takes the rows block by block as soon as a block is
     planned, a writer thread finishes and writes each block in row order while the next one is on the GPU. `rows` is
     read as it goes; `total` is how many it holds."""
-    import concurrent.futures as cf
-
     from .engine import Engine
-    from .kcache import tune
-
     t_wall = time.perf_counter()
     ahead = args.max_pending or 2 * args.stream_block
     it, pool = plan_iter(rows, name, model_dir, args.workers, format_args, plan_args, ahead=ahead)
@@ -288,7 +299,7 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
     t_load = time.perf_counter() - t0
     # the kernels of the packed path, and the autotuner picks the kernel bundle holds, before the blocks are timed:
     # the first block would otherwise pay for them and report a tokens/s that is not a steady state
-    tune()
+    kcache.tune()
     t_warm = time.perf_counter()
     engine.warmup()
     log(f"model loaded in {t_load:.1f}s (planning meanwhile), packed path warmed in {time.perf_counter() - t_warm:.1f}s")
@@ -359,8 +370,6 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
 def row_report(row_ms: list, device) -> dict:
     """A planned row's share of the forward (its tokens' share of its block's forward time) at the median and the 99th
     percentile, the peak GPU memory the run allocated, and this process's peak resident memory on the host."""
-    import resource
-
     import torch
 
     ms = sorted(row_ms)
@@ -466,7 +475,7 @@ def run(args) -> None:
             if st == "ok":
                 try:
                     resp, _ = engine.format.finish(_request(row), plans[i], outputs[i], **plan_args)
-                    result.update(status="ok", response={"model": args.name, "answers": resp.model_dump()["answers"]})
+                    result.update(status="ok", response=_response(args.name, resp))
                 except Exception as exc:
                     result.update(status="error", error=f"{type(exc).__name__}: {exc}")
             else:
@@ -593,13 +602,12 @@ def _child_argv(argv: list, k: int, n: int, out: Path, workers: int) -> list:
 def run_shards(args, out: Path, log) -> None:
     """--gpus N: one process a GPU over rows k, k + N, ... (each under DIR/shard_<k>, resumable on its own), then
     their results merged in input order into DIR/results.jsonl."""
-    import subprocess
-
     import torch
 
     n = args.gpus
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    devices = [d for d in visible.split(",") if d.strip()] if visible else [str(i) for i in range(torch.cuda.device_count())]
+    if not str(args.device or "cuda").startswith("cuda"):
+        raise SystemExit(f"--gpus runs one process a CUDA or ROCm GPU; on {args.device} run one `flide run` a device")
+    devices = visible_devices() or [str(i) for i in range(torch.cuda.device_count())]
     if len(devices) < n:
         raise SystemExit(f"--gpus {n}: {len(devices)} GPU(s) visible")
     check_run(args, out)
@@ -610,7 +618,7 @@ def run_shards(args, out: Path, log) -> None:
     procs = []
     for k in range(n):
         cmd = [sys.executable, "-m", __name__] + _child_argv(argv, k, n, out, workers)
-        procs.append(subprocess.Popen(cmd, env={**os.environ, "CUDA_VISIBLE_DEVICES": devices[k]}))
+        procs.append(subprocess.Popen(cmd, env={**os.environ, **device_mask(devices[k])}))
     log(f"{rows} rows on {n} GPUs ({', '.join(devices[:n])}), {workers} planning worker(s) each")
     failed = [k for k, p in enumerate(procs) if p.wait() != 0]
     if failed:
@@ -665,7 +673,8 @@ def add_parser(sub) -> None:
     p.add_argument("--workers", type=int, default=None,
                    help="processes that render and tokenize (default: usable CPUs less two, within free memory)")
     p.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16; float16 on a Mac with --quantize int8")
-    p.add_argument("--device", default=default_device(), help="cuda:N, or mlx on a Mac (the default there)")
+    p.add_argument("--device", default=default_device(), help="cuda:N, or mlx on a Mac (the default there), or NAME:N, the "
+                   "device of a platform a package registers as NAME")
     p.add_argument("--batch-invariant", action="store_true",
                    help="batch-invariant products: every request gets the same bits whatever it is batched with")
     p.add_argument("--quantize", default=None, choices=["fp8", "int8"],

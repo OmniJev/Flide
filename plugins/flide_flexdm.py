@@ -12,6 +12,11 @@ input again before answering:". A question whose top probability is then below 0
 in reverse order, written the same way, and the two distributions are averaged. Everything through the state is the
 same for every question, so the questions fork from it, and the reversed round forks from it again. Text only; choice
 (2 to 255 options) and noul questions; prompts of up to 131,071 tokens.
+
+A checkpoint whose decider_config.json names the reader "flexdm" (apertixai/cerno-31b-v1, Gemma 4 31B with float8
+weights, served by its release's evals/decision_index/engine_fdm.py, an adaptation of the same reader) takes the reader's
+settings from there: read twice, its token cap, the reverse threshold, the temperatures and the yes bias, and prompts of
+up to the served context (vllm.max_model_len) less one.
 """
 from __future__ import annotations
 
@@ -24,6 +29,10 @@ import re
 import string
 from pathlib import Path
 from typing import Any
+
+import torch
+import transformers
+from safetensors import safe_open
 
 from flide import lora
 from flide.api.answers import make_choice, make_noul
@@ -42,6 +51,7 @@ QUESTIONS_HEAD = "Questions that will be asked about the context:\n"
 SENTINEL = "@@FLEXDM_USER_CONTENT@@"
 THINKING_BLOCKS = (("<think>\n", "</think>\n\n"), ("<think>", "</think>\n\n"), ("<|channel>thought\n", "<channel|>"))
 T_CHOICE, T_CHOICE_SLOPE, T_NOUL, NOUL_BIAS = 10.9757, -1.7016, 10.732, 0.0
+READER = "flexdm"
 READ = Read("labels")
 log = logging.getLogger(__name__)
 
@@ -82,6 +92,20 @@ def render_question(q) -> tuple[str, list[str], list[str]]:
     raise ValueError(f"question type {q.type}: the flexdm family reads choice and noul")
 
 
+def _decider(model_dir: str) -> dict | None:
+    """The checkpoint's decider_config.json when it names this reader, else None."""
+    p = Path(model_dir) / "decider_config.json"
+    try:
+        dc = json.loads(p.read_text()) if p.is_file() else None
+    except ValueError:
+        return None
+    return dc if isinstance(dc, dict) and dc.get("reader") == READER else None
+
+
+def _flag(v: Any) -> bool:
+    return v.strip().lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
+
+
 def _softmax(x: list[float]) -> list[float]:
     m = max(x)
     w = [math.exp(v - m) for v in x]
@@ -101,16 +125,25 @@ def _common(seqs: list[list[int]]) -> int:
 
 @register("flexdm")
 class FlexDM(Format):
-    backbones = ("gemma4",)
+    backbones = ("gemma4", "gemma4_text")   # gemma4_text: Cerno 31B v1, its text decoder alone
 
     def __init__(self, model_dir: str, tokenizer=None, read_twice: bool = True, twice_max_tokens: int = 3000,
                  reverse_below: float = 0.6, max_tokens: int = 131071):
-        import transformers
-
         self.model_dir = model_dir
         self.tokenizer = tok = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self.read_twice, self.twice_max_tokens = bool(read_twice), int(twice_max_tokens)
         self.reverse_below, self.limit = float(reverse_below), int(max_tokens)
+        self.temps = (T_CHOICE, T_CHOICE_SLOPE, T_NOUL, NOUL_BIAS)
+        dc = _decider(model_dir)
+        if dc is not None:
+            if dc.get("layout") != "header" or dc.get("attention", "causal") != "causal":
+                raise ValueError(f"{model_dir}: decider_config.json asks for layout {dc.get('layout')!r}, attention "
+                                 f"{dc.get('attention')!r}; this family reads the header layout, causal")
+            self.read_twice, self.twice_max_tokens = _flag(dc["read_twice"]), int(dc["twice_max_tokens"])
+            self.reverse_below = float(dc["reverse_below"])
+            self.temps = tuple(float(dc[k]) for k in ("temperature_choice", "temperature_choice_log_slope",
+                                                      "temperature_noul", "noul_bias"))
+            self.limit = int(dc["vllm"]["max_model_len"]) - 1
         if not getattr(tok, "chat_template", None):
             raise ValueError(f"{model_dir}: the tokenizer has no chat template")
         kw = {"enable_thinking": False} if "enable_thinking" in tok.chat_template else {}
@@ -136,7 +169,7 @@ class FlexDM(Format):
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
         path = str(Path(model_dir).resolve()).lower()
-        return any(f"models--{r.lower().replace('/', '--')}" in path for r in REPOS)
+        return any(f"models--{r.lower().replace('/', '--')}" in path for r in REPOS) or _decider(model_dir) is not None
 
     @classmethod
     def run_dir(cls, model_dir: str) -> str:
@@ -168,7 +201,6 @@ class FlexDM(Format):
             if link.is_symlink() or link.exists():
                 link.unlink()
             if name == lora.WEIGHTS:
-                from safetensors import safe_open
                 from safetensors.torch import save_file
 
                 with safe_open(str(peft / name), framework="pt") as h:
@@ -188,8 +220,6 @@ class FlexDM(Format):
         text = cfg.get("text_config") or cfg
         if not text.get("attention_k_eq_v"):
             return set()
-        import torch
-        from safetensors import safe_open
 
         full = {i for i, t in enumerate(text.get("layer_types") or []) if t == "full_attention"}
         copies = set()
@@ -262,10 +292,11 @@ class FlexDM(Format):
 
     def _probs(self, logits, kind: str, reverse: bool = False) -> list[float]:
         n = len(logits)
+        t_choice, slope, t_noul, noul_bias = self.temps
         if kind == "noul":
-            t, bias = T_NOUL, NOUL_BIAS
+            t, bias = t_noul, noul_bias
         else:
-            t, bias = max(T_CHOICE + T_CHOICE_SLOPE * math.log(n), 0.05), 0.0
+            t, bias = max(t_choice + slope * math.log(n), 0.05), 0.0
         x = [float(s) / t for s in logits]
         if bias:
             x[0 if reverse else 1] += bias
@@ -305,4 +336,4 @@ class FlexDM(Format):
                                                                           "branches": len(plan.suffixes),
                                                                           "reversed": reversed_}
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

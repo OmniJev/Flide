@@ -1,6 +1,7 @@
 """Wald family (org2ai/Wald-26B-A4B on Gemma 4 26B-A4B): the release's own reader, reference/eval/systemone_vllm.py in
 the setting serving.json and run.sh give it (--template chat --prompt-format plain --wide knockout, effort none, no
-temperature table, --noul-decisive-floor 0.81), reading the letters as its vLLM server scores them.
+temperature table, --noul-decisive-floor read from serving.json as run.sh reads it, 0.81 in Wald-26B-A4B), reading the
+letters as its vLLM server scores them.
 
 The request is flattened as its kev/api.py renders it: a string, number or boolean as it is, an object as "key: value"
 lines (nested values indented below their key), an array as "- item" lines; a choice option is its name, or "name:
@@ -25,6 +26,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import transformers
+
 from flide.api.answers import _round, make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
@@ -38,7 +41,6 @@ SYSTEM = ("You are a calibration engine inside a decision system. You are given 
           "punctuation, no explanation.")
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 MAX_OPTIONS = 255
-NOUL_FLOOR = 0.81
 SPECIAL = re.compile(r"<\|([A-Za-z0-9_]+)\|>")
 POSITIONAL = re.compile(r"[a-z]|o[0-9]+")
 READ = Read("letters")
@@ -110,13 +112,16 @@ class Wald(Format):
         except ValueError:
             return False
 
-    def __init__(self, model_dir: str, tokenizer=None, max_model_len: int = 131072, noul_floor: float = NOUL_FLOOR):
-        import transformers
-
+    def __init__(self, model_dir: str, tokenizer=None, max_model_len: int = 131072, noul_floor: float | None = None):
         self.model_dir = model_dir
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self.max_len = int(max_model_len)
+        if noul_floor is None:   # run.sh reads it from serving.json, a null as 0
+            p = Path(model_dir) / "serving.json"
+            noul_floor = (json.loads(p.read_text()) if p.is_file() else {}).get("noul_decisive_floor") or 0
         self.floor = float(noul_floor)
+        if not (self.floor == 0 or 0.5 < self.floor < 1):   # as the reader refuses it
+            raise ValueError(f"noul_decisive_floor {self.floor}: 0 (off) or between 0.5 and 1")
         self.forms = self._letter_forms()
         self.row_ids = sorted({t for f in self.forms for t in f})
         index = {t: i for i, t in enumerate(self.row_ids)}

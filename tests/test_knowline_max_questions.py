@@ -1,4 +1,5 @@
-"""KnowLine question limits and default prompts, using an entirely local tokenizer."""
+"""KnowLine question limits, default prompts and read twice as the release's front end sets it, using an entirely local
+tokenizer."""
 import json
 import string
 import sys
@@ -86,6 +87,42 @@ class QuestionLimits(unittest.TestCase):
         self.assertEqual(left, right)
         outputs = [[[[2.0, 0.0]]] for _ in range(3)]
         self.assertEqual(default.finish(req, left, outputs), explicit.finish(req, right, outputs))
+
+
+class ReadTwiceAsTheRelease(unittest.TestCase):
+    """Read twice follows the checkpoint's own front end: its --read-twice default, or what serve_knowline.sh passes."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.dir = Path(self.directory.name)
+        (self.dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+        self.tokenizer = tokenizer()
+
+    def family(self, server, script=None):
+        (self.dir / "knowline_server.py").write_text(server)
+        if script is not None:
+            (self.dir / "serve_knowline.sh").write_text(script)
+        return KnowLine(str(self.dir), tokenizer=self.tokenizer)
+
+    def test_front_end_without_read_twice_reads_once(self):
+        family = self.family("p.add_argument(\"--temperature\", type=float, default=1.0)\n")
+        self.assertFalse(family.read_twice)
+        self.assertFalse(family.plan(request(2)).data["twice"])
+
+    def test_front_end_default_on_reads_twice(self):
+        server = ('p.add_argument("--read-twice", action=argparse.BooleanOptionalAction, default=True,\n'
+                  '               help="write the input twice")\n'
+                  'p.add_argument("--twice-max-tokens", type=int, default=2500)\n')
+        family = self.family(server)
+        self.assertTrue(family.read_twice)
+        self.assertEqual(family.twice_max_tokens, 2500)
+        self.assertTrue(family.plan(request(2)).data["twice"])
+
+    def test_serve_script_overrides_the_default(self):
+        server = 'p.add_argument("--read-twice", action=argparse.BooleanOptionalAction, default=True)\n'
+        self.assertFalse(self.family(server, 'python knowline_server.py --no-read-twice --port 8080\n').read_twice)
+        self.assertEqual(self.family(server, 'python knowline_server.py --twice-max-tokens 100\n').twice_max_tokens, 100)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,8 @@ the model is asked and read:
                reads it as state_text), "max_tokens", "min_tokens", "keep" ("head" or "tail", or one per state shape
                {"list": ..., "default": ...}) and "marks" (the text before and after the kept tokens, per side); while
                the longest prompt is over max_prompt_tokens the budget shrinks by the excess plus "slack", "tries" times
-A value "@file#a.b" is key a.b of that JSON file of the checkpoint. A checkpoint the match does not find (a copy in
+A value "@file#a.b" is key a.b of that JSON file of the checkpoint, and "@file#a.b|v" is v (JSON) when the file
+or the key is missing. A checkpoint the match does not find (a copy in
 a directory of another name) is served with --format template --format-arg spec=<a file, or a shipped name>.
 
 Template variables: state, state_text, question (key, type, instructions, criteria, given: the fields the request
@@ -64,6 +65,12 @@ import string
 import uuid
 from pathlib import Path
 from typing import Any
+
+import jinja2
+import jinja2.meta
+import jinja2.sandbox
+import transformers
+from safetensors.torch import load_file
 
 from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
@@ -118,11 +125,17 @@ def _given(model) -> dict:
 def _value(v: Any, model_dir: str) -> Any:
     """A configuration value, with "@file#a.b" read from the checkpoint's own JSON files."""
     if isinstance(v, str) and v.startswith("@"):
-        name, _, key = v[1:].partition("#")
-        data = json.loads((Path(model_dir) / name).read_text())
+        ref, bar, default = v[1:].partition("|")
+        name, _, key = ref.partition("#")
+        f = Path(model_dir) / name
+        if bar and not f.is_file():
+            return json.loads(default)
+        data = json.loads(f.read_text())
         for k in key.split(".") if key else []:
+            if bar and (not isinstance(data, dict) or k not in data):
+                return json.loads(default)
             data = data[k]
-        return data
+        return json.loads(default) if bar and data is None else data   # a key set to null is one left unset
     if isinstance(v, dict):
         return {k: _value(x, model_dir) for k, x in v.items()}
     if isinstance(v, list):
@@ -155,18 +168,14 @@ def known(model_dir: str, decision_config: dict | None) -> dict | None:
 
 @register("template", format_ids=(FORMAT_ID,))
 class Template(Format):
-    backbones = ("qwen2", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_text", "gemma4", "gemma4_text", "gemma4_unified")
+    backbones = ("qwen2", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_text", "qwen4", "qwen4_text", "qwen4_moe",
+                 "qwen4_moe_text", "gemma4", "gemma4_text", "gemma4_unified")
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
         return known(model_dir, decision_config) is not None
 
     def __init__(self, model_dir: str, tokenizer=None, spec: dict | str | None = None):
-        import jinja2
-        import jinja2.meta
-        import jinja2.sandbox
-        import transformers
-
         self.model_dir = model_dir
         if isinstance(spec, str):   # a file, or the name of a configuration that ships with Flide
             spec = json.loads((Path(spec) if Path(spec).is_file() else KNOWN / f"{spec}.json").read_text())
@@ -411,7 +420,6 @@ class Template(Format):
             weight, bias = backbone.output_head()
             cap = getattr(backbone, "logit_softcap", None) if self.softcap else None
             return {"labels": TokenRows(weight, self.row_ids, bias, softcap=cap)}
-        from safetensors.torch import load_file
 
         rows = load_file(str(Path(self.model_dir) / self.head))[self.spec.get("head_key", "weight")]
         if rows.shape[0] != len(self.row_ids):

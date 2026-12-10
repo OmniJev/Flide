@@ -23,11 +23,14 @@ import base64
 import hashlib
 import io
 import json
+import multiprocessing as mp
 import os
 import tarfile
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from flide.api.schema import SystemOneRequest
 from flide.formats import register
@@ -69,8 +72,6 @@ def fit(w: int, h: int, max_pixels: int) -> tuple[int, int]:
 
 def capped(raw: bytes, max_pixels: int = MAX_PIXELS) -> bytes:
     """An image's bytes as the release hands them on: as they are, or downscaled to max_pixels and saved again."""
-    from PIL import Image
-
     with Image.open(io.BytesIO(raw)) as im:
         size = fit(im.width, im.height, max_pixels)
         if size == im.size:
@@ -107,7 +108,6 @@ def _ocr_worker(conn, root: str, device: str) -> None:
     try:
         import numpy as np
         from paddleocr import PaddleOCR
-        from PIL import Image
 
         ocr = PaddleOCR(text_detection_model_name=DET, text_detection_model_dir=str(Path(root) / DIRS[DET]),
                         text_recognition_model_name=REC, text_recognition_model_dir=str(Path(root) / DIRS[REC]),
@@ -145,6 +145,10 @@ class JDI(Template):
 
     def __init__(self, model_dir: str, tokenizer=None, ocr_device: str = "gpu:0", ocr_root: str | None = None):
         super().__init__(model_dir, tokenizer=tokenizer, spec=json.loads(SPEC.read_text()))
+        dc = Path(model_dir) / "decision_config.json"
+        cap = json.loads(dc.read_text()).get("max_length") if dc.is_file() else None
+        if cap:   # the release refuses a question whose sequence is longer
+            self.max_prompt_tokens = min(self.max_prompt_tokens, int(cap))
         self.ocr_device, self.ocr_root = ocr_device, ocr_root
         self._ocr = None
         d = Path(model_dir)
@@ -190,8 +194,6 @@ class JDI(Template):
 
     def _texts(self, images: list[bytes]) -> list[str]:
         if self._ocr is None:
-            import multiprocessing as mp
-
             try:
                 import paddleocr  # noqa: F401
             except ImportError:
@@ -227,4 +229,4 @@ class JDI(Template):
         b64 = [base64.b64encode(x).decode() for x in raw]
         return super().plan(request.model_copy(update={"state": state, "images": b64}), **kw)
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

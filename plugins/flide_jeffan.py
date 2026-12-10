@@ -7,14 +7,18 @@ distribution at the reply's first position over the codes of the options shown. 
 tokenized pieces as the release's renderer (inference/dm_decision_engine/render.py) joins them, so the tokens match
 it exactly; the state comes first, so every question of a request forks from it.
 
-A question whose top probability is below `reread_below` (0.9, the release's setting) is read again with its input
-shown twice, the second copy after "The same input again:", and that read replaces the first. The second round forks
-from the same state. A question whose read-twice prompt would pass `max_len` keeps its first read.
+A question whose top probability is below `reread_below` is read again with its input shown twice, the second copy
+after "The same input again:", and that read replaces the first. The second round forks from the same state. A question
+whose read-twice prompt would pass `max_len` keeps its first read. `reread_below` is each release's default: 0.9 for
+Jeffan-31b-1710's engine, 0 (one read) for the later releases (Jeffan-26B-A4B-2511's engine, Jeffan-35B-A3B-0512's vLLM
+plugin). Jeffan-35B-A3B-0512 ships only that plugin, served at 98,312 tokens, and it takes at most 64 questions a
+request and 2 to 10 levels a score.
 
 Attention "noncausal" with one read (Jeffan-4B-2010, its release's jeffan_engine): the full-attention layers read each
 prompt whole in both directions and the recurrent layers stay causal, so every question is a sequence of its own (the
-plan's attention "blocks", nothing shared), read once; `max_len` is 65,536 tokens there. Only these checkpoints are
-claimed by detection; `--format jeffan` reads the causal ones.
+plan's attention "blocks", nothing shared), read once; `max_len` is 65,536 tokens there. Detection claims both kinds.
+A dm_config.json `loop` (Jeffan-27B-1211: two blocks of middle layers) is read with one pass, which runs each layer
+once; more passes are refused.
 """
 from __future__ import annotations
 
@@ -23,6 +27,8 @@ import math
 import string
 from pathlib import Path
 from typing import Any
+
+import transformers
 
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
@@ -39,6 +45,10 @@ NOUL = (("false", "No / false"), ("true", "Yes / true"))
 SENTINEL = "⁣DMSTATE⁣"
 MAX_CODES = 255
 READ = Read("codes")
+RELEASES = {   # dm_config name: the release's settings that differ from the family's
+    "Jeffan-31b-1710": {"reread_below": 0.9},
+    "Jeffan-35B-A3B-0512": {"max_len": 98312, "max_questions": 64, "score_levels": (2, 10)},
+}
 
 
 def _json(x: Any) -> str:
@@ -89,9 +99,7 @@ def _common(seqs: list[list[int]]) -> int:
 class Jeffan(Format):
     backbones = ()
 
-    def __init__(self, model_dir: str, tokenizer=None, max_len: int | None = None, reread_below: float = 0.9):
-        import transformers
-
+    def __init__(self, model_dir: str, tokenizer=None, max_len: int | None = None, reread_below: float | None = None):
         self.model_dir = model_dir
         self.config = json.loads((Path(model_dir) / "dm_config.json").read_text())
         for key, want in (("readout", "code"), ("layout", "state_first")):
@@ -101,10 +109,26 @@ class Jeffan(Format):
         if not _reads_as(self.config):
             raise ValueError(f"{model_dir}: dm_config.json has attention={self.config.get('attention')!r} with "
                              f"reads={self.config.get('reads')!r}; this family reads causal, or noncausal once")
+        passes = int((self.config.get("loop") or {}).get("passes", 1))
+        if passes != 1:   # the release loops its middle layers this many times (jeffan_engine); this family runs each once
+            raise ValueError(f"{model_dir}: dm_config.json loops layers {passes} times a pass; this family runs each "
+                             "layer once")
         self.attention = "blocks" if self.config.get("attention") == "noncausal" else "causal"
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-        self.max_len = int(max_len if max_len is not None else 65536 if self.attention == "blocks" else 98304)
-        self.reread_below = 0.0 if self.attention == "blocks" else float(reread_below)
+        chat = self.config.get("chat")   # the release's render.resolve_chat: dm_config's, else Inkling's by its tokens
+        dialect = chat.get("dialect", "default") if isinstance(chat, dict) else \
+            "inkling" if "<|message_model|>" in self.tokenizer.get_vocab() else "default"
+        if dialect != "default":
+            raise ValueError(f"{model_dir}: its prompts are written in the {dialect!r} chat dialect; this family "
+                             "writes the chat template's own prompt")
+        release = RELEASES.get(self.config.get("name"), {})
+        self.max_len = int(max_len if max_len is not None else
+                           release.get("max_len", 65536 if self.attention == "blocks" else 98304))
+        self.reread_below = 0.0 if self.attention == "blocks" else float(
+            reread_below if reread_below is not None else release.get("reread_below", 0.0))
+        self.max_questions = release.get("max_questions")
+        self.score_levels = release.get("score_levels", (1, MAX_CODES))
+        self.max_score_levels = self.score_levels[1]   # the engine's check_limits reads the same bound
         self.codes, self.code_ids = self._answer_codes()
         self.code_lines = [self._enc("\n" + c + ":") for c in self.codes]
         pre, post = self._chat([{"role": "system", "content": SYSTEM_PROMPT},
@@ -123,8 +147,7 @@ class Jeffan(Format):
             dm = json.loads(path.read_text())
         except ValueError:
             return False
-        return (dm.get("readout") == "code" and dm.get("layout", "state_first") == "state_first"
-                and dm.get("attention") == "noncausal" and dm.get("reads") == 1)
+        return dm.get("readout") == "code" and dm.get("layout", "state_first") == "state_first" and _reads_as(dm)
 
     def _enc(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -161,6 +184,8 @@ class Jeffan(Format):
             raise ValueError("images: the jeffan family reads text only")
         state = "(empty)" if request.state in (None, "") else (request.state if isinstance(request.state, str)
                                                               else _json(request.state))
+        if self.max_questions is not None and len(request.questions) > self.max_questions:
+            raise ValueError(f"{len(request.questions)} questions, limit is {self.max_questions}")
         state_ids = self._enc(state)
         questions = []
         for qid, q in request.questions.items():
@@ -168,6 +193,9 @@ class Jeffan(Format):
             n = len(options)
             if not 1 <= n <= len(self.codes):
                 raise ValueError(f"{n} options, limit is {len(self.codes)}")
+            lo, hi = self.score_levels
+            if q.type == "score" and not lo <= n <= hi:
+                raise ValueError(f"score question has {n} levels, this model reads {lo} to {hi}")
             text = _text(q.instructions) or "Choose the best matching option."
             if q.type == "score":
                 text += "\n" + SCORE_HINT

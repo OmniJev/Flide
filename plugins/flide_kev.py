@@ -28,16 +28,20 @@ the release refuses it true on a hybrid backbone, and so does Flide.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from pathlib import Path
 from typing import Any
 
+import torch
+import transformers
+
 from flide.api.answers import _round, make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
-from flide.formats.next_token import TokenRows
+from flide.formats.next_token import NextToken, TokenRows
 
 HEAD = "head.pt"
 READ = "pointer"
@@ -51,7 +55,6 @@ def _meta(model_dir: str) -> dict | None:
     path = Path(model_dir) / HEAD
     if not path.is_file():
         return None
-    import torch
 
     try:
         meta = torch.load(str(path), map_location="cpu", weights_only=True)
@@ -67,10 +70,6 @@ def _meta(model_dir: str) -> dict | None:
 def _saved_tokenizer(model_dir: str):
     """The checkpoint's own tokenizer, of the class its tokenizer_config.json names, as it loads from its own directory
     (the directory an adapter runs from also holds its base's config.json, which would choose the base's class)."""
-    import json
-
-    import transformers
-
     cfg = json.loads((Path(model_dir) / "tokenizer_config.json").read_text())
     cls = getattr(transformers, cfg.get("tokenizer_class") or "", None) or transformers.AutoTokenizer
     return cls.from_pretrained(model_dir, local_files_only=True)
@@ -120,8 +119,6 @@ class Kev(Format):
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None):
         """Reads head.pt and the tokenizer the release reads; `temperature` overrides the checkpoint's."""
-        import transformers
-
         self.model_dir = model_dir
         self.meta = _meta(model_dir)
         if self.meta is None:
@@ -152,9 +149,10 @@ class Kev(Format):
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        """A head.pt with none of the keys that JevAny, Drex and other pointer families add."""
+        """A head.pt that names its base checkpoint, as Kev's training writes it (Sieve's pointer heads, whose release
+        modifies Kev's layout, do not), with none of the keys that JevAny, Drex and other pointer families add."""
         meta = _meta(model_dir)
-        return (meta is not None and "decision_mode" not in meta and "head_type" not in meta
+        return (meta is not None and bool(meta.get("base")) and "decision_mode" not in meta and "head_type" not in meta
                 and "state_bidir" not in meta)
 
     @staticmethod
@@ -164,8 +162,6 @@ class Kev(Format):
 
     def load_heads(self, backbone) -> dict[str, Any]:
         """The pointer head's q and k projections as one matrix, so a read row holds q then k."""
-        import torch
-
         h = self.meta["head"]
         w = torch.cat([h["q.weight"], h["k.weight"]]).to(backbone.device)
         b = torch.cat([h["q.bias"], h["k.bias"]]).to(backbone.device)
@@ -216,8 +212,6 @@ class Kev(Format):
 
     def logits(self, rows):
         """Option logits of one question from its head rows: the query's, then each option's."""
-        import torch
-
         x = torch.tensor(rows, dtype=torch.float32)
         q, k = x[0, : self.dim], x[1:, self.dim:]
         z = (k @ q) * self.scale
@@ -228,8 +222,6 @@ class Kev(Format):
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
         """Each question's softmax over its option logits, as a noul, choice or score answer."""
-        import torch
-
         answers = {}
         for (name, kind, n), branch in zip(plan.data, outputs):
             probs = torch.softmax(self.logits(branch[0]), -1).tolist()
@@ -264,7 +256,6 @@ class Drex(Kev):
             raise ValueError(f"context must be between 1 and {self.max_context}")
         self.max_state = self.max_row = context
         if tokenizer is None:   # as its kev.model.load_tokenizer reads it: AutoTokenizer, whatever class the config names
-            import transformers
 
             tokenizer = transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         super().__init__(model_dir, tokenizer=tokenizer, temperature=temperature)
@@ -307,8 +298,6 @@ class JevAny(Kev):
         """The checkpoint's processor with this family's tokenizer (images only)."""
         p = getattr(self, "_processor", None)
         if p is None:
-            import transformers
-
             try:
                 p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
             except ImportError as e:
@@ -361,8 +350,6 @@ class JevAny(Kev):
         if not refs:
             return super().plan(request, **options)
         self._check(request)
-        from flide.formats.next_token import NextToken
-
         p = self.processor
         escapes = [t for t in self.tokenizer.all_special_tokens if t.startswith(("<", "["))]
 
