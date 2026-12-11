@@ -51,6 +51,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from ...kernels import attention as attn_kernel, gdn, gpu
 from ...kernels.fp8 import mm
+from ...states import PAGE
 from ..parallel import capture_mode, capturing
 from ... import settings
 from ..base import capture_progress, norm_eps
@@ -73,6 +74,25 @@ TAIL_LADDER = (256, 512, 1024)
 # of padding costs as much as a real one in the matrix products)
 FLAT_LADDER = (tuple(range(128, 512, 64)) + tuple(range(512, 2048, 128)) + tuple(range(2048, 4096, 128))
                + tuple(range(4096, 8192, 256)) + tuple(range(8192, 16385, 512)))
+# [experimental] dense ladder & static limits for 3/4-span paged prefix-tree CUDA graphs (lazily allocated)
+TREE_LADDER = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)
+TREE_MAX_LEVELS = 4
+TREE_SPAN_ROWS = 8          # 4-span [8, T]: Span 0 paged cached + Spans 1..3 live (serves 3-span & 4-span plans)
+TREE_MAX_PAGES = 2048       # max concatenated cached pages in tree_page_table
+TREE_MAX_READS = 512        # max leaf branch readouts per tree round
+TREE_MAX_SLOTS = 256        # max leaf branch slots (slot 255 stays strictly empty for padded gdn.flat chunks)
+TREE_FLAT_LEVELS = (32, 64, 64)   # fixed prefix-level slot capacities for TensorCore chunked gdn.flat
+TREE_MAX_INTERNAL = sum(TREE_FLAT_LEVELS)   # 160 internal prefix GDN slots
+TREE_MAX_RESUMES = 16       # resumed root GDN states (row 16 is zero row; matches SESSION_REQUESTS)
+TREE_MAX_STATE_SLOTS = TREE_MAX_INTERNAL + TREE_MAX_RESUMES
+TREE_MAX_SNAPS = 16         # max save-node snapshots per tree round (matches SESSION_REQUESTS)
+TREE_TOTAL_SLOTS = TREE_MAX_INTERNAL + TREE_MAX_SLOTS   # 416 total slots in gdn.flat cu
+TREE_FALLBACK_PAGES = 512   # fallback paged pool size when RadixKVArena has no physical k_pools attached
+
+
+def _tree_chunks_cap(T: int) -> int:
+    """Fixed chunk-list capacity for TensorCore chunked gdn.flat on a tree rung of length T."""
+    return T // CHUNK + TREE_TOTAL_SLOTS
 FLAT_REQUESTS = 64
 CHUNK = 64
 SHARE_MEDIA_HEAD = True   # the tower runs once per media in a flat replay; False runs it per sequence
@@ -234,6 +254,10 @@ class RequestGraphs:
         # token embeddings of the round (vision features in place for requests with media), filled before each replay
         self.emb_flat = torch.zeros(FLAT_LADDER[-1], cfg.hidden_size, device=dev, dtype=dt)
         self.sess = None   # session flat buffers, made with the first session graph
+        self._tree = None  # [experimental] prefix-tree buffers, allocated lazily ONLY when flag is ON
+        self._tree_arena = None
+        self._tree_ladder = TREE_LADDER
+        self._tree_ready = False
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs: dict[tuple, torch.cuda.CUDAGraph] = {}
         self.failed: set[tuple] = set()
@@ -731,6 +755,8 @@ class RequestGraphs:
             return lambda: self._flat(shape[1], whole=True)
         if shape[0] == "sflat":
             return lambda: self._flat(shape[1], sess=True)
+        if shape[0] in ("tree", "mtree"):
+            return lambda: self._tree_body(shape[1], media=shape[0] == "mtree")
         return lambda: self._sequence(shape[1], media=shape[0] == "mseq")
 
     def _have(self, shape, lazy: bool) -> bool:
@@ -742,6 +768,8 @@ class RequestGraphs:
             return True
         if shape in self.failed:
             return False
+        if shape[0] in ("tree", "mtree"):
+            return self.capture_tree_rung(shape[1], media=shape[0] == "mtree")
         body = self._body(shape)
         try:
             self.P.fill_(64 if shape[0] in ("branch", "cont", "cont2", "cont3") else shape[1])
@@ -1612,5 +1640,1009 @@ class RequestGraphs:
             return self.out[:1].clone()
         self.pos_start.fill_(P + offset)
         return self._run_branches(chunks, shapes)
+
+    # ---- [experimental] 3/4-span paged prefix-tree graphs (--experimental-prefix-tree) ----------
+
+    def attach_tree_arena(self, arena) -> None:
+        """Bind `RadixKVArena` static VMM k_pools/v_pools into tree graphs; invalidates stale graphs if VAs change."""
+        self._tree_arena = arena
+        if self._tree is None or arena is None:
+            return
+        k_pools = getattr(arena, "k_pools", None) or {}
+        v_pools = getattr(arena, "v_pools", None) or {}
+        attn_layers = [i for i in range(len(self.bb.layers)) if self.bb.layer_types[i] != "linear_attention"]
+        if attn_layers and all(i in k_pools and i in v_pools for i in attn_layers):
+            new_ptrs = {i: (int(k_pools[i].data_ptr()), int(v_pools[i].data_ptr())) for i in attn_layers}
+            if new_ptrs != self._tree.get("pool_ptrs"):
+                for i in attn_layers:
+                    self._tree["k_pools"][i] = k_pools[i]
+                    self._tree["v_pools"][i] = v_pools[i]
+                self._tree["using_arena_pools"] = True
+                self._tree["pool_ptrs"] = new_ptrs
+                for key in [k for k in self.graphs if k[0] in ("tree", "mtree")]:
+                    del self.graphs[key]
+                for key in [k for k in self.failed if k[0] in ("tree", "mtree")]:
+                    self.failed.discard(key)
+
+    def _tree_buffers(self, arena=None, need_emb: bool = False) -> dict:
+        """Lazily allocate static device & pinned-host staging buffers for `("tree", T)` / `("mtree", T)` graphs.
+
+        Never called when `--experimental-prefix-tree` is OFF (0 extra HBM bytes on default path).
+        """
+        if arena is not None:
+            self._tree_arena = arena
+        arena_use = self._tree_arena
+        if self._tree is not None:
+            if arena_use is not None:
+                self.attach_tree_arena(arena_use)
+            if need_emb and self._tree["tree_emb"] is None:
+                self._tree["tree_emb"] = torch.zeros(
+                    self._tree["T_max"], self.bb.config.hidden_size, device=self.device, dtype=self.dtype
+                )
+            return self._tree
+
+        bb, dev, dt = self.bb, self.device, self.dtype
+        T_max = max(self._tree_ladder)
+        C_max = _tree_chunks_cap(T_max)
+        pin = dev.type == "cuda"
+        odt = torch.float32 if bb.float32_residual else dt
+        hd = bb.config.head_dim
+
+        k_pools_in = (getattr(arena_use, "k_pools", None) or {}) if arena_use is not None else {}
+        v_pools_in = (getattr(arena_use, "v_pools", None) or {}) if arena_use is not None else {}
+        attn_layers = [i for i in range(len(bb.layers)) if bb.layer_types[i] != "linear_attention"]
+        has_arena_pools = bool(attn_layers) and all(i in k_pools_in and i in v_pools_in for i in attn_layers)
+
+        # 1D staging buffers for pos3 / ranges / src / gdn_chunks guarantee contiguous (K, T) views at ANY rung T <= T_max!
+        tb: dict = {
+            "T_max": T_max,
+            "C_max": C_max,
+            "tree_ids": torch.zeros(T_max, dtype=torch.long, device=dev),
+            "tree_emb": (
+                torch.zeros(T_max, bb.config.hidden_size, device=dev, dtype=dt)
+                if (need_emb or self.media)
+                else None
+            ),
+            "tree_pos3": torch.zeros(3 * T_max, dtype=torch.long, device=dev),
+            "tree_ranges": torch.zeros(TREE_SPAN_ROWS * T_max, dtype=torch.int32, device=dev),
+            "tree_page_table": torch.zeros(TREE_MAX_PAGES, dtype=torch.int32, device=dev),
+            "tree_kv_write_idx": torch.zeros(T_max, dtype=torch.long, device=dev),
+            "tree_reads": torch.zeros(TREE_MAX_READS, dtype=torch.long, device=dev),
+            "tree_src": torch.full((3 * T_max,), -1, dtype=torch.int32, device=dev),
+            # TensorCore chunked gdn.flat static descriptors (used on CUDA inside captured graphs).
+            "gdn_cu": torch.zeros(TREE_TOTAL_SLOTS + 1, dtype=torch.int32, device=dev),
+            "gdn_chunks": torch.zeros(2 * C_max, dtype=torch.int32, device=dev),
+            "gdn_h0": torch.zeros(TREE_TOTAL_SLOTS - TREE_FLAT_LEVELS[0], dtype=torch.int32, device=dev),
+            "gdn_resume_idx": torch.full((TREE_FLAT_LEVELS[0],), TREE_MAX_RESUMES, dtype=torch.int32, device=dev),
+            # Per-level static descriptors (used on CPU reference fallback).
+            "lvl_cu": torch.zeros(TREE_MAX_LEVELS, TREE_MAX_SLOTS + 1, dtype=torch.int32, device=dev),
+            "lvl_pos_starts": torch.zeros(TREE_MAX_LEVELS, TREE_MAX_SLOTS, dtype=torch.int32, device=dev),
+            "lvl_parent_slots": torch.full((TREE_MAX_LEVELS, TREE_MAX_SLOTS), -1, dtype=torch.int32, device=dev),
+            "lvl_write_slots": torch.full((TREE_MAX_LEVELS, TREE_MAX_SLOTS), -1, dtype=torch.int32, device=dev),
+            "lvl_n_slots": torch.zeros(TREE_MAX_LEVELS, dtype=torch.int32, device=dev),
+            "snap_state_idx": torch.zeros(TREE_MAX_SNAPS, dtype=torch.long, device=dev),
+            "snap_conv_idx": torch.full((4 * TREE_MAX_SNAPS,), -1, dtype=torch.long, device=dev),
+            "tree_out": torch.zeros(TREE_MAX_READS, bb.config.hidden_size, device=dev, dtype=odt),
+            # Shared single-layer scratch buffers (allocated lazily on CPU only; CUDA gdn.flat uses graph pool).
+            "h_buf": None,
+            "gdn_o_buf": None,
+            # Compact per-layer resume & snapshot buffers (TREE_MAX_RESUMES=16, TREE_MAX_SNAPS=16).
+            "h_resume": {},
+            "conv_saved": {},
+            "snap_buf": {},
+            "snap_conv_out": {},
+            "k_pools": {},
+            "v_pools": {},
+            "using_arena_pools": has_arena_pools,
+            "pool_ptrs": {},
+            # Host staging mirrors (pinned on CUDA for async non_blocking=True H2D copy).
+            "host_ids": torch.zeros(T_max, dtype=torch.long, pin_memory=pin),
+            "host_pos3": torch.zeros(3 * T_max, dtype=torch.long, pin_memory=pin),
+            "host_ranges": torch.zeros(TREE_SPAN_ROWS * T_max, dtype=torch.int32, pin_memory=pin),
+            "host_page_table": torch.zeros(TREE_MAX_PAGES, dtype=torch.int32, pin_memory=pin),
+            "host_kv_write_idx": torch.zeros(T_max, dtype=torch.long, pin_memory=pin),
+            "host_reads": torch.zeros(TREE_MAX_READS, dtype=torch.long, pin_memory=pin),
+            "host_src": torch.full((3 * T_max,), -1, dtype=torch.int32, pin_memory=pin),
+            "host_gdn_cu": torch.zeros(TREE_TOTAL_SLOTS + 1, dtype=torch.int32, pin_memory=pin),
+            "host_gdn_chunks": torch.zeros(2 * C_max, dtype=torch.int32, pin_memory=pin),
+            "host_gdn_h0": torch.zeros(TREE_TOTAL_SLOTS - TREE_FLAT_LEVELS[0], dtype=torch.int32, pin_memory=pin),
+            "host_gdn_resume_idx": torch.full((TREE_FLAT_LEVELS[0],), TREE_MAX_RESUMES, dtype=torch.int32, pin_memory=pin),
+            "host_lvl_cu": torch.zeros(TREE_MAX_LEVELS, TREE_MAX_SLOTS + 1, dtype=torch.int32, pin_memory=pin),
+            "host_lvl_pos_starts": torch.zeros(TREE_MAX_LEVELS, TREE_MAX_SLOTS, dtype=torch.int32, pin_memory=pin),
+            "host_lvl_parent_slots": torch.full(
+                (TREE_MAX_LEVELS, TREE_MAX_SLOTS), -1, dtype=torch.int32, pin_memory=pin
+            ),
+            "host_lvl_write_slots": torch.full(
+                (TREE_MAX_LEVELS, TREE_MAX_SLOTS), -1, dtype=torch.int32, pin_memory=pin
+            ),
+            "host_lvl_n_slots": torch.zeros(TREE_MAX_LEVELS, dtype=torch.int32, pin_memory=pin),
+            "host_snap_state_idx": torch.zeros(TREE_MAX_SNAPS, dtype=torch.long, pin_memory=pin),
+            "host_snap_conv_idx": torch.full((4 * TREE_MAX_SNAPS,), -1, dtype=torch.long, pin_memory=pin),
+        }
+
+        for i, layer in enumerate(bb.layers):
+            if bb.layer_types[i] == "linear_attention":
+                m = layer.linear_attn
+                kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
+                cd = 2 * kd + vd
+                # Last row (index TREE_MAX_RESUMES) stays strictly zero for non-resumed level-0 roots.
+                tb["h_resume"][i] = torch.zeros(
+                    TREE_MAX_RESUMES + 1, nv, m.head_k_dim, m.head_v_dim, device=dev, dtype=torch.float32
+                )
+                tb["conv_saved"][i] = torch.zeros(4 * TREE_MAX_RESUMES + 1, cd, device=dev, dtype=dt)
+                tb["snap_buf"][i] = torch.zeros(
+                    TREE_MAX_SNAPS, nv, m.head_k_dim, m.head_v_dim, device=dev, dtype=torch.float32
+                )
+                tb["snap_conv_out"][i] = torch.zeros(TREE_MAX_SNAPS, 4, cd, device=dev, dtype=dt)
+            else:
+                if has_arena_pools:
+                    kp, vp = k_pools_in[i], v_pools_in[i]
+                else:
+                    nkv = bb._w[i]["heads"][1]
+                    kp = torch.zeros((TREE_FALLBACK_PAGES + 1) * PAGE, nkv, hd, device=dev, dtype=dt)
+                    vp = torch.zeros((TREE_FALLBACK_PAGES + 1) * PAGE, nkv, hd, device=dev, dtype=dt)
+                tb["k_pools"][i] = kp
+                tb["v_pools"][i] = vp
+                tb["pool_ptrs"][i] = (int(kp.data_ptr()), int(vp.data_ptr()))
+
+        self._tree = tb
+        return tb
+
+    def _gdn_tree_static(self, m, w, x, i: int, T: int):
+        """Graph-safe TensorCore chunked GDN via `gdn.flat` (CUDA) or static `gdn_tree_level_static` (CPU)."""
+        tb = self._tree
+        kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
+        cd = 2 * kd + vd
+        p = mm(x, w["in"])
+        z = p[:, cd : cd + vd]
+        src_view = tb["tree_src"][: 3 * T].view(3, T)   # contiguous [3, T] stride (T, 1)
+
+        if x.is_cuda:
+            from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
+            from ...kernels.fla.utils.hardware import custom_device_ctx
+
+            C = _tree_chunks_cap(T)
+            chunks_view = tb["gdn_chunks"][: 2 * C].view(C, 2)
+            fused = m.head_k_dim == 128
+            with custom_device_ctx(x.device.index):
+                a, beta = gdn.gates(p, nv)
+                q, k, v = gdn.conv(
+                    p, w["conv"], src_view, kd, vd,
+                    saved=tb["conv_saved"][i], l2norm_heads=128 if fused else 0,
+                )
+                q = q.view(1, T, m.num_k_heads, m.head_k_dim)
+                k = k.view(1, T, m.num_k_heads, m.head_k_dim)
+                if not fused:
+                    q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
+                o, ht = gdn.flat(
+                    q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias,
+                    tb["gdn_cu"], chunks_view, TREE_FLAT_LEVELS, tb["gdn_h0"],
+                    resume=tb["h_resume"][i], resume_idx=tb["gdn_resume_idx"],
+                )
+            tb["snap_buf"][i].copy_(ht.index_select(0, tb["snap_state_idx"]))
+            o_out = o.reshape(T, nv, m.head_v_dim)
+        else:
+            # Exact CPU reference path for unit tests without CUDA/Triton (reuses single shared h_buf & gdn_o_buf).
+            from ...kernels.gdn_tree import gdn_tree_level_static
+
+            w_conv = w["conv"].float()  # [cd, 4]
+            x_c = p[:, :cd].float()
+            saved_c = tb["conv_saved"][i].float()
+            acc = x_c * w_conv[:, 3].unsqueeze(0)
+            src_t = src_view.long()
+            for j_tap in range(3):
+                s = src_t[j_tap]
+                in_live = (s >= 0) & (s < T)
+                in_saved = s >= T
+                xs_live = x_c.index_select(0, s.clamp(0, T - 1))
+                xs_saved = saved_c.index_select(0, (s - T).clamp(0, saved_c.shape[0] - 1))
+                xs = torch.where(in_saved[:, None], xs_saved, torch.where(in_live[:, None], xs_live, 0.0))
+                acc = acc + xs * w_conv[:, 2 - j_tap].unsqueeze(0)
+            y_conv = F.silu(acc).to(x.dtype)
+            q3 = y_conv[:, :kd].view(T, m.num_k_heads, m.head_k_dim)
+            k3 = y_conv[:, kd : 2 * kd].view(T, m.num_k_heads, m.head_k_dim)
+            v3 = y_conv[:, 2 * kd : cd].view(T, nv, m.head_v_dim)
+            q3 = F.normalize(q3.float(), dim=-1, eps=1e-6).to(x.dtype)
+            k3 = F.normalize(k3.float(), dim=-1, eps=1e-6).to(x.dtype)
+            beta_2d = torch.sigmoid(p[:, cd + vd : cd + vd + nv].float())
+            a_raw = p[:, cd + vd + nv :].float()
+            g_decay = -torch.exp(m.A_log.float()) * F.softplus(a_raw + m.dt_bias.float())
+
+            if tb["h_buf"] is None or tb["h_buf"].shape[1:] != (nv, m.head_k_dim, m.head_v_dim):
+                tb["h_buf"] = torch.zeros(
+                    TREE_MAX_STATE_SLOTS, nv, m.head_k_dim, m.head_v_dim, device=x.device, dtype=torch.float32
+                )
+            if tb["gdn_o_buf"] is None or tb["gdn_o_buf"].shape[1:] != (nv, m.head_v_dim):
+                tb["gdn_o_buf"] = torch.zeros(tb["T_max"], nv, m.head_v_dim, device=x.device, dtype=x.dtype)
+            h_buf = tb["h_buf"]
+            h_buf[TREE_MAX_INTERNAL:].copy_(tb["h_resume"][i][:TREE_MAX_RESUMES])
+            o_buf = tb["gdn_o_buf"][:T]
+            scale = m.head_k_dim ** -0.5
+            for lvl in range(TREE_MAX_LEVELS):
+                gdn_tree_level_static(
+                    q3, k3, v3, g_decay, beta_2d, o_buf, h_buf,
+                    tb["lvl_cu"][lvl],
+                    tb["lvl_pos_starts"][lvl],
+                    tb["lvl_parent_slots"][lvl],
+                    tb["lvl_write_slots"][lvl],
+                    scale=scale,
+                )
+            tb["snap_buf"][i].copy_(h_buf.index_select(0, tb["snap_state_idx"]))
+            o_out = o_buf.reshape(T, nv, m.head_v_dim)
+
+        # Static 4-tap convolution window extraction (no dynamic loops or .item()).
+        c_idx = tb["snap_conv_idx"]
+        p_rows = p[:, :cd].index_select(0, c_idx.clamp(0, T - 1))
+        s_rows = tb["conv_saved"][i].index_select(0, (c_idx - T).clamp(0, tb["conv_saved"][i].shape[0] - 1))
+        c_rows = torch.where((c_idx >= T)[:, None], s_rows, p_rows)
+        c_rows = torch.where((c_idx >= 0)[:, None], c_rows, 0)
+        tb["snap_conv_out"][i].copy_(c_rows.view(TREE_MAX_SNAPS, 4, cd))
+
+        y = self.bb._gdn_out(o_out, z, m)
+        return mm(y, w["out"])
+
+    def _attn_tree_static(self, m, w, x, cos, sin, i: int, T: int, rows=None):
+        """Graph-safe 4-span paged attention writing new K/V directly to static k_pool/v_pool via dump-page-0 safe index_copy_."""
+        from ...kernels.attention_tree import attention_tree
+
+        tb = self._tree
+        ranges_view = tb["tree_ranges"][: TREE_SPAN_ROWS * T].view(TREE_SPAN_ROWS, T)   # contiguous [8, T] stride (T, 1)
+        if rows is not None:
+            q, gate, k, v = last_qkv(m, w, x, rows, cos, sin)
+            kr = ranges_view.index_select(1, rows).contiguous()
+        else:
+            q, gate, k, v = self._qkv(m, w, x)
+            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
+            kr = ranges_view
+
+        k_pool = tb["k_pools"][i]
+        v_pool = tb["v_pools"][i]
+        o = attention_tree(
+            q, k, v, kr, scale=m.scaling,
+            k_pool=k_pool, v_pool=v_pool, page_table=tb["tree_page_table"], page_size=PAGE,
+        )
+        # Unused/cached/padded slots map to index 0 (dump page 0, eagerly committed at init) so cached pages are never touched.
+        kv_w = tb["tree_kv_write_idx"][:T]
+        k_pool.index_copy_(0, kv_w, k)
+        v_pool.index_copy_(0, kv_w, v)
+        return mm(gate_out(o, gate), w["o"])
+
+    def _tree_body(self, T: int, media: bool = False):
+        """Captured body for `("tree", T)` and `("mtree", T)` static prefix-tree CUDA graphs."""
+        bb, lm = self.bb, self.lm
+        tb = self._tree
+        h = tb["tree_emb"][:T] if media else lm.embed_tokens(tb["tree_ids"][:T])
+        pos3 = tb["tree_pos3"][: 3 * T].view(3, 1, T)
+        cos, sin = lm.rotary_emb(h[None], pos3)
+        cos, sin = cos[0], sin[0]
+        reads = tb["tree_reads"]
+        top = self._last_layer()
+        use_last_rows = top >= 0 and TREE_MAX_READS < T
+        h = bb.stream(h)
+        n0 = bb.layers[0].input_layernorm
+        x = rms(h, n0.weight, norm_eps(n0), bb.xdtype)
+        for i, layer in enumerate(bb.layers):
+            w = bb._w[i]
+            if bb.layer_types[i] == "linear_attention":
+                d = self._gdn_tree_static(layer.linear_attn, w, x, i, T)
+            elif i == top and use_last_rows:
+                d = self._attn_tree_static(layer.self_attn, w, x, cos, sin, i, T, rows=reads)
+                h = h.index_select(0, reads)
+            else:
+                d = self._attn_tree_static(layer.self_attn, w, x, cos, sin, i, T)
+            h, x = self._mlp(i, layer, w, h, d)
+        tb["tree_out"].copy_(final_norm(lm.norm, h if use_last_rows else h.index_select(0, reads)))
+
+    def _stage_tree_dummy(self, T: int) -> None:
+        """Stage a valid single-sequence dummy tree input for warmup & CUDA-graph capture (writes only to dump page 0)."""
+        tb = self._tree
+        tb["tree_ids"][:T].zero_()
+        if tb["tree_emb"] is not None:
+            tb["tree_emb"][:T].zero_()
+        tb["tree_pos3"][: 3 * T].zero_()
+        tb["tree_ranges"][: TREE_SPAN_ROWS * T].zero_()
+        tb["tree_page_table"].zero_()
+        tb["tree_kv_write_idx"][:T].zero_()
+        tb["tree_reads"].zero_()
+        tb["tree_src"][: 3 * T].fill_(-1)
+        # Valid gdn.flat layout: slot 0 covers [0, T), remaining slots empty at T, trailing chunks on empty slot S-1.
+        C = _tree_chunks_cap(T)
+        nch = -(-T // CHUNK)
+        h_cu = tb["host_gdn_cu"].numpy()
+        h_cu[0] = 0
+        h_cu[1:] = T
+        h_ch = tb["host_gdn_chunks"][: 2 * C].numpy().reshape(C, 2)
+        h_ch[:nch, 0] = 0
+        h_ch[:nch, 1] = np.arange(nch, dtype=np.int32)
+        h_ch[nch:, 0] = TREE_TOTAL_SLOTS - 1
+        h_ch[nch:, 1] = 0
+        tb["gdn_cu"].copy_(tb["host_gdn_cu"])
+        tb["gdn_chunks"][: 2 * C].copy_(tb["host_gdn_chunks"][: 2 * C])
+        tb["gdn_h0"].zero_()
+        tb["gdn_resume_idx"].fill_(TREE_MAX_RESUMES)
+        tb["lvl_cu"].zero_()
+        tb["lvl_pos_starts"].zero_()
+        tb["lvl_parent_slots"].fill_(-1)
+        tb["lvl_write_slots"].fill_(-1)
+        tb["lvl_n_slots"].zero_()
+        tb["snap_state_idx"].zero_()
+        tb["snap_conv_idx"].fill_(-1)
+
+    @torch.inference_mode()
+    def capture_tree_rung(self, T: int, media: bool = False, arena=None) -> bool:
+        """Capture one static prefix-tree CUDA graph `("tree", T)` or `("mtree", T)`."""
+        key = ("mtree" if media else "tree", int(T))
+        if key in self.graphs:
+            return True
+        if key in self.failed:
+            return False
+        if self.bb.midloop is not None or self.device.type != "cuda":
+            return False
+        if int(T) > max(self._tree_ladder):
+            return False
+        self._tree_buffers(arena=arena, need_emb=media)
+        body = lambda: self._tree_body(int(T), media=media)
+        try:
+            self._stage_tree_dummy(int(T))
+            torch.cuda.synchronize()
+            body()
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self.pool, capture_error_mode=capture_mode()):
+                body()
+            torch.cuda.synchronize()
+        except (RuntimeError, torch.OutOfMemoryError) as exc:
+            log.warning("CUDA graph %s not captured (%s: %s); that shape runs eagerly", key, type(exc).__name__,
+                        str(exc)[:200])
+            self.failed.add(key)
+            torch.cuda.empty_cache()
+            return False
+        self.graphs[key] = g
+        return True
+
+    def capture_tree(self, ladder=TREE_LADDER, max_tokens: int | None = None, arena=None,
+                     media: bool | None = None, log_fn=None) -> None:
+        """Register and capture static 3/4-span paged tree graphs (called ONLY when --experimental-prefix-tree is on)."""
+        self._tree_ladder = tuple(ladder)
+        self._tree_ready = True
+        if arena is not None:
+            self.attach_tree_arena(arena)
+        if self.bb.midloop is not None or self.device.type != "cuda":
+            return
+        rungs = [T for T in sorted(self._tree_ladder, reverse=True) if max_tokens is None or T <= max_tokens]
+        if not rungs:
+            return
+        t0 = time.perf_counter()
+        do_media = self.media if media is None else bool(media)
+        n_ok = 0
+        for T in rungs:
+            if self.capture_tree_rung(T, media=False, arena=arena):
+                n_ok += 1
+            if do_media and self.capture_tree_rung(T, media=True, arena=arena):
+                n_ok += 1
+        (log_fn or log.info)(f"captured {n_ok} prefix-tree graphs in {time.perf_counter() - t0:.1f}s")
+
+    def _stage_tree_host(
+        self,
+        plan,
+        T: int,
+        *,
+        arena=None,
+        resumes: dict | None = None,
+        save_nodes=(),
+        embeds=None,
+    ) -> dict | None:
+        """Stage a TreePlan into pinned host buffers, commit VMM pages, and issue non-blocking H2D copies.
+
+        Returns staging metadata for post-replay save extraction, or None if the plan exceeds static fallback capacity.
+        """
+        tb = self._tree_buffers(arena=arena, need_emb=embeds is not None)
+        T_real = int(plan.packed_tokens)
+        pg = int(plan.page_size)
+        if pg != PAGE or T_real > T:
+            return None
+
+        # Pre-check GDN slot/empty-root layout BEFORE reserving any arena pages!
+        prefix_levels = [lvl for lvl in plan.levels if not lvl.is_leaf_level]
+        leaf_levels = [lvl for lvl in plan.levels if lvl.is_leaf_level]
+        if len(prefix_levels) > len(TREE_FLAT_LEVELS) or len(leaf_levels) > 1:
+            return None
+
+        # Detect fully-cached L==0 internal nodes (e.g. start == len(prefix)).
+        empty_internal = [nd for nd in plan.nodes if not nd.is_leaf and nd.stream_hi <= nd.stream_lo]
+        promote_all_roots = False
+        if empty_internal:
+            # TensorCore gdn.flat requires monotonic cu and skips STORE_HT when T==0:
+            # only all-empty-roots (no live L0 prefix tokens at all, children promoted cleanly to L0) fit gdn.flat;
+            # mixed (L==0, L>0) batches fall back cleanly to eager forward_tree -> gdn_tree_forward.
+            all_roots_empty = (
+                bool(prefix_levels)
+                and all(plan.nodes[nid].stream_hi <= plan.nodes[nid].stream_lo for nid in prefix_levels[0].node_ids)
+                and len(prefix_levels) == 1
+                and len(leaf_levels) == 1
+                and len(leaf_levels[0].node_ids) <= TREE_FLAT_LEVELS[0]
+            )
+            if not all_roots_empty:
+                return None
+            promote_all_roots = True
+
+        # Check per-level static capacities for gdn.flat.
+        if not promote_all_roots:
+            for k_lvl, lvl in enumerate(prefix_levels):
+                if len(lvl.node_ids) > TREE_FLAT_LEVELS[k_lvl]:
+                    return None
+            if leaf_levels and len(leaf_levels[0].node_ids) > TREE_MAX_SLOTS - 2:
+                return None
+
+        resume_items = [(nid, entry, st) for nid, (entry, st) in (resumes or {}).items()]
+        # Deduplicate root nodes resuming from the same cached (entry, pos) so shared-rubric warm bursts
+        # stage the GDN state and conv window once and fit up to TREE_FLAT_LEVELS[0] (32) docs per replay.
+        unique_resumes: list[tuple[object, int]] = []
+        resume_key_to_idx: dict[tuple[object, int], int] = {}
+        resume_by_nid = {}
+        resume_slot_of: dict[int, int] = {}
+        resume_idx_of: dict[int, int] = {}
+        for nid, entry, st in resume_items:
+            st_i = int(st)
+            resume_by_nid[nid] = (entry, st_i)
+            rk = getattr(entry, "_radix_key", None)
+            rkey = (id(entry) if rk is None else rk, st_i)
+            r_i = resume_key_to_idx.get(rkey)
+            if r_i is None:
+                r_i = len(unique_resumes)
+                if r_i >= TREE_MAX_RESUMES:
+                    return None
+                resume_key_to_idx[rkey] = r_i
+                unique_resumes.append((entry, st_i))
+            resume_idx_of[nid] = r_i
+            resume_slot_of[nid] = TREE_MAX_INTERNAL + r_i
+
+        # Compute physical write pages for any save_nodes BEFORE graph.replay() (and commit VMM granules!).
+        using_arena = bool(tb["using_arena_pools"])
+        pt_np = np.asarray(plan.page_table, dtype=np.int32)
+        # B3: Guard fallback pool & arena bounds BEFORE any copy or allocation.
+        if pt_np.size > 0:
+            max_pt = int(pt_np.max())
+            if not using_arena and max_pt > TREE_FALLBACK_PAGES:
+                return None
+            if using_arena and arena is not None and max_pt > getattr(arena, "max_pages", 0):
+                return None
+        next_fb_pg = (int(pt_np.max()) + 1) if pt_np.size > 0 else 1
+        span_write_pages: dict[tuple[int, int], list[int]] = {}
+        reserved_this_round: list[int] = []
+        save_meta: list[dict] = []
+        all_needed_pages: list[int] = [int(p) for p in pt_np.tolist() if int(p) > 0]
+
+        def _rollback_pages(pgs_to_return: list[int]) -> None:
+            if not pgs_to_return or not using_arena or arena is None:
+                return
+            if hasattr(arena, "release_reserved_pages"):
+                arena.release_reserved_pages(pgs_to_return)
+            else:
+                for p_id in reversed(pgs_to_return):
+                    if p_id > 0:
+                        arena.free_pages.append(p_id)
+
+        in_flight: list[int] = []
+        try:
+            # B4: Process save_nodes in topological order (ancestors before descendants), rolling back partial allocations.
+            ordered_saves = sorted(save_nodes, key=lambda nid: (plan.nodes[nid].depth, nid))
+            for nid in ordered_saves:
+                if len(save_meta) >= TREE_MAX_SNAPS:
+                    break
+                nd = plan.nodes[nid]
+                chain_spans: list[tuple[int, int]] = []
+                cur = nd
+                res_entry = None
+                while True:
+                    if cur.stream_hi > cur.stream_lo:
+                        chain_spans.append((cur.stream_lo, cur.stream_hi))
+                    if cur.parent_id >= 0:
+                        cur = plan.nodes[cur.parent_id]
+                    else:
+                        res_entry = resume_by_nid.get(cur.node_id)
+                        break
+                chain_spans.reverse()
+                end_pos = int(nd.pos_start + (nd.stream_hi - nd.stream_lo))
+                live_len = sum(hi - lo for lo, hi in chain_spans)
+                # Require every span in the chain to be page-aligned (rejects overlapping non-aligned multi-save writes).
+                if live_len <= 0 or end_pos % pg != 0 or not all((hi - lo) % pg == 0 for lo, hi in chain_spans):
+                    continue
+
+                node_live_pages: list[int] = []
+                span_allocs: list[tuple[int, int, list[int]]] = []
+                newly_alloc: list[tuple[tuple[int, int], list[int]]] = []
+                in_flight = []
+                alloc_failed = False
+                fallback_overflow = False
+                for lo, hi in chain_spans:
+                    key_sp = (lo, hi)
+                    if key_sp not in span_write_pages:
+                        n_pg = (hi - lo) // pg
+                        if using_arena and arena is not None:
+                            pgs = arena.reserve_pages(n_pg)
+                            if pgs is None:
+                                alloc_failed = True
+                                break
+                        else:
+                            if next_fb_pg + n_pg - 1 > TREE_FALLBACK_PAGES:
+                                fallback_overflow = True
+                                break
+                            pgs = list(range(next_fb_pg, next_fb_pg + n_pg))
+                            next_fb_pg += n_pg
+                        span_write_pages[key_sp] = pgs
+                        newly_alloc.append((key_sp, pgs))
+                        in_flight.extend(pgs)
+                    pgs = span_write_pages[key_sp]
+                    span_allocs.append((lo, hi, pgs))
+                    node_live_pages.extend(pgs)
+
+                if alloc_failed or fallback_overflow:
+                    # Roll back every span newly allocated for this failed save node!
+                    rb: list[int] = []
+                    for key_sp, pgs in newly_alloc:
+                        span_write_pages.pop(key_sp, None)
+                        rb.extend(pgs)
+                    in_flight = []
+                    _rollback_pages(rb)
+                    if fallback_overflow:
+                        to_rb = reserved_this_round
+                        reserved_this_round = []
+                        _rollback_pages(to_rb)
+                        return None
+                    continue
+
+                reserved_this_round.extend(in_flight)
+                in_flight = []
+                all_needed_pages.extend(node_live_pages)
+                res_pages = (
+                    list(res_entry[0].kv["pages"][: int(res_entry[1]) // pg])
+                    if (res_entry is not None and isinstance(res_entry[0].kv, dict) and "pages" in res_entry[0].kv)
+                    else []
+                )
+                save_meta.append({
+                    "nid": nid,
+                    "end_pos": end_pos,
+                    "state_slot": int(nd.write_state_slot),
+                    "res_entry": res_entry,
+                    "res_pages": res_pages,
+                    "live_pages": node_live_pages,
+                    "spans": chain_spans,
+                    "span_allocs": span_allocs,
+                })
+
+            # Map each TreeNode to its exact flat slot in `gdn.flat` (L0: 0..31, L1: 32..95, L2: 96..159, leaves: 160..414).
+            # Build `gdn_cu`, `gdn_h0`, `gdn_resume_idx`, `gdn_chunks` for TensorCore chunked gdn.flat!
+            C = _tree_chunks_cap(T)
+            gdn_lens = np.zeros(TREE_TOTAL_SLOTS, dtype=np.int64)
+            gdn_h0_arr = np.zeros(TREE_TOTAL_SLOTS - TREE_FLAT_LEVELS[0], dtype=np.int32)
+            gdn_res_arr = np.full(TREE_FLAT_LEVELS[0], TREE_MAX_RESUMES, dtype=np.int32)
+            node_to_gdn_slot: dict[int, int] = {}
+
+            if promote_all_roots:
+                # All roots are L==0 (fully cached prefix): promote leaves directly into L0 slots starting from resume[r]!
+                for si, nid in enumerate(leaf_levels[0].node_ids):
+                    nd = plan.nodes[nid]
+                    node_to_gdn_slot[nid] = si
+                    gdn_lens[si] = nd.stream_hi - nd.stream_lo
+                    gdn_res_arr[si] = resume_idx_of.get(nd.parent_id, TREE_MAX_RESUMES)
+                leaf_used = 0
+            else:
+                lvl_bases = [0, TREE_FLAT_LEVELS[0], TREE_FLAT_LEVELS[0] + TREE_FLAT_LEVELS[1]]
+                for k_lvl, lvl in enumerate(prefix_levels):
+                    base = lvl_bases[k_lvl]
+                    for si, nid in enumerate(lvl.node_ids):
+                        nd = plan.nodes[nid]
+                        slot = base + si
+                        node_to_gdn_slot[nid] = slot
+                        gdn_lens[slot] = nd.stream_hi - nd.stream_lo
+                        if k_lvl == 0:
+                            gdn_res_arr[si] = resume_idx_of.get(nid, TREE_MAX_RESUMES)
+                        else:
+                            gdn_h0_arr[slot - TREE_FLAT_LEVELS[0]] = node_to_gdn_slot[nd.parent_id]
+                leaf_used = 0
+                if leaf_levels:
+                    leaf_base = TREE_MAX_INTERNAL
+                    for si, nid in enumerate(leaf_levels[0].node_ids):
+                        nd = plan.nodes[nid]
+                        slot = leaf_base + si
+                        node_to_gdn_slot[nid] = slot
+                        gdn_lens[slot] = nd.stream_hi - nd.stream_lo
+                        gdn_h0_arr[slot - TREE_FLAT_LEVELS[0]] = node_to_gdn_slot[nd.parent_id]
+                    leaf_used = len(leaf_levels[0].node_ids)
+
+            if T_real < T:
+                # Padding tail occupies the next leaf slot (strictly < TREE_TOTAL_SLOTS - 1 so last slot stays empty).
+                pad_slot = TREE_MAX_INTERNAL + leaf_used
+                gdn_lens[pad_slot] = T - T_real
+                gdn_h0_arr[pad_slot - TREE_FLAT_LEVELS[0]] = 0
+
+            gdn_nch = -(-gdn_lens // CHUNK)
+            total_chunks = int(gdn_nch.sum())
+            if total_chunks > C:
+                to_rb = reserved_this_round
+                reserved_this_round = []
+                _rollback_pages(to_rb)
+                return None
+
+            # CRITICAL INVARIANT: Commit all VMM physical granules BEFORE graph.replay()!
+            if arena is not None and hasattr(arena, "ensure_pages_committed") and all_needed_pages:
+                arena.ensure_pages_committed(all_needed_pages)
+
+            if self.device.type == "cuda":
+                self.staged.synchronize()
+
+            h_ids = tb["host_ids"].numpy()
+            h_pos3 = tb["host_pos3"][: 3 * T].numpy().reshape(3, T)
+            h_ranges = tb["host_ranges"][: TREE_SPAN_ROWS * T].numpy().reshape(TREE_SPAN_ROWS, T)
+            h_pt = tb["host_page_table"].numpy()
+            h_kvw = tb["host_kv_write_idx"].numpy()
+            h_reads = tb["host_reads"].numpy()
+            h_src = tb["host_src"][: 3 * T].numpy().reshape(3, T)
+            h_gdn_cu = tb["host_gdn_cu"].numpy()
+            h_gdn_ch = tb["host_gdn_chunks"][: 2 * C].numpy().reshape(C, 2)
+            h_gdn_h0 = tb["host_gdn_h0"].numpy()
+            h_gdn_res = tb["host_gdn_resume_idx"].numpy()
+            h_cu = tb["host_lvl_cu"].numpy()
+            h_pstart = tb["host_lvl_pos_starts"].numpy()
+            h_parent = tb["host_lvl_parent_slots"].numpy()
+            h_write = tb["host_lvl_write_slots"].numpy()
+            h_nslots = tb["host_lvl_n_slots"].numpy()
+            h_sidx = tb["host_snap_state_idx"].numpy()
+            h_scidx = tb["host_snap_conv_idx"].numpy()
+
+            # Zero / reset padding regions cleanly.
+            h_ids[:T] = 0
+            h_ids[:T_real] = plan.input_ids
+            h_pos3[:, :] = 0
+            if plan.pos3 is not None:
+                h_pos3[:, :T_real] = plan.pos3
+            else:
+                h_pos3[:, :T_real] = plan.positions[None, :]
+
+            # Unified 4-span layout: Span 0 is ALWAYS paged (K_pool/V_pool), Spans 1..3 are live.
+            # Uncached plans shift their [6, T_real] live ranges into Spans 1..3 leaving Span 0 empty [0, 0).
+            h_ranges[:, :] = 0
+            kr_rows = int(plan.key_ranges.shape[0])
+            if plan.has_cached_span0:
+                h_ranges[:kr_rows, :T_real] = plan.key_ranges
+            else:
+                h_ranges[2 : 2 + kr_rows, :T_real] = plan.key_ranges
+
+            h_pt[:] = 0
+            if pt_np.size > 0:
+                h_pt[: pt_np.size] = pt_np
+
+            # KV write indices: default 0 (dump page 0!) so unused/cached/padded slots never fault or overwrite cached pages.
+            h_kvw[:T] = 0
+            for sm in save_meta:
+                for lo, hi, pgs in sm["span_allocs"]:
+                    for local_off in range(hi - lo):
+                        phys_pg = pgs[local_off // pg]
+                        h_kvw[lo + local_off] = phys_pg * pg + (local_off % pg)
+
+            flat_reads = [pos for req_reads in plan.branch_read_pos for pos in req_reads]
+            h_reads[:] = 0
+            if flat_reads:
+                h_reads[: len(flat_reads)] = flat_reads
+
+            # Fill TensorCore gdn.flat staging arrays.
+            h_gdn_cu[0] = 0
+            h_gdn_cu[1:] = np.cumsum(gdn_lens)
+            gdn_offsets = np.zeros(TREE_TOTAL_SLOTS + 1, dtype=np.int64)
+            gdn_offsets[1:] = np.cumsum(gdn_nch)
+            ch_slots = np.repeat(np.arange(TREE_TOTAL_SLOTS, dtype=np.int32), gdn_nch)
+            h_gdn_ch[:total_chunks, 0] = ch_slots
+            h_gdn_ch[:total_chunks, 1] = np.arange(total_chunks, dtype=np.int32) - gdn_offsets[:-1][ch_slots]
+            h_gdn_ch[total_chunks:, 0] = TREE_TOTAL_SLOTS - 1   # empty last slot
+            h_gdn_ch[total_chunks:, 1] = 0
+            h_gdn_h0[:] = gdn_h0_arr
+            h_gdn_res[:] = gdn_res_arr
+
+            # Per-level static GDN descriptors (CPU fallback mirrors exact node_to_gdn_slot indices!).
+            h_cu[:] = 0
+            h_pstart[:] = 0
+            h_parent[:] = -1
+            h_write[:] = -1
+            h_nslots[:] = 0
+            for lvl_idx, lvl in enumerate(plan.levels):
+                n_s = len(lvl.node_ids)
+                h_nslots[lvl_idx] = n_s
+                if n_s == 0:
+                    continue
+                cu_abs = lvl.cu_seqlens + lvl.stream_lo
+                h_cu[lvl_idx, : n_s + 1] = cu_abs
+                h_cu[lvl_idx, n_s + 1 :] = cu_abs[-1]
+                for si, nid in enumerate(lvl.node_ids):
+                    nd = plan.nodes[nid]
+                    h_pstart[lvl_idx, si] = int(nd.pos_start)
+                    if nd.parent_id >= 0 and nd.parent_id in node_to_gdn_slot:
+                        h_parent[lvl_idx, si] = node_to_gdn_slot[nd.parent_id]
+                    elif nd.parent_id >= 0 and nd.parent_id in resume_slot_of:
+                        h_parent[lvl_idx, si] = resume_slot_of[nd.parent_id]
+                    else:
+                        h_parent[lvl_idx, si] = resume_slot_of.get(nid, -1)
+                    h_write[lvl_idx, si] = -1 if nd.is_leaf else node_to_gdn_slot.get(nid, -1)
+
+            # 4-tap causal conv1d predecessors across tree parent->child & resume boundaries (using rung length T!).
+            nodes = plan.nodes
+
+            def tail_predecessors(nid: int, k: int) -> list[int]:
+                out = [-1] * k
+                rem = k
+                cur_id = nid
+                while rem > 0 and cur_id >= 0:
+                    nd_c = nodes[cur_id]
+                    L_c = nd_c.stream_hi - nd_c.stream_lo
+                    take = min(rem, L_c)
+                    if take > 0:
+                        for j in range(take):
+                            out[rem - 1 - j] = nd_c.stream_hi - 1 - j
+                        rem -= take
+                    if rem == 0:
+                        break
+                    if nd_c.parent_id >= 0:
+                        cur_id = nd_c.parent_id
+                    else:
+                        r_i = resume_idx_of.get(cur_id)
+                        if r_i is not None:
+                            _, st_r = unique_resumes[r_i]
+                            avail = min(rem, min(4, st_r))
+                            for j in range(avail):
+                                out[rem - 1 - j] = T + 4 * r_i + 3 - j
+                        break
+                return out
+
+            h_src[:, :] = -1
+            for lvl in plan.levels:
+                for nid in lvl.node_ids:
+                    nd = nodes[nid]
+                    lo, hi = nd.stream_lo, nd.stream_hi
+                    L = hi - lo
+                    if L <= 0:
+                        continue
+                    if nd.parent_id >= 0:
+                        pre3 = tail_predecessors(nd.parent_id, 3)
+                    elif nid in resume_idx_of:
+                        r_i = resume_idx_of[nid]
+                        _, st_r = unique_resumes[r_i]
+                        pre3 = [T + 4 * r_i + 4 - d if d <= st_r else -1 for d in (3, 2, 1)]
+                    else:
+                        pre3 = [-1, -1, -1]
+                    for d in (1, 2, 3):
+                        if L > d:
+                            h_src[d - 1, lo + d : hi] = np.arange(lo, hi - d, dtype=np.int32)
+                        for u in range(min(L, d)):
+                            h_src[d - 1, lo + u] = pre3[3 - (d - u)]
+
+            # Save-node GDN state & conv extraction indices (indexed into `ht` / `h_buf` via `node_to_gdn_slot`).
+            h_sidx[:] = 0
+            h_scidx[:] = -1
+            for s_pos, sm in enumerate(save_meta):
+                h_sidx[s_pos] = node_to_gdn_slot.get(sm["nid"], 0)
+                h_scidx[4 * s_pos : 4 * s_pos + 4] = tail_predecessors(sm["nid"], 4)
+
+            # Async H2D copy into static device staging buffers (1D contiguous slices for pos3 / ranges / src / chunks).
+            nb = self.device.type == "cuda"
+            tb["tree_ids"][:T].copy_(tb["host_ids"][:T], non_blocking=nb)
+            tb["tree_pos3"][: 3 * T].copy_(tb["host_pos3"][: 3 * T], non_blocking=nb)
+            tb["tree_ranges"][: TREE_SPAN_ROWS * T].copy_(tb["host_ranges"][: TREE_SPAN_ROWS * T], non_blocking=nb)
+            tb["tree_page_table"].copy_(tb["host_page_table"], non_blocking=nb)
+            tb["tree_kv_write_idx"][:T].copy_(tb["host_kv_write_idx"][:T], non_blocking=nb)
+            tb["tree_reads"].copy_(tb["host_reads"], non_blocking=nb)
+            tb["tree_src"][: 3 * T].copy_(tb["host_src"][: 3 * T], non_blocking=nb)
+            tb["gdn_cu"].copy_(tb["host_gdn_cu"], non_blocking=nb)
+            tb["gdn_chunks"][: 2 * C].copy_(tb["host_gdn_chunks"][: 2 * C], non_blocking=nb)
+            tb["gdn_h0"].copy_(tb["host_gdn_h0"], non_blocking=nb)
+            tb["gdn_resume_idx"].copy_(tb["host_gdn_resume_idx"], non_blocking=nb)
+            tb["lvl_cu"].copy_(tb["host_lvl_cu"], non_blocking=nb)
+            tb["lvl_pos_starts"].copy_(tb["host_lvl_pos_starts"], non_blocking=nb)
+            tb["lvl_parent_slots"].copy_(tb["host_lvl_parent_slots"], non_blocking=nb)
+            tb["lvl_write_slots"].copy_(tb["host_lvl_write_slots"], non_blocking=nb)
+            tb["lvl_n_slots"].copy_(tb["host_lvl_n_slots"], non_blocking=nb)
+            tb["snap_state_idx"].copy_(tb["host_snap_state_idx"], non_blocking=nb)
+            tb["snap_conv_idx"].copy_(tb["host_snap_conv_idx"], non_blocking=nb)
+            if nb:
+                self.staged.record()
+
+            if embeds is not None:
+                tb["tree_emb"][:T_real].copy_(embeds.to(device=self.device, dtype=self.dtype))
+                if T_real < T:
+                    tb["tree_emb"][T_real:T].zero_()
+
+            # Stage resumed GDN states into compact per-layer `h_resume[i]`, conv windows, and (compat mode) KV pages.
+            if resume_items:
+                pairs = []
+                for r_i, (entry, st_pos) in enumerate(unique_resumes):
+                    st = entry.states[st_pos]
+                    for i in tb["h_resume"]:
+                        pairs.append((
+                            tb["h_resume"][i][r_i],
+                            st["S"][i].to(device=self.device, dtype=torch.float32).view_as(tb["h_resume"][i][r_i]),
+                        ))
+                        conv_cat = torch.cat(st["conv"][i]).T.to(device=self.device, dtype=self.dtype)
+                        pairs.append((tb["conv_saved"][i][4 * r_i : 4 * r_i + 4], conv_cat))
+                if not using_arena:
+                    filled_pages: set[tuple[int, ...]] = set()
+                    for nid, entry, st_pos in resume_items:
+                        nd = plan.nodes[nid]
+                        pkey = tuple(nd.cached_pages)
+                        if pkey in filled_pages:
+                            continue
+                        filled_pages.add(pkey)
+                        # Coalesce contiguous page runs into one slice copy per layer instead of one per 64-token page.
+                        runs: list[tuple[int, int, int]] = []
+                        for p_idx, phys_pg in enumerate(nd.cached_pages):
+                            src_lo = p_idx * pg
+                            src_hi = min(st_pos, src_lo + pg)
+                            if src_hi <= src_lo:
+                                break
+                            dst_lo = phys_pg * pg
+                            length = src_hi - src_lo
+                            if runs and runs[-1][0] + runs[-1][2] == dst_lo and runs[-1][1] + runs[-1][2] == src_lo:
+                                runs[-1] = (runs[-1][0], runs[-1][1], runs[-1][2] + length)
+                            else:
+                                runs.append((dst_lo, src_lo, length))
+                        for i in tb["k_pools"]:
+                            K0, V0 = entry.kv[i]
+                            for dst_lo, src_lo, length in runs:
+                                pairs.append((tb["k_pools"][i][dst_lo : dst_lo + length], K0[src_lo : src_lo + length]))
+                                pairs.append((tb["v_pools"][i][dst_lo : dst_lo + length], V0[src_lo : src_lo + length]))
+                if pairs:
+                    _grouped_copy(pairs)
+
+            return {
+                "total_reads": len(flat_reads),
+                "save_meta": save_meta,
+                "using_arena": using_arena,
+                "reserved_this_round": reserved_this_round,
+            }
+        except BaseException:
+            _rollback_pages(reserved_this_round + in_flight)
+            raise
+
+    def _extract_tree_saves(self, stage_info: dict) -> dict:
+        """Read saved GDN states/conv windows and KV payloads after a static tree graph replay."""
+        tb = self._tree
+        save_meta = stage_info["save_meta"]
+        if not save_meta:
+            return {}
+        using_arena = stage_info["using_arena"]
+        saved_out: dict[int, dict] = {}
+        for s_pos, sm in enumerate(save_meta):
+            nid = sm["nid"]
+            end_pos = sm["end_pos"]
+            st_S = {}
+            st_conv = {}
+            for i in tb["snap_buf"]:
+                m = self.bb.layers[i].linear_attn
+                kd, cd = m.key_dim, 2 * m.key_dim + m.value_dim
+                st_S[i] = tb["snap_buf"][i][s_pos].clone()
+                win = tb["snap_conv_out"][i][s_pos]  # [4, cd]
+                st_conv[i] = [
+                    win[:, lo:hi].T.clone(memory_format=torch.contiguous_format)
+                    for lo, hi in ((0, kd), (kd, 2 * kd), (2 * kd, cd))
+                ]
+            if using_arena:
+                kv = {"pages": list(sm["res_pages"]) + list(sm["live_pages"])}
+            else:
+                kv = {}
+                res_entry = sm["res_entry"]
+                for i in tb["k_pools"]:
+                    k_parts, v_parts = [], []
+                    if res_entry is not None:
+                        entry, st_r = res_entry
+                        K0, V0 = entry.kv[i]
+                        k_parts.append(K0[:st_r])
+                        v_parts.append(V0[:st_r])
+                    kp, vp = tb["k_pools"][i], tb["v_pools"][i]
+                    for phys_pg in sm["live_pages"]:
+                        k_parts.append(kp[phys_pg * PAGE : (phys_pg + 1) * PAGE])
+                        v_parts.append(vp[phys_pg * PAGE : (phys_pg + 1) * PAGE])
+                    kv[i] = (
+                        k_parts[0].clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=0),
+                        v_parts[0].clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=0),
+                    )
+            saved_out[nid] = {
+                "pos": end_pos,
+                "states": {end_pos: {"S": st_S, "conv": st_conv}},
+                "kv": kv,
+            }
+            if using_arena:
+                saved_out[nid]["_reserved_round_pages"] = list(stage_info.get("reserved_this_round", ()))
+        return saved_out
+
+    def _tree_fits_graph(self, plan, resumes=None, save_nodes=()) -> int | None:
+        """Return the smallest TREE_LADDER rung that fits `plan`, or None to fall back to eager `forward_tree`."""
+        if self.bb.midloop is not None:
+            return None
+        if getattr(plan, "attention", "causal") != "causal":
+            return None
+        if int(plan.page_size) != PAGE:
+            return None
+        T_real = int(plan.packed_tokens)
+        T = _rung(self._tree_ladder, T_real)
+        if T is None:
+            return None
+        if len(plan.levels) > TREE_MAX_LEVELS:
+            return None
+        prefix_levels = [lvl for lvl in plan.levels if not lvl.is_leaf_level]
+        leaf_levels = [lvl for lvl in plan.levels if lvl.is_leaf_level]
+        if len(prefix_levels) > len(TREE_FLAT_LEVELS) or len(leaf_levels) > 1:
+            return None
+        for k_lvl, lvl in enumerate(prefix_levels):
+            if len(lvl.node_ids) > TREE_FLAT_LEVELS[k_lvl]:
+                return None
+        if leaf_levels and len(leaf_levels[0].node_ids) > TREE_MAX_SLOTS - 2:
+            return None
+        if int(plan.num_state_slots) > TREE_MAX_INTERNAL:
+            return None
+        if resumes:
+            unique_keys = {
+                (id(e) if getattr(e, "_radix_key", None) is None else getattr(e, "_radix_key"), int(st))
+                for e, st in resumes.values()
+            }
+            if len(unique_keys) > TREE_MAX_RESUMES:
+                return None
+        if len(save_nodes) > TREE_MAX_SNAPS:
+            return None
+        if int(plan.page_table.size) > TREE_MAX_PAGES:
+            return None
+        total_reads = sum(len(r) for r in plan.branch_read_pos)
+        if total_reads > TREE_MAX_READS:
+            return None
+        kr_rows = int(plan.key_ranges.shape[0])
+        if kr_rows > TREE_SPAN_ROWS or (not plan.has_cached_span0 and kr_rows > 6):
+            return None
+        return T
+
+    @torch.inference_mode()
+    def run_tree(self, plan, arena=None, resumes=None, save_nodes=(), embeds=None, lazy: bool = True):
+        """Execute a TreePlan via static `("tree", T)` / `("mtree", T)` CUDA graph, falling back cleanly to eager."""
+        T = self._tree_fits_graph(plan, resumes=resumes, save_nodes=save_nodes)
+        media = embeds is not None
+        key = ("mtree" if media else "tree", T) if T is not None else None
+        if T is None or self.device.type != "cuda":
+            return self.bb.forward_tree(
+                plan, resumes=resumes, save_nodes=save_nodes, inputs_embeds=embeds, arena=arena
+            )
+        self._tree_buffers(arena=arena, need_emb=media)
+        if key not in self.graphs:
+            if not (lazy and self.capture_tree_rung(T, media=media, arena=arena)):
+                return self.bb.forward_tree(
+                    plan, resumes=resumes, save_nodes=save_nodes, inputs_embeds=embeds, arena=arena
+                )
+        stage_info = self._stage_tree_host(
+            plan, T, arena=arena, resumes=resumes, save_nodes=save_nodes, embeds=embeds
+        )
+        if stage_info is None:
+            return self.bb.forward_tree(
+                plan, resumes=resumes, save_nodes=save_nodes, inputs_embeds=embeds, arena=arena
+            )
+        try:
+            self.graphs[key].replay()
+            hidden = self._tree["tree_out"][: stage_info["total_reads"]].clone()
+            saved_out = self._extract_tree_saves(stage_info)
+            return hidden, saved_out
+        except BaseException:
+            reserved = stage_info.get("reserved_this_round")
+            if reserved and stage_info.get("using_arena") and arena is not None:
+                if hasattr(arena, "release_reserved_pages"):
+                    arena.release_reserved_pages(reserved)
+            raise
+
+    def stage_tree(self, plan):
+        """Stage picklable breadth-first TreePlan metadata ([6/8, T] spans, concatenated page_table, M-RoPE pos3)."""
+        dev = self.device
+        return {
+            "input_ids": torch.as_tensor(plan.input_ids, dtype=torch.long, device=dev),
+            "positions": torch.as_tensor(plan.positions, dtype=torch.long, device=dev),
+            "pos3": None if plan.pos3 is None else torch.as_tensor(plan.pos3, dtype=torch.long, device=dev),
+            "key_ranges": torch.as_tensor(plan.key_ranges, dtype=torch.int32, device=dev),
+            "page_table": torch.as_tensor(plan.page_table, dtype=torch.int32, device=dev),
+            "has_cached_span0": bool(plan.has_cached_span0),
+            "levels": plan.levels,
+            "branch_read_pos": plan.branch_read_pos,
+        }
 
 # SPDX-License-Identifier: Apache-2.0

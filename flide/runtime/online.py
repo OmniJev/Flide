@@ -382,4 +382,106 @@ class Batcher:
             it.future.set_result((out, {"path": path, "round": len(items), "queue_s": t0 - it.t_in,
                                         "forward_s": dt}))
 
+
+class RadixBatcher(Batcher):
+    """Tree-aware Batcher subclass used only when --experimental-prefix-tree is enabled.
+
+    Precomputes 128-bit prefix block hashes and contiguous int32 token arrays on CPU planner threads (both `plan()`
+    and `follow_up()`) so the GPU thread performs ~6 us verified Patricia lookups. Uses incremental O(N * blocks)
+    deduplicated packed-token tracking (`PackedTokenTracker`) to pack shared-rubric bursts into one round when the
+    engine runs tree-deduplicated rounds (or falls back cleanly to raw-token capping otherwise).
+    """
+
+    @staticmethod
+    def _attach_radix_meta(plan):
+        import numpy as np
+
+        from .tree_plan import precompute_prefix_hashes
+
+        prefix = getattr(plan, "prefix", None)
+        if prefix:
+            arr = np.asarray(prefix, dtype=np.int32)
+            media_keys = getattr(plan, "media_keys", None)
+            plan._radix_tokens = arr
+            plan._radix_hashes = precompute_prefix_hashes(arr, media_keys=media_keys)
+        return plan
+
+    def plan(self, request, **options) -> cf.Future:
+        self._planned(1)
+        fut = self._planners.submit(lambda: self._attach_radix_meta(self._format().plan(request, **options)))
+        fut.add_done_callback(lambda f: (f.cancelled() or f.exception() is not None) and self._planned(-1))
+        return fut
+
+    def follow_up(self, request, plan, branches, **options) -> cf.Future:
+        def run():
+            nxt = self._format().follow_up(request, plan, branches, **options)
+            if nxt is not None:
+                self._attach_radix_meta(nxt)
+                self._planned(1)
+            return nxt
+
+        return self._planners.submit(run)
+
+    def _can_dedup_round(self) -> bool:
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return True
+        if not getattr(eng, "experimental_prefix_tree", False):
+            return False
+        # Pack by deduplicated tree tokens only when the engine actually executes single-pass forward_tree!
+        if hasattr(eng, "_supports_tree_forward"):
+            return bool(eng._supports_tree_forward)
+        return hasattr(getattr(eng, "backbone", None), "forward_tree")
+
+    def _cached_start(self, item: _Item) -> int:
+        raw = getattr(item.plan, "tokens", 0)
+        return max(0, raw - item.cost)
+
+    def _take_ordered(self, wait: bool) -> list[_Item]:
+        from .tree_plan import PackedTokenTracker
+
+        if not self._waiting:
+            self._pull(None if wait else 0)
+        dedup = self._can_dedup_round()
+
+        def waiting_tokens() -> int:
+            if not dedup:
+                return sum(it.plan.tokens for it in self._waiting)
+            tr = PackedTokenTracker()
+            for it in self._waiting:
+                tr.add(it.plan, cached_start=self._cached_start(it))
+            return tr.total
+
+        start = time.perf_counter()
+        while waiting_tokens() < self.max_round_tokens:
+            self._pull(0)
+            waited = time.perf_counter() - start
+            limit = max(self.window, self.gather if self._planning > 0 else 0.0)
+            if waited >= limit:
+                break
+            self._pull(min(limit - waited, 0.0005))
+        self._waiting = [it for it in self._waiting if not it.future.cancelled()]
+        rate = self._computed / self._busy if self._busy > 0 else 0.0
+        self._waiting.sort(key=(lambda it: it.t_in + it.cost / rate) if rate > 0 else (lambda it: it.t_in))
+
+        tracker = PackedTokenTracker()
+        chosen: list[_Item] = []
+        raw_total = 0
+        cost = 0
+        for it in self._waiting:
+            st = self._cached_start(it)
+            add = tracker.added_tokens(it.plan, cached_start=st) if dedup else it.plan.tokens
+            next_tok = (tracker.total + add) if dedup else (raw_total + add)
+            if chosen and (next_tok > self.max_round_tokens or it.cost > 2 * max(1, cost)):
+                break
+            if dedup:
+                tracker.add(it.plan, cached_start=st)
+            else:
+                raw_total += add
+            chosen.append(it)
+            cost += it.cost
+        n = len(chosen)
+        items, self._waiting = self._waiting[:n], self._waiting[n:]
+        return items
+
 # SPDX-License-Identifier: Apache-2.0

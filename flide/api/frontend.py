@@ -100,12 +100,14 @@ class RemoteBatcher:
     """The batcher's interface (plan, forward, finish) inside a front end: plan and finish here, forward in a GPU
     process (`requests` holds one queue per replica, `router` picks among them)."""
 
-    def __init__(self, family, fid: int, requests, replies, planners: int, router=None, on_disconnect=None):
+    def __init__(self, family, fid: int, requests, replies, planners: int, router=None, on_disconnect=None,
+                 experimental: bool = False):
         self.family = family
         self.fid = fid
         self.requests = requests
         self.replies = replies
         self.router = router
+        self._experimental = bool(experimental)
         self._replica: dict[int, int] = {}   # id(plan) -> its replica, from plan to forward
         self._sent: dict[cf.Future, tuple[int, int]] = {}
         self._reserved: dict[cf.Future, int] = {}
@@ -154,6 +156,10 @@ class RemoteBatcher:
 
         def run():
             plan = self._format().plan(request, **options)
+            if self._experimental and getattr(plan, "prefix", None):
+                from ..runtime.tree_plan import precompute_prefix_hashes
+
+                plan._radix_hashes = precompute_prefix_hashes(plan.prefix, media_keys=getattr(plan, "media_keys", None))
             with self._lock:
                 self._replica[id(plan)] = r
             return plan
@@ -172,6 +178,10 @@ class RemoteBatcher:
         def run():
             nxt = self._format().follow_up(request, plan, branches, **options)
             if nxt is not None:
+                if self._experimental and getattr(nxt, "prefix", None):
+                    from ..runtime.tree_plan import precompute_prefix_hashes
+
+                    nxt._radix_hashes = precompute_prefix_hashes(nxt.prefix, media_keys=getattr(nxt, "media_keys", None))
                 r = self.router.pick(request.state, _stream_of(request)) if self.router is not None else 0
                 self.requests[r].put(("begin", self.fid))
                 with self._lock:
@@ -196,7 +206,11 @@ class RemoteBatcher:
             self._check_connected()
             self._waiting[rid] = fut
             self._sent[fut] = (rid, r)
-        self.requests[r].put(("plan", self.fid, rid, dataclasses.replace(plan, data=None)))
+        sent = dataclasses.replace(plan, data=None)
+        hashes = getattr(plan, "_radix_hashes", None)
+        if hashes is not None:
+            sent._radix_hashes = hashes
+        self.requests[r].put(("plan", self.fid, rid, sent))
         return fut
 
     def cancel_forward(self, future: cf.Future) -> None:
@@ -308,10 +322,13 @@ def _error_of(line: str) -> BaseException:
 
 
 def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dict, model_name: str, requests, replies,
-                 host: str, port: int, planners: int, access_log: bool, ready=(), route=None, admission=False) -> None:
+                 host: str, port: int, planners: int, access_log: bool, ready=(), route=None, admission=False,
+                 experimental: dict | None = None) -> None:
     import uvicorn
 
     family = formats.get(family_name)(model_dir, **family_options)
+    if experimental and experimental.get("prefix_tree"):
+        family._prefix_tree_media_keys = True
     router = Router(*route[:2], fid, len(requests), *route[2:]) if route is not None else None
     server = None
 
@@ -320,8 +337,10 @@ def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dic
             server.should_exit = True
 
     bridge = RemoteBatcher(family, fid, [_PipeOutbox(writer) for writer in requests], _ReplyInbox(replies), planners,
-                           router, on_disconnect=stop_accepting)
-    app = create_app(types.SimpleNamespace(format=family), model_name=model_name, batcher=bridge,
+                           router, on_disconnect=stop_accepting, experimental=bool(experimental))
+    exp = dict(experimental) if experimental else {}
+    engine_proxy = types.SimpleNamespace(format=family, experimental_features=lambda e=exp: dict(e))
+    app = create_app(engine_proxy, model_name=model_name, batcher=bridge,
                      ready=lambda: bridge.connected() and all(e.is_set() for e in ready),
                      admission=bridge if admission else None)
     config = uvicorn.Config(app, log_level="warning", access_log=access_log, backlog=2048)
@@ -420,6 +439,9 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
             if admission is not None:
                 payload.update(admission.stats())
             payload["sessions"] = sessions.stats() if sessions is not None else None
+            exp = batcher.engine.experimental_features() if hasattr(batcher.engine, "experimental_features") else {}
+            if exp:
+                payload["experimental"] = exp
             replies[fid].put((rid, payload, None))
         elif command == "flush":
             _, fid, rid = msg
@@ -459,7 +481,8 @@ def _dispatch_channels(batcher, channels, admission=None) -> None:
 
 
 def start(n: int, model_dir: str, family_name: str, family_options: dict, model_name: str, host: str, port: int,
-          planners: int, access_log: bool, replicas: int = 1, slack: int = 8, admission: bool = False):
+          planners: int, access_log: bool, replicas: int = 1, slack: int = 8, admission: bool = False,
+          experimental: dict | None = None):
     """Start n front ends for `replicas` GPU processes (they serve /health as "loading" until every replica is up);
     returns what `serve` or `serve_replicas` needs (the routing arrays last, None with one replica)."""
     ctx = mp.get_context("spawn")
@@ -478,7 +501,7 @@ def start(n: int, model_dir: str, family_name: str, family_options: dict, model_
             replica_channels.append((request_reader, reply_writer))
         proc = ctx.Process(target=run_frontend, name=f"flide-front-{fid}", daemon=True,
                            args=(fid, model_dir, family_name, family_options, model_name, requests, replies, host, port,
-                                 planners, access_log, ready, route, admission))
+                                 planners, access_log, ready, route, admission, experimental))
         proc.start()
         procs.append(proc)
         for connection in requests + replies:

@@ -86,9 +86,10 @@ def freeze_heap() -> None:
 def build_batcher(engine_options: dict, batcher_options: dict):
     """Load the model and start its batcher (in the GPU process of a replica)."""
     from ..runtime.engine import Engine
-    from ..runtime.online import Batcher
+    from ..runtime.online import Batcher, RadixBatcher
 
-    batcher = Batcher(Engine(**engine_options), **batcher_options)
+    cls = RadixBatcher if engine_options.get("experimental_prefix_tree") else Batcher
+    batcher = cls(Engine(**engine_options), **batcher_options)
     freeze_heap()
     return batcher
 
@@ -142,6 +143,12 @@ def run(args) -> None:
             args.session_cache_gb = "auto"
         if args.session_min_tokens is None:   # agent conversations are often shorter than the default floor
             args.session_min_tokens = 256
+    try:
+        settings.validate_prefix_tree_options(
+            args.experimental_prefix_tree, args.session_mark_dtype, args.batch_invariant
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     model_dir = resolve_model(args.model)
     family = formats.detect(model_dir, model_config(model_dir), args.format)
     if args.replicas > 1:
@@ -154,6 +161,7 @@ def run(args) -> None:
         refused = [flag for on, flag in ((args.frontends > 0, "--frontends"), (args.replicas > 1, "--replicas"),
                                          (args.tp > 1, "--tp"),
                                          (args.vllm_kv, "--vllm-kv"), (args.quantize == "int8", "--quantize int8"),
+                                         (args.experimental_prefix_tree, "--experimental-prefix-tree"),
                                          (args.session_cache_gb, "--session-cache-gb")) if on]
         if refused:
             raise SystemExit(f"--lora does not run with {', '.join(refused)} yet")
@@ -161,12 +169,19 @@ def run(args) -> None:
             raise SystemExit(f"--lora: the {family.name} release serves adapters merged into its weights")
         taken = {args.name or default_name(args.model), "jev-latest", *family.aliases}
         loras = lora_dirs(args.lora, model_dir, taken)
+    if args.experimental_prefix_tree and not args.session_cache_gb:
+        args.session_cache_gb = "auto"
     options = {"calibration": args.calibration, "max_branch_tokens": args.max_branch_tokens,
                "max_request_tokens": args.max_request_tokens, "media_root": args.media_root,
                "allow_media_urls": args.allow_media_urls or None,
                **parse_kv(args.format_arg)}
     options = {k: v for k, v in options.items() if v is not None}
     name = args.name or default_name(args.model)
+    exp_kw = (
+        {"experimental": {"prefix_tree": True, "session_mark_dtype": args.session_mark_dtype}}
+        if args.experimental_prefix_tree
+        else {}
+    )
     if args.replicas > 1:   # one GPU process per replica, each loading the model on its own GPUs
         from . import frontend
 
@@ -174,13 +189,16 @@ def run(args) -> None:
         fronts = frontend.start(args.frontends or 2 * args.replicas, model_dir, family.name,
                                 _family_options(family, options), name, args.host, args.port, args.planners,
                                 args.access_log, replicas=args.replicas, slack=args.route_slack,
-                                admission=admission is not None)
+                                admission=admission is not None, **exp_kw)
         engine_options = dict(model=model_dir, format=family.name, device="cuda:0", dtype=args.dtype, budget=args.budget,
                               backbone_options={"cuda_graphs": not args.no_cuda_graphs, "quantize": args.quantize,
                                                 "tp": args.tp},
                               session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                               prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant,
-                              stream_cache_gb=args.stream_cache_gb, **_family_options(family, options))
+                              stream_cache_gb=args.stream_cache_gb,
+                              experimental_prefix_tree=args.experimental_prefix_tree,
+                              session_mark_dtype=args.session_mark_dtype,
+                              **_family_options(family, options))
         batcher_options = dict(planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
         limits = (args.max_running_requests, args.max_queued_requests) if admission is not None else None
         return frontend.serve_replicas(functools.partial(build_batcher, engine_options, batcher_options), gpus, fronts,
@@ -190,7 +208,8 @@ def run(args) -> None:
         from . import frontend
 
         fronts = frontend.start(args.frontends, model_dir, family.name, _family_options(family, options), name,
-                                args.host, args.port, args.planners, args.access_log, admission=admission is not None)
+                                args.host, args.port, args.planners, args.access_log, admission=admission is not None,
+                                **exp_kw)
     union = None
     if loras:   # the adapters' LoRA beside the base weights, read once, one adapter in their slots at a time
         from .. import lora
@@ -216,10 +235,14 @@ def run(args) -> None:
                                       **shared},
                     session_cache_gb=args.session_cache_gb, session_min_tokens=args.session_min_tokens,
                     prefill_chunk=args.prefill_chunk, batch_invariant=args.batch_invariant, adapters=union,
-                    stream_cache_gb=args.stream_cache_gb, **_family_options(family, options))
-    from ..runtime.online import Batcher
+                    stream_cache_gb=args.stream_cache_gb,
+                    experimental_prefix_tree=args.experimental_prefix_tree,
+                    session_mark_dtype=args.session_mark_dtype,
+                    **_family_options(family, options))
+    from ..runtime.online import Batcher, RadixBatcher
 
-    batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+    batcher_cls = RadixBatcher if args.experimental_prefix_tree else Batcher
+    batcher = batcher_cls(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
     others = {}
     for n, d in loras.items():   # each with its own family, prompts and heads; the calibration file next to it
         fam = formats.detect(d, model_config(d), None)
@@ -295,6 +318,12 @@ def add_parser(sub) -> None:
                    help="GPU memory for the states of live streams (stream_id); past it the streams fed least recently are let go")
     s.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
+    s.add_argument("--experimental-prefix-tree", action="store_true",
+                   help="[experimental] enable single-pass prefix-tree forking and Patricia RadixKVArena (default off; "
+                        "keeps default 2-span kernels untouched and stores bit-exact fp32 checkpoints)")
+    s.add_argument("--session-mark-dtype", default="fp32", choices=["fp32", "bf16"],
+                   help="[experimental] Gated DeltaNet checkpoint precision for --experimental-prefix-tree: fp32 "
+                        "(default, bit-exact) or bf16 (opt-in, 2x smaller mark HBM; refused with --batch-invariant)")
     s.add_argument("--prefill-chunk", type=int, default=0,
                    help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5 without --tp; with CUDA graphs on, the packed path takes prefixes past 16384 tokens")
     s.add_argument("--vllm-kv", default=None, metavar="DIR",

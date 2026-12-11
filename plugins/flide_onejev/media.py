@@ -15,9 +15,11 @@ pre-extracted stills; `fps` sets the timestamps the model sees (default 1.0, as 
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import re
+import struct
 import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
@@ -165,5 +167,165 @@ def processor_kwargs(images, videos, metas) -> dict:
         kw["video_metadata"] = metas
         kw["videos_kwargs"] = dict(VIDEOS_KWARGS)
     return kw
+
+
+# ---- [experimental] Fast media-byte hashing & lazy header dimensions for RadixKVArena -----------
+
+
+def lazy_image_size(raw: bytes) -> tuple[int, int] | None:
+    """Read (width, height) from PNG/JPEG/WEBP headers in < 0.05 ms without decoding pixel data.
+
+    Returns None when the format is unrecognized so callers fall back cleanly to PIL.Image.open().size.
+    """
+    n = len(raw)
+    if n >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", raw[16:24])
+        return int(w), int(h)
+    if n >= 4 and raw[:2] == b"\xff\xd8":
+        i = 2
+        while i + 4 < n:
+            if raw[i] != 0xFF:
+                break
+            while i < n and raw[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw[i]
+            i += 1
+            if marker in (0xD8, 0xD9):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw[i : i + 2])[0]
+            if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= n:
+                h, w = struct.unpack(">HH", raw[i + 3 : i + 7])
+                return int(w), int(h)
+            if seg_len < 2:
+                break
+            i += seg_len
+    if n >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        chunk = raw[12:16]
+        if chunk == b"VP8X" and n >= 30:
+            w = 1 + int.from_bytes(raw[24:27], "little")
+            h = 1 + int.from_bytes(raw[27:30], "little")
+            return w, h
+        if chunk == b"VP8 " and n >= 30 and raw[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", raw[26:30])
+            return int(w & 0x3FFF), int(h & 0x3FFF)
+    return None
+
+
+def media_digest_bytes(
+    ref: Any,
+    root: str | Path | None = None,
+    allow_paths: bool = True,
+    allow_urls: bool = False,
+) -> tuple[bytes, tuple[int, int] | None]:
+    """Compute a 128-bit blake2b digest over raw compressed media bytes (~0.1 ms) plus lazy (W, H) if available.
+
+    Enforces `settings.max_media_bytes` and converts `OSError` to `MediaError` (HTTP 422) mirroring `open_image()`.
+    Note: when `allow_urls=True`, `http(s)` references hash only the URL string (`b"url:" + url`), not fetched bytes;
+    cache-key callers that cannot tolerate mutable URLs should keep `allow_urls=False`.
+    """
+    cap = settings.max_media_bytes
+
+    if isinstance(ref, dict):
+        if ref.get("type") == "video" and isinstance(ref.get("frames"), list):
+            try:
+                fps = float(ref.get("fps") or 1.0)
+            except (TypeError, ValueError):
+                fps = math.nan
+            if not (math.isfinite(fps) and fps > 0):
+                raise MediaError(f"video fps {ref.get('fps')!r} is not a positive number")
+            h = hashlib.blake2b(digest_size=16)
+            h.update(f"video:fps={fps:g}:".encode())
+            first_sz = None
+            for frame in ref["frames"]:
+                fd, fsz = media_digest_bytes(frame, root=root, allow_paths=allow_paths, allow_urls=allow_urls)
+                h.update(fd)
+                if first_sz is None:
+                    first_sz = fsz
+            return h.digest(), first_sz
+        if "data" in ref:
+            raw = media_bytes(str(ref["data"]))
+            return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+        for key in ("image", "url", "path"):
+            if key in ref:
+                return media_digest_bytes(ref[key], root=root, allow_paths=allow_paths, allow_urls=allow_urls)
+        raise MediaError("image reference needs one of path, url or data")
+
+    if hasattr(ref, "tobytes") and hasattr(ref, "size") and hasattr(ref, "mode"):
+        h = hashlib.blake2b(digest_size=16)
+        w, ht = ref.size
+        h.update(f"pil:{ref.mode}:{w}x{ht}:".encode())
+        h.update(ref.tobytes())
+        return h.digest(), (int(w), int(ht))
+
+    if isinstance(ref, (bytes, bytearray, memoryview)):
+        nbytes = ref.nbytes if isinstance(ref, memoryview) else len(ref)
+        if nbytes > cap:
+            raise MediaError(f"media payload is larger than {cap / 2 ** 20:g} MiB")
+        raw = bytes(ref)
+        return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+
+    if isinstance(ref, str):
+        if ref.startswith("data:"):
+            raw = media_bytes(ref)
+            return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+        if ref.startswith(("http://", "https://")):
+            if not allow_urls:
+                raise MediaError("media URLs are not fetched by this server; send base64 data")
+            h = hashlib.blake2b(b"url:" + ref.encode("utf-8"), digest_size=16)
+            return h.digest(), None
+        if not allow_paths:
+            raise MediaError("local paths are not accepted by this server; send base64 data")
+        p = Path(ref)
+        if root is not None:
+            base = Path(root).resolve()
+            p = (p if p.is_absolute() else base / p).resolve()
+            if base not in p.parents:
+                raise MediaError(f"path {ref!r} is outside the media root")
+        try:
+            if p.stat().st_size > cap:
+                raise MediaError(f"{ref!r} is larger than {cap / 2 ** 20:g} MiB")
+            raw = p.read_bytes()
+        except OSError as exc:
+            raise MediaError(f"could not read {ref!r}: {exc.strerror or exc}") from None
+        return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+
+    raise MediaError(f"cannot hash media reference of type {type(ref).__name__}")
+
+
+def compute_media_block_keys(
+    tokens: Sequence[int],
+    media_spans: Sequence[tuple[int, int, bytes]],
+    page_size: int = 64,
+) -> dict[int, bytes]:
+    """Map every `page_size`-token block overlapping any `(start_tok, end_tok, digest)` span to a deterministic salt.
+
+    Ensures two requests carrying identical `<|image_pad|>` token IDs for different screenshots never share a radix edge.
+    """
+    per_block: dict[int, list[bytes]] = {}
+    n_blocks = len(tokens) // page_size
+    for lo, hi, digest in media_spans:
+        if hi <= lo:
+            continue
+        b_lo = max(0, lo // page_size)
+        b_hi = min(n_blocks - 1, (hi - 1) // page_size)
+        for b in range(b_lo, b_hi + 1):
+            ov_lo = max(lo, b * page_size) - b * page_size
+            ov_hi = min(hi, (b + 1) * page_size) - b * page_size
+            per_block.setdefault(b, []).append(f"{ov_lo}:{ov_hi}:".encode() + bytes(digest))
+
+    out: dict[int, bytes] = {}
+    for b, parts in per_block.items():
+        if len(parts) == 1:
+            out[b] = parts[0]
+        else:
+            h = hashlib.blake2b(digest_size=16)
+            for p in parts:
+                h.update(p)
+            out[b] = h.digest()
+    return out
 
 # SPDX-License-Identifier: Apache-2.0
