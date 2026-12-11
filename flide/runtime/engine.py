@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import gc
+import inspect
 import json
 import logging
 import random
@@ -258,7 +259,8 @@ class Engine:
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share: "Engine | None" = None, adapter: str | None = None, prefill_chunk: int = 0,
-                 stream_cache_gb: float = 2.0, **format_options):
+                 stream_cache_gb: float = 2.0,
+                 experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32", **format_options):
         """`device`: cuda:N (default cuda:0); "mlx", the default on a Mac, is the MLX engine (`__new__`); NAME:N, the
         device of the platform a package registers as NAME (`platforms`), which loads the backbone.
         `batch_invariant`: the batch-invariant products for every engine of the process (`settings`). `adapters`:
@@ -278,6 +280,10 @@ class Engine:
         if prefill_chunk < 0 or prefill_chunk % 64:
             raise ValueError(f"prefill_chunk {prefill_chunk}: a multiple of 64 tokens, or 0 to run prefixes whole")
         self.prefill_chunk = prefill_chunk
+        self.experimental_prefix_tree = bool(experimental_prefix_tree)
+        self.session_mark_dtype = settings.validate_prefix_tree_options(
+            self.experimental_prefix_tree, session_mark_dtype, batch_invariant
+        )
         refuse_invariant_quantized(batch_invariant, backbone_options)
         if batch_invariant:
             settings.batch_invariant = True
@@ -341,11 +347,16 @@ class Engine:
         elif tp_size > 1:   # rank 0 here, the other ranks in worker processes (runtime/tp.py)
             if adapters is not None:
                 raise ValueError("several LoRA adapters do not run under tensor parallelism yet")
-            if session_cache_gb == "auto" or session_cache_gb > 0:
-                raise ValueError("tensor parallel runs without the session cache")
+            if (session_cache_gb == "auto" or session_cache_gb > 0) and not self.experimental_prefix_tree:
+                raise ValueError("tensor parallel runs without the session cache (enable --experimental-prefix-tree "
+                                 "for Rank-0 lockstep RadixKVArena)")
             from . import tp
 
-            self.backbone = tp.launch(config.model_type, self.model_dir, device, dtype, tp_size, options)
+            tp_kw: dict[str, Any] = {}
+            if self.experimental_prefix_tree:
+                tp_kw["experimental_prefix_tree"] = True
+                tp_kw["session_mark_dtype"] = self.session_mark_dtype
+            self.backbone = tp.launch(config.model_type, self.model_dir, device, dtype, tp_size, options, **tp_kw)
         else:
             from .. import lora
 
@@ -386,21 +397,53 @@ class Engine:
             log.info("the %s family reads its prefix both ways (attention %r), so a saved state cannot resume it: the "
                      "session cache is off", family.name, needs)
             auto, session_cache_gb = False, 0.0
+        if (auto or session_cache_gb > 0) and tp_size > 1:
+            local_bb = getattr(self.backbone, "_local", self.backbone)
+            if not hasattr(local_bb, "radix_apply_step_plan"):
+                log.warning("tensor parallel %s backbone has no worker-rank RadixKVArena yet: disabling session cache",
+                            config.model_type)
+                auto, session_cache_gb = False, 0.0
         if auto or session_cache_gb > 0:
-            from .session import SessionCache
-
             if session_min_tokens is None:
                 session_min_tokens = session_floor(self.backbone)
                 log.info("session cache saves prefixes of %d tokens or more (--session-min-tokens sets it)",
                          session_min_tokens)
-            self.sessions = SessionCache(0 if auto else int(session_cache_gb * 2 ** 30), min_tokens=session_min_tokens)
+            budget_bytes = 0 if auto else int(session_cache_gb * 2 ** 30)
+            if self.experimental_prefix_tree:
+                from .radix_arena import RadixKVArena
+
+                self.sessions = RadixKVArena(
+                    budget_bytes=budget_bytes,
+                    min_tokens=session_min_tokens,
+                    mark_dtype=self.session_mark_dtype,
+                    device=self.backbone.device,
+                    dtype=getattr(self.backbone, "dtype", None),
+                )
+                log.info("[experimental] prefix-tree RadixKVArena enabled (mark_dtype=%s, min_tokens=%d)",
+                         self.session_mark_dtype, session_min_tokens)
+            else:
+                from .session import SessionCache
+
+                self.sessions = SessionCache(budget_bytes, min_tokens=session_min_tokens)
         if int8:
             self._quantize_int8()
         graphs = getattr(self.backbone, "request_graphs", lambda: None)()
         if kernels:
             kcache.tune()
+        limit = None if capture is True else capture
+        defer_tree_capture = bool(getattr(self.sessions, "layer_shapes", None))
+        # On CUDA, skip ~7 GiB _tree_buffers() when _run_tree is inactive (e.g. TP>1 without worker arena,
+        # bidirectional formats, or session cache disabled). Non-CUDA backends (e.g. TPU) manage their own
+        # prefix-tree arena inside capture_tree() even when session_states=False (self.sessions is None).
+        bb_dev = self.backbone.device
+        dev_type = bb_dev.type if isinstance(bb_dev, torch.device) else str(bb_dev).split(":", 1)[0]
+        can_capture_tree = (
+            graphs is not None
+            and self.experimental_prefix_tree
+            and hasattr(graphs, "capture_tree")
+            and (dev_type != "cuda" or (self.sessions is not None and self._supports_tree_forward))
+        )
         if graphs is not None and capture is not False:
-            limit = None if capture is True else capture
             # flat graphs take text and media requests alone or together; the sequence, branch and continuation
             # graphs are for sessions (and requests the flat graphs do not take, captured when first needed)
             if hasattr(graphs, "capture_flat"):
@@ -413,13 +456,16 @@ class Engine:
                 graphs.capture_sessions()
             if self.sessions is not None and hasattr(graphs, "capture_sflat"):
                 graphs.capture_sflat()
-        n_graphs = len(getattr(graphs, "graphs", None) or {}) if graphs is not None else 0
+            # R1: In compat mode (no physical layer_shapes on arena), capture tree graphs BEFORE mem_graphs / _auto_cache
+            # so _tree_buffers() and captured tree graphs are accounted for before sizing self.sessions.budget.
+            if can_capture_tree and not defer_tree_capture:
+                graphs.capture_tree(max_tokens=limit)
         mem_graphs = _gib(self.backbone.device)
         self._capture_on = capture is not False
         if self.sessions is not None and not auto:
             if hasattr(self.backbone, "kv_arena"):
                 self._attach_store(self.sessions.budget)
-            else:
+            elif not getattr(self.sessions, "uses_vmm", False):
                 reserve(self.sessions.budget, self.backbone.device)
         if capture is not False:
             if kernels:
@@ -427,6 +473,13 @@ class Engine:
             self.warmup()
         if auto:
             self.sessions.budget = self._auto_cache()
+        # S1/R1: When physical arena pools exist (layer_shapes populated), bind finalized pools and capture AFTER auto_cache.
+        if can_capture_tree and defer_tree_capture:
+            if self.sessions is not None and tp_size == 1 and hasattr(graphs, "attach_tree_arena"):
+                graphs.attach_tree_arena(self.sessions)
+            if capture is not False:
+                graphs.capture_tree(max_tokens=limit)
+        n_graphs = len(getattr(graphs, "graphs", None) or {}) if graphs is not None else 0
         if kernels:
             kcache.progress(False)
         log.info("loaded %s as %s on %s in %.1fs", self.model_dir, family.name, config.model_type,
@@ -468,6 +521,8 @@ class Engine:
         self._budget_given = budget is not None or share._budget_given
         self.prefill_chunk = self.prefill_chunk or share.prefill_chunk
         self.sessions = None
+        self.experimental_prefix_tree = share.experimental_prefix_tree
+        self.session_mark_dtype = share.session_mark_dtype
         self._capture_on = share._capture_on
         log.info("loaded %s as %s, LoRA adapter %s on the backbone of %s", self.model_dir, family.name, self.adapter,
                  share.model_dir)
@@ -620,8 +675,11 @@ class Engine:
                     if self.sessions.store is not None:   # the tokens it keeps, so an agent's next save replaces it
                         pre = pre[:max(saved["states"])]
                     resume = mb.pieces[j].job.resume   # a chunk's state stands for the entry its plan resumed from
-                    self.sessions.insert(Entry(pre, saved["states"], saved["kv"]),
-                                         parent=getattr(resume, "origin", resume))
+                    self._session_insert(
+                        Entry(pre, saved["states"], saved["kv"]),
+                        plan=plans[mb.pieces[j].request],
+                        parent=getattr(resume, "origin", resume),
+                    )
             ys = []
             for g in batch.groups:
                 h = hidden[g.layer][g.start: g.end]
@@ -761,6 +819,15 @@ class Engine:
         """Sessions take text-only plans whose reads all fall inside the branches."""
         return self.sessions is not None and self._resumable(plan)
 
+    def experimental_features(self) -> dict[str, Any]:
+        """Experimental flags active on this engine, reported in /v1/models and /stats."""
+        if not getattr(self, "experimental_prefix_tree", False):
+            return {}
+        return {
+            "prefix_tree": True,
+            "session_mark_dtype": getattr(self, "session_mark_dtype", "fp32"),
+        }
+
     def _resumable(self, plan: Plan) -> bool:
         """A plan whose prefix may resume from a saved state: text only, causal, every read inside the branches, on a
         backbone that saves and resumes states."""
@@ -777,6 +844,308 @@ class Engine:
         shortest = min(len(s) for s in plan.suffixes)
         return all(p < 0 and -p <= shortest for b in range(len(plan.suffixes)) for r in plan.branch_reads(b)
                    for p in r.positions)
+
+    def _session_peek(self, plan: Plan) -> int:
+        if self.sessions is None:
+            return 0
+        if getattr(self, "experimental_prefix_tree", False):
+            toks = getattr(plan, "_radix_tokens", plan.prefix)
+            return self.sessions.peek(
+                toks,
+                media_keys=getattr(plan, "media_keys", None),
+                precomputed_hashes=getattr(plan, "_radix_hashes", None),
+                require_mark=True,
+            )
+        return self.sessions.peek(plan.prefix)
+
+    def _session_match(self, plan: Plan):
+        if getattr(self, "experimental_prefix_tree", False):
+            toks = getattr(plan, "_radix_tokens", plan.prefix)
+            return self.sessions.match(
+                toks,
+                media_keys=getattr(plan, "media_keys", None),
+                precomputed_hashes=getattr(plan, "_radix_hashes", None),
+            )
+        return self.sessions.match(plan.prefix)
+
+    def _session_insert(self, entry, plan: Plan | None = None, parent=None) -> None:
+        if getattr(self, "experimental_prefix_tree", False) and hasattr(self.sessions, "insert_prefix"):
+            self.sessions.insert(
+                entry,
+                parent=parent,
+                media_keys=getattr(plan, "media_keys", None) if plan is not None else None,
+                precomputed_hashes=getattr(plan, "_radix_hashes", None) if plan is not None else None,
+            )
+            return
+        self.sessions.insert(entry, parent=parent)
+
+    @property
+    def _supports_tree_forward(self) -> bool:
+        """True only when --experimental-prefix-tree is on, non-TP, non-batch-invariant, and backbone has forward_tree."""
+        bb = getattr(self, "backbone", None)
+        return (
+            bool(getattr(self, "experimental_prefix_tree", False))
+            and not settings.batch_invariant
+            and bb is not None
+            and hasattr(bb, "forward_tree")
+            and getattr(bb, "midloop", None) is None
+            and getattr(bb, "tp", None) is None
+            and getattr(bb, "_link", None) is None
+        )
+
+    @staticmethod
+    def _tree_descendant_reqs(nid: int, nodes) -> list[int]:
+        """All unique request indices reachable at or below `nid` in a TreePlan."""
+        seen: list[int] = []
+        seen_set: set[int] = set()
+        children_by_parent: dict[int, list[int]] = {}
+        for other in nodes:
+            if other.parent_id >= 0:
+                children_by_parent.setdefault(other.parent_id, []).append(other.node_id)
+        stack = [nid]
+        while stack:
+            cid = stack.pop()
+            cnode = nodes[cid]
+            for ri in cnode.request_indices:
+                if ri not in seen_set:
+                    seen_set.add(ri)
+                    seen.append(ri)
+            stack.extend(children_by_parent.get(cid, ()))
+        return seen
+
+    def _plan_tree_round(self, plans: Sequence[Plan], matches=None, save_marks=None):
+        """Build a single-pass breadth-first TreePlan for a round of plans under --experimental-prefix-tree."""
+        from .tree_plan import TreeRequest, build_tree_plan
+
+        page_size = getattr(self.sessions, "page_size", 64) if self.sessions is not None else 64
+        # Assign synthetic non-zero page IDs per unique cached prefix key in compat mode; use real physical pages
+        # when RadixKVArena has static k_pools/v_pools attached.
+        entry_pages: dict[Any, tuple[int, ...]] = {}
+        next_pg = 1
+        reqs = []
+        for idx, p in enumerate(plans):
+            entry, start = matches[idx] if matches is not None else (None, 0)
+            cpages: tuple[int, ...] = ()
+            if entry is not None and start > 0 and start % page_size == 0:
+                n_pg = start // page_size
+                if isinstance(getattr(entry, "kv", None), dict) and "pages" in entry.kv:
+                    cpages = tuple(int(pg) for pg in entry.kv["pages"][:n_pg])
+                else:
+                    key = getattr(entry, "_radix_key", id(entry))
+                    if key not in entry_pages:
+                        entry_pages[key] = tuple(range(next_pg, next_pg + n_pg))
+                        next_pg += n_pg
+                    cpages = entry_pages[key]
+            else:
+                start = 0
+            reqs.append(
+                TreeRequest(
+                    prefix=p.prefix,
+                    suffixes=p.suffixes,
+                    start=start,
+                    cached_pages=cpages,
+                    media_keys=getattr(p, "media_keys", None),
+                    block_hashes=getattr(p, "_radix_hashes", None),
+                    positions=p.positions,
+                    offset=p.offset if (p.positions is not None or p.offset) else None,
+                    save_mark=int(save_marks[idx]) if save_marks is not None else 0,
+                )
+            )
+        return build_tree_plan(reqs, page_size=page_size)
+
+    def _run_tree(self, plans: Sequence[Plan], skip: set) -> dict:
+        """Single-pass breadth-first prefix-tree execution for shared-prefix rounds.
+
+        Active only when --experimental-prefix-tree is enabled and the backbone implements `forward_tree`. Runs
+        shared trunks through static `("tree", T)` CUDA graphs (or eager `forward_tree` fallback) and caches
+        trunks in RadixKVArena.
+        """
+        if not self._supports_tree_forward or self.sessions is None:
+            return {}
+        cand_idx: list[int] = []
+        for i, p in enumerate(plans):
+            if i in skip or p is None or not p.prefix or not p.suffixes:
+                continue
+            if not self._sflat_reads_ok(p) or p.branch_media is not None or _blocks(p):
+                continue
+            cand_idx.append(i)
+        if not cand_idx:
+            return {}
+
+        if len(cand_idx) < 2:
+            return {}
+        sub_plans = [plans[i] for i in cand_idx]
+        page_size = getattr(self.sessions, "page_size", 64)
+
+        # Pre-check intra-round sharing with read-only _session_peek BEFORE calling _session_match so non-sharing
+        # text rounds never double-count cache hits/misses/saved_tokens or spuriously promote probation entries!
+        from .tree_plan import PackedTokenTracker
+
+        peeks = [self._session_peek(p) for p in sub_plans]
+        tracker = PackedTokenTracker(page_size=page_size)
+        raw_after_cache = 0
+        for p, st in zip(sub_plans, peeks):
+            raw_after_cache += max(0, len(p.prefix) - st) + sum(len(s) for s in p.suffixes)
+            tracker.add(p, cached_start=st)
+        # Also admit warm bursts where >= 2 requests share the same page-aligned cached trunk (with live tails)
+        # so all tails run together in one tree replay instead of N sequential sflat replays.
+        if tracker.total >= raw_after_cache:
+            shared_cached = False
+            seen_by_st: dict[int, list[list[int]]] = {}
+            for p, st in zip(sub_plans, peeks):
+                if st > 0 and st % page_size == 0 and st < len(p.prefix):
+                    pre_slice = p.prefix[:st] if isinstance(p.prefix, list) else list(p.prefix[:st])
+                    prevs = seen_by_st.setdefault(st, [])
+                    if any(prev == pre_slice for prev in prevs):
+                        shared_cached = True
+                        break
+                    prevs.append(pre_slice)
+            if not shared_cached:
+                return {}
+
+        matches = [self._session_match(p) for p in sub_plans]
+        tree_plan = self._plan_tree_round(sub_plans, matches=matches)
+        if tree_plan.packed_tokens >= tree_plan.raw_tokens:
+            cached_groups: dict[tuple[int, tuple[int, ...]], int] = {}
+            for nd in tree_plan.nodes:
+                if nd.parent_id == -1 and nd.cached_start > 0 and nd.stream_hi > nd.stream_lo:
+                    cg_key = (nd.cached_start, nd.cached_pages)
+                    cached_groups[cg_key] = cached_groups.get(cg_key, 0) + 1
+            if not any(cnt >= 2 for cnt in cached_groups.values()):
+                return {}
+
+        # Pin matched entries during forward and build root-node resume map (including shared cached trunks whose
+        # own request_indices is empty because all requests descended into children).
+        self.sessions.pinned.update(id(e) for e, st in matches if e is not None and st > 0)
+        try:
+            resumes = {}
+            page_size = int(tree_plan.page_size)
+            for nd in tree_plan.nodes:
+                if nd.parent_id == -1 and nd.cached_start > 0:
+                    desc = self._tree_descendant_reqs(nd.node_id, tree_plan.nodes)
+                    if desc:
+                        ri = desc[0]
+                        entry, st = matches[ri]
+                        if entry is not None and st == nd.cached_start:
+                            resumes[nd.node_id] = (entry, st)
+
+            # Save shared trunks (reached by >= 2 distinct requests) at page-aligned marks.
+            save_nodes = []
+            save_owners: dict[int, int] = {}
+            for nd in tree_plan.nodes:
+                if nd.is_leaf:
+                    continue
+                end_pos = nd.pos_start + (nd.stream_hi - nd.stream_lo)
+                if end_pos < self.sessions.min_tokens or end_pos % page_size != 0:
+                    continue
+                desc = self._tree_descendant_reqs(nd.node_id, tree_plan.nodes)
+                if not desc:
+                    continue
+                if len(desc) >= 2:
+                    save_nodes.append(nd.node_id)
+                    save_owners[nd.node_id] = desc[0]
+
+            graphs = getattr(self.backbone, "request_graphs", lambda: None)()
+            if graphs is not None and hasattr(graphs, "run_tree"):
+                hidden, saved_out = graphs.run_tree(
+                    tree_plan,
+                    arena=self.sessions,
+                    resumes=resumes or None,
+                    save_nodes=save_nodes,
+                )
+            else:
+                fwd_kw: dict[str, Any] = {"resumes": resumes or None, "save_nodes": save_nodes}
+                try:
+                    sig = inspect.signature(self.backbone.forward_tree)
+                    if "arena" in sig.parameters or any(
+                        par.kind == inspect.Parameter.VAR_KEYWORD for par in sig.parameters.values()
+                    ):
+                        fwd_kw["arena"] = self.sessions
+                except (TypeError, ValueError):
+                    pass
+                hidden, saved_out = self.backbone.forward_tree(tree_plan, **fwd_kw)
+
+            # Insert saved trunks into RadixKVArena in topological order (ancestors before descendants) so shared
+            # pre-reserved pages are committed once and never double-freed or leaked on tight budgets!
+            if saved_out:
+                ordered_saved = sorted(saved_out.items(), key=lambda kv: (kv[1]["pos"], kv[0]))
+                round_reserved: set[int] = set()
+                for _, rec in ordered_saved:
+                    round_reserved.update(int(p) for p in rec.get("_reserved_round_pages", ()))
+                committed_nodes = []
+                committed_reserved: set[int] = set()
+                failed_reserved: set[int] = set()
+                released_reserved: set[int] = set()
+                try:
+                    for nid, rec in ordered_saved:
+                        end_pos = rec["pos"]
+                        owner_ri = save_owners.get(nid)
+                        if owner_ri is None:
+                            continue
+                        owner_plan = sub_plans[owner_ri]
+                        parent_entry = matches[owner_ri][0]
+                        kv_rec = rec["kv"]
+                        if (
+                            isinstance(kv_rec, dict)
+                            and "pages" in kv_rec
+                            and hasattr(self.sessions, "insert_prefix")
+                        ):
+                            node_pages = [int(p) for p in kv_rec["pages"]]
+                            node_reserved = [
+                                p for p in node_pages
+                                if p in round_reserved and p not in committed_reserved
+                            ]
+                            # R2: If an ancestor save failed and freed shared pages, skip descendant cleanly without aliasing.
+                            if any(p in failed_reserved for p in node_pages):
+                                to_release = [p for p in node_reserved if p not in released_reserved]
+                                if to_release and hasattr(self.sessions, "release_reserved_pages"):
+                                    self.sessions.release_reserved_pages(to_release)
+                                released_reserved.update(to_release)
+                                failed_reserved.update(node_reserved)
+                                continue
+                            inserted = self.sessions.insert_prefix(
+                                list(owner_plan.prefix[:end_pos]),
+                                pages=node_pages,
+                                mark_states=rec["states"],
+                                media_keys=getattr(owner_plan, "media_keys", None),
+                                precomputed_hashes=getattr(owner_plan, "_radix_hashes", None),
+                                promoted=parent_entry is not None,
+                                pages_reserved=True,
+                                reserved_pages=node_reserved,
+                            )
+                            if inserted is None:
+                                failed_reserved.update(node_reserved)
+                                released_reserved.update(node_reserved)
+                            else:
+                                committed_reserved.update(node_reserved)
+                                if hasattr(self.sessions, "_pin_chain_to_root"):
+                                    # Pin committed ancestor during this round so a deeper save cannot evict it.
+                                    self.sessions._pin_chain_to_root(inserted)
+                                    committed_nodes.append(inserted)
+                        else:
+                            entry = Entry(list(owner_plan.prefix[:end_pos]), rec["states"], kv_rec)
+                            self._session_insert(entry, plan=owner_plan, parent=parent_entry)
+                finally:
+                    for node_c in committed_nodes:
+                        self.sessions._unpin_chain_to_root(node_c)
+                    untouched = [
+                        p for p in round_reserved
+                        if p not in committed_reserved and p not in released_reserved
+                    ]
+                    if untouched and hasattr(self.sessions, "release_reserved_pages"):
+                        self.sessions.release_reserved_pages(untouched)
+
+            out = {}
+            at = 0
+            for local_i, orig_i in enumerate(cand_idx):
+                n_br = len(plans[orig_i].suffixes)
+                head = plans[orig_i].branch_reads(0)[0].head
+                sl = hidden[at : at + n_br]
+                out[orig_i] = self.heads[head](sl) if head is not None else sl
+                at += n_br
+            return out
+        finally:
+            self.sessions.pinned.clear()
 
     def _lend(self, plans) -> None:
         """Plans asking about a vLLM request's conversation (`vllm_ref`, formats.next_token) get its keys and values in
@@ -802,7 +1171,7 @@ class Engine:
         plan = _rooted(plan)
         if self.sessions is None or not self._session_ok(plan):
             return plan.tokens
-        return plan.tokens - self.sessions.peek(plan.prefix)
+        return plan.tokens - self._session_peek(plan)
 
     def _long(self, plans) -> frozenset:
         """Indices of the plans whose prefix runs a chunk at a time (`_prefill`)."""
@@ -900,7 +1269,7 @@ class Engine:
         for i, p in enumerate(plans):
             if p is None or not self._session_ok(p):
                 continue
-            entry, start = self.sessions.match(p.prefix)
+            entry, start = self._session_match(p)
             # A saved prefix can be reused by deeper reads. Only save it if this plan computes every layer.
             full = any(r.layer is FINAL or r.layer == self.backbone.num_layers
                        for b in range(len(p.suffixes)) for r in p.branch_reads(b))
@@ -921,7 +1290,8 @@ class Engine:
         log.info("session cache %.2f GiB (auto)%s", n / 2 ** 30, "" if n else ": too little memory left, so it saves nothing")
         if n and hasattr(self.backbone, "kv_arena"):
             return self._attach_store(n)
-        reserve(n, dev)
+        if not getattr(self.sessions, "uses_vmm", False):
+            reserve(n, dev)
         return n
 
     def _attach_store(self, nbytes: int) -> int:
@@ -996,7 +1366,7 @@ class Engine:
                 and (hasattr(graphs, "run_session") or hasattr(graphs, "run_sflat"))
                 and len(plan.prefix) >= self.sessions.min_tokens and self._session_ok(plan)):
             # long text prefixes resume from and save session states
-            entry, start = self.sessions.match(plan.prefix)
+            entry, start = self._session_match(plan)
             marks = self.sessions.marks(len(plan.prefix), start)
             mark = marks[-1] if marks else None
             mark2 = marks[0] if len(marks) > 1 else None
@@ -1011,7 +1381,7 @@ class Engine:
                 return None
             hidden, snaps = out
             for pos, snap in session_saves(snaps, mark):
-                self.sessions.insert(Entry(plan.prefix[:pos], *snap), parent=entry)
+                self._session_insert(Entry(plan.prefix[:pos], *snap), plan=plan, parent=entry)
             head = read[0].head
             return self.heads[head](hidden) if head is not None else hidden
         item = self._flat_item(plan, graphs) if hasattr(graphs, "run_flat") else None
@@ -1252,7 +1622,7 @@ class Engine:
                 continue
             if n is None and len(p.prefix) < self.sessions.min_tokens:
                 continue
-            entry, start = self.sessions.match(p.prefix)
+            entry, start = self._session_match(p)
             mark = n if n is not None and start < n else self.sessions.mark(len(p.prefix), start)
             items[i] = (p.prefix, p.suffixes, entry, start, mark)
         # a save in one replay must not evict what a later replay of this round resumes from
@@ -1263,7 +1633,7 @@ class Engine:
             items = {}
             for i, (carrier, n) in later.items():
                 entry = trunks.get(carrier)
-                if entry is None or len(entry.tokens) != n:   # the carrier did not run or did not save there
+                if entry is None or (len(entry.tokens) != n and not (self.experimental_prefix_tree and n in entry.states)):
                     continue
                 p = plans[i]
                 self.sessions.hits += 1
@@ -1297,7 +1667,7 @@ class Engine:
                 at += n
                 for pos, snap in snap or ():
                     entry = Entry(plans[i].prefix[:pos] if self.sessions.store is not None else plans[i].prefix, *snap)
-                    self.sessions.insert(entry, parent=items[i][2])
+                    self._session_insert(entry, plan=plans[i], parent=items[i][2])
                     trunks[i] = entry
                     self.sessions.pinned.add(id(entry))   # the other plans of its merge group resume from it
 
@@ -1353,9 +1723,14 @@ class Engine:
         copies = None
         if mode in ("graphs", "alone", "batch"):
             ys, rest = {}, []
+            batched = {}
+            if mode == "batch" and self._supports_tree_forward:
+                batched.update(self._run_tree(plans, skip=set()))
             merge = self._merge_groups(plans) if mode == "batch" else {}
-            batched = self._run_flat(plans, skip=merge) if mode == "batch" else {}
+            if batched:
+                merge = {k: v for k, v in merge.items() if k not in batched}
             if mode == "batch":
+                batched.update(self._run_flat(plans, skip=set(merge) | set(batched)))
                 batched.update(self._run_sflat(plans, batched, merge))
             ys.update(batched)
             for i, p in enumerate(plans):
