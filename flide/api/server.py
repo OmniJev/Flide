@@ -313,14 +313,21 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         return {"status": "ok", "model": model_name, "format": family.name, "engine": "flide",
                 "version": __version__}
 
-    @app.get("/v1/models")
+    @app.get("/v1/models", response_model=ModelMetadataList, response_model_exclude_none=True)
     async def models() -> ModelMetadataList:
+        exp_fn = getattr(engine, "experimental_features", None)
+        exp = exp_fn() if callable(exp_fn) else None
+        exp = exp or None
         items = [ModelMetadata(name=model_name, description=description or f"{family.name} decision model",
-                               release_date=released)]
-        items += [ModelMetadata(name=a, description=f"alias for {model_name}", release_date=released)
+                               release_date=released, experimental=exp)]
+        items += [ModelMetadata(name=a, description=f"alias for {model_name}", release_date=released,
+                                experimental=exp)
                   for a in sorted(aliases)]
         items += [ModelMetadata(name=n, description=f"{e.format.name} decision model, a LoRA adapter on {model_name}",
-                                release_date=released) for n, (e, _) in (others or {}).items()]
+                                release_date=released,
+                                experimental=(e.experimental_features() or None)
+                                if callable(getattr(e, "experimental_features", None)) else None)
+                  for n, (e, _) in (others or {}).items()]
         return ModelMetadataList(models=items)
 
     @app.post("/v1/systemone")
@@ -394,6 +401,11 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         if "sessions" not in payload and "replicas" not in payload:
             sessions = getattr(engine, "sessions", None)
             payload["sessions"] = sessions.stats() if sessions is not None else None
+        exp_fn = getattr(engine, "experimental_features", None)
+        if callable(exp_fn):
+            exp = exp_fn()
+            if exp:
+                payload["experimental"] = exp
         payload.update(model=model_name, format=family.name, engine="flide", version=__version__,
                        uptime_s=round(time.perf_counter() - t_start, 3))
         if others:

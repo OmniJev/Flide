@@ -164,10 +164,29 @@ The last three columns say how much faster Flide answers one request than the en
 | Option | What it does |
 |---|---|
 | `--session-cache-gb 40` | keeps the states of earlier requests, so an agent's next step reads only what is new |
+| `--experimental-prefix-tree` | `[experimental]` opt-in single-pass prefix-tree forking and Patricia `RadixKVArena` (default off; bit-exact FP32 checkpoints; leaves default 2-span kernels untouched) |
+| `--session-mark-dtype bf16` | `[experimental]` halves Gated DeltaNet checkpoint HBM under `--experimental-prefix-tree` (default `fp32` for bit-exactness; refused with `--batch-invariant`) |
 | `--batch-invariant` | the same bits for a request whatever it is batched with, at some cost in speed |
 | `--quantize fp8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in FP8 on NVIDIA Ada, Hopper and Blackwell GPUs |
 | `--quantize int8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in int8 on NVIDIA Ampere and later GPUs and on AMD Instinct GPUs, with `--batch-invariant` the same bits at any load |
 | `--frontends 2` | HTTP, rendering and tokenizing in two processes of their own, for many clients |
+
+### Experimental: Prefix-Tree Forking & Patricia `RadixKVArena`
+
+Pass `--experimental-prefix-tree` (optionally with `--session-mark-dtype bf16`) to enable opt-in multi-level prefix-tree forking and a Patricia-compressed `RadixKVArena`:
+
+```bash
+flide serve OmniJev/OneJev1.6-4B --session-cache-gb 16 --experimental-prefix-tree
+flide serve OmniJev/OneJev1.6-4B --session-cache-gb 16 --experimental-prefix-tree --session-mark-dtype bf16
+```
+
+- **Default path untouched:** With the flag off, Flide runs its unchanged 2-span kernels and `/v1/models` omits any experimental metadata.
+- **Single-pass tree forking & CUDA graphs:** Shared system prompts, rubrics, and document trunks across concurrent requests execute once in static CUDA-graphed `("tree", T)` buckets backed by fixed paged KV buffers (`attention_tree.py` + `gdn.flat`; static fallback pools in default `Engine` compat mode, with lazy CUDA VMM pools via `LazyArenaBuffer` activated when `attach_layers()` is configured).
+- **Hybrid Patricia `RadixKVArena`:** Full-attention KV pages deduplicate per 64-token block while Gated DeltaNet recurrent checkpoints (`fp32` default; optional `bf16` halves mark HBM) sit at page boundaries and are evicted via scan-resistant SLRU.
+- **Measured on NVIDIA H100 80GB (`BF16`, `DecisionX v0.4`):**
+  - `OneJev1.6-0.8B` W4 shared-rubric burst (`cuda_graphs=True`): cold `527.8` → `620.6 d/s` (`1.18×`, `1× tree` vs `8× sflat`), warm 8 new docs `715.4` → `870.1 d/s` (`1.22×`), warm same 8 docs `829.0` → `887.7 d/s` (`1.07×`, `0` flips in `fp32`); cache stays flat at `104.7 MB` `fp32` (`-88.3%` vs `893.2 MB` cold, `-94.1%` / `16.9×` smaller vs `1,767.0 MB` after warm new burst; `95.3 MB` in `bf16`).
+  - `OneJev1.6-4B` W4 shared-rubric burst (`cuda_graphs=True`): cold `179.8` → `186.1 d/s` (`1.04×`), warm 8 new docs `297.3` → `306.9 d/s` (`1.03×`, `0` flips), warm same 8 docs `383.4` → `306.6 d/s` (`0.80×` because only the shared rubric trunk is cached); cache stays flat at `278.4 MB` `fp32` (`-88.3%` vs `2,374.8 MB` cold, `-94.1%` / `16.9×` smaller vs `4,698.6 MB` after warm new burst; `253.2 MB` in `bf16`); W5 8-step agent HBM cut `3.0×` (`2,218 MB` → `1,012 MB` `fp32`, `735 MB` `bf16`, `0` flips).
+  - `kev-27b`: W5 8-step agent loop `1.42×` faster (`1,321 ms` → `929 ms`, `0.0000` max diff in `fp32`, `0` flips); W4 warm `365.1 d/s` (`41.99×` vs `8.7 d/s` cold eager; matches `369.6 d/s` warm flat cache).
 
 ## License
 
