@@ -83,6 +83,15 @@ def _total_memory(device) -> int:
     return torch.cuda.get_device_properties(device).total_memory
 
 
+def _is_multimodal_plan(plan: Plan) -> bool:
+    """True when `plan` carries vision inputs or non-default M-RoPE positions/offset."""
+    return (
+        getattr(plan, "vision", None) is not None
+        or getattr(plan, "positions", None) is not None
+        or bool(getattr(plan, "offset", 0))
+    )
+
+
 def _blocks(plan: Plan) -> bool:
     """Whether a plan reads any of its prefix both ways, attention "blocks" or "prefix" (formats.base.Plan); ValueError
     for an attention no backbone runs."""
@@ -327,6 +336,8 @@ class Engine:
         if family.backbones and config.model_type not in family.backbones:
             raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {config.model_type}")
         self.format = family(self.model_dir, **format_options)
+        if self.experimental_prefix_tree:
+            self.format._prefix_tree_media_keys = True
         options = {**getattr(self.format, "backbone_options", family.backbone_options), **(backbone_options or {})}
         if family.merge_lora:
             options["merge_lora"] = True
@@ -505,6 +516,8 @@ class Engine:
         if family.backbones and config.model_type not in family.backbones:
             raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {config.model_type}")
         self.format = family(self.model_dir, **format_options)
+        if self.experimental_prefix_tree:
+            self.format._prefix_tree_media_keys = True
         needs = getattr(self.format, "attention", "causal")
         if needs != "causal" and not getattr(share.backbone, "prefix_attention" if needs == "prefix" else "block_attention",
                                              False):
@@ -829,10 +842,18 @@ class Engine:
         }
 
     def _resumable(self, plan: Plan) -> bool:
-        """A plan whose prefix may resume from a saved state: text only, causal, every read inside the branches, on a
-        backbone that saves and resumes states."""
-        if plan.vision is not None or plan.positions is not None or plan.offset or plan.branch_media is not None:
+        """A plan whose prefix may resume from a saved state: text only unless --experimental-prefix-tree is on AND
+        both media_keys and backbone multimodal resume support are present (preventing silent cross-image collisions)."""
+        if plan.branch_media is not None:
             return False
+        has_media = plan.vision is not None or plan.positions is not None or bool(plan.offset)
+        if has_media:
+            if not (
+                getattr(self, "experimental_prefix_tree", False)
+                and getattr(plan, "media_keys", None)
+                and getattr(self.backbone, "multimodal_radix_resume", False)
+            ):
+                return False
         if not getattr(self.backbone, "session_states", True):
             return False
         if getattr(self.backbone, "midloop", None) is not None:
@@ -913,6 +934,8 @@ class Engine:
             stack.extend(children_by_parent.get(cid, ()))
         return seen
 
+    _is_multimodal_plan = staticmethod(_is_multimodal_plan)
+
     def _plan_tree_round(self, plans: Sequence[Plan], matches=None, save_marks=None):
         """Build a single-pass breadth-first TreePlan for a round of plans under --experimental-prefix-tree."""
         from .tree_plan import TreeRequest, build_tree_plan
@@ -954,11 +977,11 @@ class Engine:
         return build_tree_plan(reqs, page_size=page_size)
 
     def _run_tree(self, plans: Sequence[Plan], skip: set) -> dict:
-        """Single-pass breadth-first prefix-tree execution for shared-prefix rounds.
+        """Single-pass breadth-first prefix-tree execution for shared-prefix and multimodal resume rounds.
 
         Active only when --experimental-prefix-tree is enabled and the backbone implements `forward_tree`. Runs
-        shared trunks through static `("tree", T)` CUDA graphs (or eager `forward_tree` fallback) and caches
-        trunks in RadixKVArena.
+        shared trunks (and multimodal prefixes with `VisionEmbeddingCache` + `media_keys`) through static
+        `("tree", T)` / `("mtree", T)` CUDA graphs (or eager `forward_tree` fallback) and caches trunks in RadixKVArena.
         """
         if not self._supports_tree_forward or self.sessions is None:
             return {}
@@ -972,40 +995,88 @@ class Engine:
         if not cand_idx:
             return {}
 
-        if len(cand_idx) < 2:
-            return {}
         sub_plans = [plans[i] for i in cand_idx]
+        has_multimodal = any(_is_multimodal_plan(p) for p in sub_plans)
         page_size = getattr(self.sessions, "page_size", 64)
 
-        # Pre-check intra-round sharing with read-only _session_peek BEFORE calling _session_match so non-sharing
-        # text rounds never double-count cache hits/misses/saved_tokens or spuriously promote probation entries!
-        from .tree_plan import PackedTokenTracker
+        if not has_multimodal:
+            if len(cand_idx) < 2:
+                return {}
+            # Pre-check intra-round sharing with read-only _session_peek BEFORE calling _session_match so non-sharing
+            # text rounds never double-count cache hits/misses/saved_tokens or spuriously promote probation entries!
+            from .tree_plan import PackedTokenTracker
 
-        peeks = [self._session_peek(p) for p in sub_plans]
-        tracker = PackedTokenTracker(page_size=page_size)
-        raw_after_cache = 0
-        for p, st in zip(sub_plans, peeks):
-            raw_after_cache += max(0, len(p.prefix) - st) + sum(len(s) for s in p.suffixes)
-            tracker.add(p, cached_start=st)
-        # Also admit warm bursts where >= 2 requests share the same page-aligned cached trunk (with live tails)
-        # so all tails run together in one tree replay instead of N sequential sflat replays.
-        if tracker.total >= raw_after_cache:
-            shared_cached = False
-            seen_by_st: dict[int, list[list[int]]] = {}
+            peeks = [self._session_peek(p) for p in sub_plans]
+            tracker = PackedTokenTracker(page_size=page_size)
+            raw_after_cache = 0
             for p, st in zip(sub_plans, peeks):
-                if st > 0 and st % page_size == 0 and st < len(p.prefix):
-                    pre_slice = p.prefix[:st] if isinstance(p.prefix, list) else list(p.prefix[:st])
-                    prevs = seen_by_st.setdefault(st, [])
-                    if any(prev == pre_slice for prev in prevs):
-                        shared_cached = True
-                        break
-                    prevs.append(pre_slice)
-            if not shared_cached:
+                raw_after_cache += max(0, len(p.prefix) - st) + sum(len(s) for s in p.suffixes)
+                tracker.add(p, cached_start=st)
+            # Also admit warm bursts where >= 2 requests share the same page-aligned cached trunk (with live tails)
+            # so all tails run together in one tree replay instead of N sequential sflat replays.
+            if tracker.total >= raw_after_cache:
+                shared_cached = False
+                seen_by_st: dict[int, list[list[int]]] = {}
+                for p, st in zip(sub_plans, peeks):
+                    if st > 0 and st % page_size == 0 and st < len(p.prefix):
+                        pre_slice = p.prefix[:st] if isinstance(p.prefix, list) else list(p.prefix[:st])
+                        prevs = seen_by_st.setdefault(st, [])
+                        if any(prev == pre_slice for prev in prevs):
+                            shared_cached = True
+                            break
+                        prevs.append(pre_slice)
+                if not shared_cached:
+                    return {}
+        elif len(cand_idx) == 1:
+            p0 = sub_plans[0]
+            if len(p0.prefix) < self.sessions.min_tokens and self._session_peek(p0) == 0:
                 return {}
 
+        for p in sub_plans:
+            if p.vision is not None and p.positions is None:
+                p.positions, p.offset = self._media_positions(p)
+
         matches = [self._session_match(p) for p in sub_plans]
-        tree_plan = self._plan_tree_round(sub_plans, matches=matches)
-        if tree_plan.packed_tokens >= tree_plan.raw_tokens:
+
+        # Enforce exact mid-image resume safety: slice cached tail if resident in VisionEmbeddingCache, else roll back
+        # to the deepest valid pre-image mark strictly outside all image spans.
+        if has_multimodal:
+            from ..backbones.qwen35.vision import resolve_multimodal_resume
+
+            vit_cache = (
+                self.backbone.vision_embedding_cache()
+                if hasattr(self.backbone, "vision_embedding_cache")
+                else None
+            )
+            vcfg = getattr(getattr(self.backbone, "vlm", None), "config", None)
+            img_tok_id = getattr(vcfg, "image_token_id", None)
+            vid_tok_id = getattr(vcfg, "video_token_id", None)
+            resolved = []
+            for p, (entry, st) in zip(sub_plans, matches):
+                if p.vision is not None and entry is not None and st > 0:
+                    st_before = st
+                    entry, st, _ = resolve_multimodal_resume(
+                        st, entry, p.vision, p.prefix,
+                        media_keys=getattr(p, "media_keys", None),
+                        vit_cache=vit_cache,
+                        image_token_id=img_tok_id,
+                        video_token_id=vid_tok_id,
+                        page_size=page_size,
+                    )
+                    if st < st_before:
+                        self.sessions.saved_tokens = max(0, self.sessions.saved_tokens - (st_before - st))
+                resolved.append((entry, st))
+            matches = resolved
+
+        save_marks = [0] * len(sub_plans)
+        if len(sub_plans) == 1 and has_multimodal:
+            p0, st0 = sub_plans[0], matches[0][1]
+            m0 = self.sessions.mark(len(p0.prefix), st0)
+            if m0 is not None and st0 < m0 < len(p0.prefix):
+                save_marks[0] = m0
+
+        tree_plan = self._plan_tree_round(sub_plans, matches=matches, save_marks=save_marks)
+        if not has_multimodal and tree_plan.packed_tokens >= tree_plan.raw_tokens:
             cached_groups: dict[tuple[int, tuple[int, ...]], int] = {}
             for nd in tree_plan.nodes:
                 if nd.parent_id == -1 and nd.cached_start > 0 and nd.stream_hi > nd.stream_lo:
@@ -1029,7 +1100,7 @@ class Engine:
                         if entry is not None and st == nd.cached_start:
                             resumes[nd.node_id] = (entry, st)
 
-            # Save shared trunks (reached by >= 2 distinct requests) at page-aligned marks.
+            # Save shared trunks (reached by >= 2 distinct requests) and multimodal prefixes at page-aligned marks.
             save_nodes = []
             save_owners: dict[int, int] = {}
             for nd in tree_plan.nodes:
@@ -1044,6 +1115,14 @@ class Engine:
                 if len(desc) >= 2:
                     save_nodes.append(nd.node_id)
                     save_owners[nd.node_id] = desc[0]
+                elif has_multimodal and len(sub_plans) == 1 and end_pos > matches[0][1]:
+                    if save_marks[0] == 0 or end_pos == save_marks[0]:
+                        save_nodes.append(nd.node_id)
+                        save_owners[nd.node_id] = 0
+
+            embeds = None
+            if has_multimodal and hasattr(self.backbone, "build_tree_embeds"):
+                embeds = self.backbone.build_tree_embeds(tree_plan, sub_plans)
 
             graphs = getattr(self.backbone, "request_graphs", lambda: None)()
             if graphs is not None and hasattr(graphs, "run_tree"):
@@ -1052,9 +1131,12 @@ class Engine:
                     arena=self.sessions,
                     resumes=resumes or None,
                     save_nodes=save_nodes,
+                    embeds=embeds,
                 )
             else:
                 fwd_kw: dict[str, Any] = {"resumes": resumes or None, "save_nodes": save_nodes}
+                if embeds is not None:
+                    fwd_kw["inputs_embeds"] = embeds
                 try:
                     sig = inspect.signature(self.backbone.forward_tree)
                     if "arena" in sig.parameters or any(
@@ -1262,12 +1344,12 @@ class Engine:
         return [[rows[r] for r in range(len(rows))], len(pre)]
 
     def _sessions_for(self, plans) -> dict | None:
-        """Per plan index: where its prefix resumes from and where to save states."""
+        """Per plan index: where its prefix resumes from and where to save states (text-only packed sessions)."""
         if self.sessions is None:
             return None
         out = {}
         for i, p in enumerate(plans):
-            if p is None or not self._session_ok(p):
+            if p is None or _is_multimodal_plan(p) or not self._session_ok(p):
                 continue
             entry, start = self._session_match(p)
             # A saved prefix can be reused by deeper reads. Only save it if this plan computes every layer.
@@ -1363,27 +1445,32 @@ class Engine:
         if len(read) != 1 or read[0].layer is not FINAL or read[0].positions != (-1,) and spots is None:
             return None
         if (spots is None and self.sessions is not None
-                and (hasattr(graphs, "run_session") or hasattr(graphs, "run_sflat"))
                 and len(plan.prefix) >= self.sessions.min_tokens and self._session_ok(plan)):
-            # long text prefixes resume from and save session states
-            entry, start = self._session_match(plan)
-            marks = self.sessions.marks(len(plan.prefix), start)
-            mark = marks[-1] if marks else None
-            mark2 = marks[0] if len(marks) > 1 else None
-            out = None
-            if hasattr(graphs, "run_sflat"):
-                out = graphs.run_sflat([(plan.prefix, plan.suffixes, entry, start, mark)])
-                if out is not None:
-                    out = (out[0], out[1][0])   # a list of (position, snapshot), the earlier mark first
-            if out is None and hasattr(graphs, "run_session"):
-                out = graphs.run_session(plan.prefix, plan.suffixes, entry, start, mark, mark2)
-            if out is None:
-                return None
-            hidden, snaps = out
-            for pos, snap in session_saves(snaps, mark):
-                self._session_insert(Entry(plan.prefix[:pos], *snap), plan=plan, parent=entry)
-            head = read[0].head
-            return self.heads[head](hidden) if head is not None else hidden
+            if _is_multimodal_plan(plan):
+                if self._supports_tree_forward:
+                    res = self._run_tree([plan], skip=set())
+                    if 0 in res:
+                        return res[0]
+            elif hasattr(graphs, "run_session") or hasattr(graphs, "run_sflat"):
+                # long text prefixes resume from and save session states
+                entry, start = self._session_match(plan)
+                marks = self.sessions.marks(len(plan.prefix), start)
+                mark = marks[-1] if marks else None
+                mark2 = marks[0] if len(marks) > 1 else None
+                out = None
+                if hasattr(graphs, "run_sflat"):
+                    out = graphs.run_sflat([(plan.prefix, plan.suffixes, entry, start, mark)])
+                    if out is not None:
+                        out = (out[0], out[1][0])   # a list of (position, snapshot), the earlier mark first
+                if out is None and hasattr(graphs, "run_session"):
+                    out = graphs.run_session(plan.prefix, plan.suffixes, entry, start, mark, mark2)
+                if out is None:
+                    return None
+                hidden, snaps = out
+                for pos, snap in session_saves(snaps, mark):
+                    self._session_insert(Entry(plan.prefix[:pos], *snap), plan=plan, parent=entry)
+                head = read[0].head
+                return self.heads[head](hidden) if head is not None else hidden
         item = self._flat_item(plan, graphs) if hasattr(graphs, "run_flat") else None
         if item is not None:
             hidden = graphs.run_flat([item])
@@ -1577,7 +1664,7 @@ class Engine:
         if self.sessions is None or graphs is None or not hasattr(graphs, "run_sflat"):
             return {}
 
-        cand = [i for i, p in enumerate(plans) if i not in skip and self._sflat_reads_ok(p)]
+        cand = [i for i, p in enumerate(plans) if i not in skip and not _is_multimodal_plan(p) and self._sflat_reads_ok(p)]
         if len(cand) < 2:
             return {}
         chains = {i: _Hashes(plans[i].prefix).blocks for i in cand}
@@ -1614,7 +1701,7 @@ class Engine:
         merge = merge or {}
         items, later = {}, {}
         for i, p in enumerate(plans):
-            if i in skip or not self._sflat_reads_ok(p):
+            if i in skip or _is_multimodal_plan(p) or not self._sflat_reads_ok(p):
                 continue
             carrier, n = merge.get(i, (i, None))
             if carrier != i:
@@ -1841,9 +1928,23 @@ class Engine:
         # planner threads do not touch the device), so it runs while the host tokenizes and stages the request
         start = getattr(self.backbone, "start_vision", None)
         check_limits(self.format, request)
-        plan = self.format.plan(request, start_vision=start, **options)
+        # Under --experimental-prefix-tree, avoid eager start_vision inside plan() until we check whether the radix
+        # cache already covers all prefix media tokens (~5 us lookup).
+        plan = self.format.plan(request, start_vision=None if self.experimental_prefix_tree else start, **options)
         if start is not None and plan.vision is not None and not isinstance(plan.vision, list):
-            start(plan.vision)
+            skip_vision = False
+            if self.experimental_prefix_tree and self.sessions is not None and plan.prefix:
+                media_end = getattr(plan, "media_end", 0) or max(
+                    (hi for _, hi, *_ in (plan.vision if isinstance(plan.vision, dict) else {}).get("media_spans", ())),
+                    default=0,
+                )
+                if media_end > 0 and getattr(plan, "media_keys", None):
+                    if self._session_peek(plan) >= media_end:
+                        skip_vision = True
+                if not skip_vision and self._supports_tree_forward and self._session_ok(plan):
+                    skip_vision = True
+            if not skip_vision:
+                start(plan.vision)
         t1 = time.perf_counter()
         branches, path = self._run_one(plan)
         while (nxt := self.format.follow_up(request, plan, branches, **options)) is not None:

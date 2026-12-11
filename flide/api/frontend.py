@@ -327,6 +327,8 @@ def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dic
     import uvicorn
 
     family = formats.get(family_name)(model_dir, **family_options)
+    if experimental and experimental.get("prefix_tree"):
+        family._prefix_tree_media_keys = True
     router = Router(*route[:2], fid, len(requests), *route[2:]) if route is not None else None
     server = None
 

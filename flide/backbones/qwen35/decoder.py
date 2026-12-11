@@ -179,6 +179,7 @@ class Qwen35(Backbone):
     MOE_TYPE = "qwen3_5_moe"   # the model types of the mixture of experts start so
     block_attention = True
     prefix_attention = True
+    multimodal_radix_resume = True
     midloop = None   # (passes, blocks) once set_midloop is called
 
     def set_midloop(self, cfg: dict) -> None:
@@ -531,6 +532,220 @@ class Qwen35(Backbone):
 
             self._vision_graphs = VisionGraphs(self.vlm, tf32=self.float32_vision)
         return self._vision_graphs
+
+    def vision_embedding_cache(self, max_bytes: int = 256 * 2 ** 20):
+        """Bounded LRU cache of merged vision embeddings for --experimental-prefix-tree (allocated lazily)."""
+        cache = getattr(self, "_vision_emb_cache", None)
+        if cache is None:
+            from .vision import VisionEmbeddingCache
+
+            cache = self._vision_emb_cache = VisionEmbeddingCache(max_bytes=max_bytes)
+        return cache
+
+    @torch.inference_mode()
+    def _encode_vision_indices(
+        self,
+        vision: dict,
+        kind: int,
+        kind_indices: list[int],
+        all_kind_grids: list[tuple[int, int, int]],
+        out_dtype: torch.dtype,
+    ) -> list[torch.Tensor]:
+        """Run the vision tower ONLY for the requested `kind_indices` (0-based within `kind`: 1=image, 2=video)."""
+        from .vision import patchify, resized
+
+        pix_key = "pixel_values" if kind == 1 else "pixel_values_videos"
+        grid_key = "image_grid_thw" if kind == 1 else "video_grid_thw"
+        merge = int(getattr(getattr(self.vlm, "config", None), "vision_config", None).spatial_merge_size)
+        dev = self.device
+
+        # Slice only the requested items' pixels so already-cached screenshots incur 0 ViT FLOPs.
+        sel_grids = torch.tensor([all_kind_grids[idx] for idx in kind_indices], dtype=torch.long)
+        imgs_u8 = vision.get("pixel_images_u8") if pix_key == "pixel_values" else None
+        if imgs_u8 is not None:
+            sizes = vision.get("pixel_resize") or [None] * len(imgs_u8)
+            up = (
+                (lambda x: x.pin_memory().to(dev, non_blocking=True))
+                if torch.device(dev).type == "cuda"
+                else (lambda x: x.to(dev))
+            )
+            u8 = torch.cat([patchify(resized(up(imgs_u8[idx]), sizes[idx]), *vision["pixel_patch"]) for idx in kind_indices])
+            mean, std = (t.to(dev, non_blocking=True) for t in vision["pixel_scale"])
+            pv = (u8.float() - mean) / std
+        else:
+            patch_counts = [int(t * h * w) for t, h, w in all_kind_grids]
+            starts = []
+            cur = 0
+            for cnt in patch_counts:
+                starts.append((cur, cur + cnt))
+                cur += cnt
+            u8_all = vision.get(pix_key + "_u8")
+            if u8_all is not None:
+                u8 = torch.cat([u8_all[starts[idx][0] : starts[idx][1]] for idx in kind_indices], dim=0)
+                u8 = u8.to(dev, non_blocking=torch.device(dev).type == "cuda")
+                mean, std = (t.to(dev, non_blocking=True) for t in vision["pixel_scale"])
+                pv = (u8.float() - mean) / std
+            else:
+                pv_all = vision[pix_key]
+                pv = torch.cat([pv_all[starts[idx][0] : starts[idx][1]] for idx in kind_indices], dim=0).to(dev)
+
+        vgraphs = self.vision_graphs()
+        if vgraphs is not None:
+            feats = vgraphs(pv, sel_grids).to(out_dtype)
+        else:
+            gr = sel_grids.to(dev)
+            feats = torch.cat(self.vlm.get_image_features(pv, gr, return_dict=True).pooler_output, 0).to(out_dtype)
+
+        tok_counts = [int(t * (h // merge) * (w // merge)) for t, h, w in (all_kind_grids[i] for i in kind_indices)]
+        if sum(tok_counts) != int(feats.shape[0]):
+            raise ValueError(f"vision tower returned {feats.shape[0]} rows for expected {sum(tok_counts)} merged tokens")
+        out: list[torch.Tensor] = []
+        at = 0
+        for cnt in tok_counts:
+            out.append(feats[at : at + cnt])
+            at += cnt
+        return out
+
+    @torch.inference_mode()
+    def build_tree_embeds(self, tree_plan, sub_plans) -> torch.Tensor:
+        """Assemble `[T, hidden]` token + vision embeddings for a multimodal TreePlan using VisionEmbeddingCache.
+
+        - Cached images strictly before a node's `pos_start` are skipped completely (0 ViT FLOPs).
+        - Mid-image resume cuts slice the exact cached tail via `VisionEmbeddingCache.get_slice(...)`.
+        - Uncached live images run the vision tower once and populate `VisionEmbeddingCache` for subsequent turns.
+        """
+        from .vision import extract_media_spans, media_span_digests, media_span_grids
+
+        T = int(tree_plan.packed_tokens)
+        ids = torch.as_tensor(tree_plan.input_ids, dtype=torch.long, device=self.device)
+        h = self.lm.embed_tokens(ids)
+        if not any(getattr(p, "vision", None) is not None for p in sub_plans):
+            return h
+
+        vit_cache = self.vision_embedding_cache()
+        vcfg = getattr(self.vlm, "config", None) if self.vlm is not None else None
+        img_tok_id = getattr(vcfg, "image_token_id", None)
+        vid_tok_id = getattr(vcfg, "video_token_id", None)
+        page_size = int(tree_plan.page_size)
+
+        # Precompute descendant request map once so internal shared trunks find an owning multimodal plan cleanly.
+        children_by_parent: dict[int, list[int]] = {}
+        for nd in tree_plan.nodes:
+            if nd.parent_id >= 0:
+                children_by_parent.setdefault(nd.parent_id, []).append(nd.node_id)
+
+        def owning_vision_req(nid: int) -> int | None:
+            stack = [nid]
+            while stack:
+                cid = stack.pop()
+                cnd = tree_plan.nodes[cid]
+                for ri in cnd.request_indices:
+                    if getattr(sub_plans[ri], "vision", None) is not None:
+                        return ri
+                stack.extend(children_by_parent.get(cid, ()))
+            return None
+
+        # Per-request parsed media metadata (computed lazily once per request in this round).
+        req_meta: dict[int, tuple] = {}
+        # Cache of newly encoded embeddings within this round (handles cases without digests too).
+        round_embs: dict[tuple[int, int], torch.Tensor] = {}
+
+        # Consume any pre-queued _early_vision features for this single request so ViT never runs twice.
+        early = getattr(self, "_early_vision", None)
+        early_feats = None
+        if early is not None and len(sub_plans) == 1 and sub_plans[0].vision is early[0]:
+            self._early_vision = None
+            early_feats = early[1]
+
+        for nd in tree_plan.nodes:
+            if nd.is_leaf or nd.stream_hi <= nd.stream_lo:
+                continue
+            ri = owning_vision_req(nd.node_id)
+            if ri is None:
+                continue
+            p = sub_plans[ri]
+            vision = p.vision
+            if ri not in req_meta:
+                spans = extract_media_spans(
+                    vision, p.prefix, image_token_id=img_tok_id, video_token_id=vid_tok_id
+                )
+                grids = media_span_grids(spans, vision)
+                digests = media_span_digests(spans, vision, media_keys=getattr(p, "media_keys", None), page_size=page_size)
+                # Map each span index to its 0-based index within its own kind (1=image, 2=video).
+                kind_pos: list[int] = []
+                img_all_grids: list[tuple[int, int, int]] = []
+                vid_all_grids: list[tuple[int, int, int]] = []
+                for s_idx, ((_, _, kind), gr) in enumerate(zip(spans, grids)):
+                    if gr is None:
+                        raise ValueError(f"missing vision grid_thw for media span {s_idx} (kind={kind})")
+                    if kind == 1:
+                        kind_pos.append(len(img_all_grids))
+                        img_all_grids.append(gr)
+                    else:
+                        kind_pos.append(len(vid_all_grids))
+                        vid_all_grids.append(gr)
+                req_meta[ri] = (spans, grids, digests, kind_pos, img_all_grids, vid_all_grids)
+                if early_feats is not None and ri == 0 and self.vlm is not None:
+                    merge_sz = int(getattr(getattr(self.vlm, "config", None), "vision_config", None).spatial_merge_size)
+                    for kind_val, tok_id, all_gr in ((1, img_tok_id, img_all_grids), (2, vid_tok_id, vid_all_grids)):
+                        if tok_id is not None and tok_id in early_feats and all_gr:
+                            feats_k = early_feats[tok_id].to(h.dtype)
+                            k_spans = [idx for idx, (_, _, k_) in enumerate(spans) if k_ == kind_val]
+                            at_f = 0
+                            for s_idx, (t_g, h_g, w_g) in zip(k_spans, all_gr):
+                                cnt = int(t_g * (h_g // merge_sz) * (w_g // merge_sz))
+                                if at_f + cnt <= feats_k.shape[0]:
+                                    emb_k = feats_k[at_f : at_f + cnt]
+                                    round_embs[(0, s_idx)] = emb_k
+                                    if digests[s_idx] is not None and grids[s_idx] is not None:
+                                        vit_cache.put(digests[s_idx], grids[s_idx], emb_k)
+                                at_f += cnt
+
+            spans, grids, digests, kind_pos, img_all_grids, vid_all_grids = req_meta[ri]
+            tok_lo = int(nd.pos_start)
+            tok_hi = tok_lo + (nd.stream_hi - nd.stream_lo)
+
+            # Group any cache misses in this node by kind so uncached images in one node batch into one ViT call.
+            misses_by_kind: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
+            for s_idx, ((m_lo, m_hi, kind), gr, dig, k_idx) in enumerate(zip(spans, grids, digests, kind_pos)):
+                if m_hi <= tok_lo or m_lo >= tok_hi:
+                    continue
+                ov_lo = max(m_lo, tok_lo)
+                ov_hi = min(m_hi, tok_hi)
+                row_lo = ov_lo - m_lo
+                row_hi = ov_hi - m_lo
+                dst_lo = nd.stream_lo + (ov_lo - tok_lo)
+                dst_hi = nd.stream_lo + (ov_hi - tok_lo)
+
+                emb_slice = None
+                if (ri, s_idx) in round_embs:
+                    emb_slice = round_embs[(ri, s_idx)][row_lo:row_hi]
+                elif dig is not None and gr is not None:
+                    emb_slice = vit_cache.get_slice(dig, gr, row_lo, row_hi)
+
+                if emb_slice is not None:
+                    h[dst_lo:dst_hi].copy_(emb_slice.to(device=h.device, dtype=h.dtype))
+                else:
+                    misses_by_kind.setdefault(kind, []).append((s_idx, k_idx, row_lo, row_hi, dst_lo, dst_hi))
+
+            for kind, miss_list in misses_by_kind.items():
+                all_grids = img_all_grids if kind == 1 else vid_all_grids
+                unique_k: list[int] = []
+                k_to_s: dict[int, int] = {}
+                for s_idx, k_idx, *_ in miss_list:
+                    if k_idx not in k_to_s:
+                        k_to_s[k_idx] = s_idx
+                        unique_k.append(k_idx)
+                encoded = self._encode_vision_indices(vision, kind, unique_k, all_grids, h.dtype)
+                for k_idx, full_emb in zip(unique_k, encoded):
+                    s_idx = k_to_s[k_idx]
+                    round_embs[(ri, s_idx)] = full_emb
+                    dig, gr = digests[s_idx], grids[s_idx]
+                    if dig is not None and gr is not None:
+                        vit_cache.put(dig, gr, full_emb)
+                for s_idx, _, row_lo, row_hi, dst_lo, dst_hi in miss_list:
+                    h[dst_lo:dst_hi].copy_(round_embs[(ri, s_idx)][row_lo:row_hi].to(device=h.device, dtype=h.dtype))
+        return h
 
     @torch.inference_mode()
     def encode_vision(self, ids: torch.Tensor, h: torch.Tensor, visions: list, graphs=None,
