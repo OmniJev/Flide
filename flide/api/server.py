@@ -380,10 +380,7 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
             return {"status": "ok", "sessions": await asyncio.wrap_future(remote())}
         sessions = getattr(engine, "sessions", None)
         for eng, _ in models_.values():
-            if getattr(eng, "sessions", None) is not None:
-                eng.sessions.clear()
-            if getattr(eng, "streams", None) is not None:
-                eng.streams.clear()
+            eng.flush_caches()
         return {"status": "ok", "sessions": sessions.stats() if sessions is not None else None}
 
     @app.get("/stats")

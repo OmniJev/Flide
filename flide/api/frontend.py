@@ -37,8 +37,10 @@ from ..runtime.online import PlannerPool
 from .. import formats
 from .route import Router, drop, shared
 from .server import create_app
+from ..runtime.tree_plan import precompute_prefix_hashes
 
 log = logging.getLogger("flide.frontend")
+POLL = 0.05   # seconds between looks at the other replicas' counts while slots of an exited front end are held
 
 
 class _PipeOutbox:
@@ -157,8 +159,6 @@ class RemoteBatcher:
         def run():
             plan = self._format().plan(request, **options)
             if self._experimental and getattr(plan, "prefix", None):
-                from ..runtime.tree_plan import precompute_prefix_hashes
-
                 plan._radix_hashes = precompute_prefix_hashes(plan.prefix, media_keys=getattr(plan, "media_keys", None))
             with self._lock:
                 self._replica[id(plan)] = r
@@ -179,8 +179,6 @@ class RemoteBatcher:
             nxt = self._format().follow_up(request, plan, branches, **options)
             if nxt is not None:
                 if self._experimental and getattr(nxt, "prefix", None):
-                    from ..runtime.tree_plan import precompute_prefix_hashes
-
                     nxt._radix_hashes = precompute_prefix_hashes(nxt.prefix, media_keys=getattr(nxt, "media_keys", None))
                 r = self.router.pick(request.state, _stream_of(request)) if self.router is not None else 0
                 self.requests[r].put(("begin", self.fid))
@@ -240,11 +238,18 @@ class RemoteBatcher:
         self.requests[0].put(("release", self.fid, rid))
 
     def flush_sessions(self) -> cf.Future:
-        """Empty the session cache of every replica, and the routing table that sent states to them; its stats after
-        (a list with several replicas), or None without one."""
+        """Empty the session cache of every replica, the routing table that sent states to them and what every front
+        end's planners keep (pictures; each replica answers once the other front ends have emptied theirs); its stats
+        after (a list with several replicas), or None without one."""
         if self.router is not None:
             self.router.forget()
+        self._forget()
         return self._control("flush")
+
+    def _forget(self) -> None:
+        flush = getattr(self.family, "flush_caches", None)   # what this front end's planners keep (pictures)
+        if flush is not None:
+            flush()
 
     def stats(self) -> cf.Future:
         """The GPU process's numbers, one dict per replica it runs (a list when there are several)."""
@@ -288,6 +293,11 @@ class RemoteBatcher:
             except EOFError:
                 self._disconnect()
                 return
+            if rid is None:   # another front end's /flush_cache: empty this one's too, then say so to that replica
+                _, replica, token = result
+                self._forget()
+                self.requests[replica].put(("flushed", self.fid, token))
+                continue
             with self._lock:
                 fut = self._waiting.pop(rid, None)
                 sent = self._sent.pop(fut, None)
@@ -353,8 +363,13 @@ def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dic
             server.run(sockets=[sock])
 
 
-def dispatch(batcher, requests, replies, admission=None) -> None:
-    """GPU process: plans from the front ends into the batcher, head outputs back to the front end that asked."""
+def dispatch(batcher, requests, replies, admission=None, left=None) -> None:
+    """GPU process: plans from the front ends into the batcher, head outputs back to the front end that asked.
+    `left` (counts, this replica, replicas) with several replicas: counts[fid * replicas + r] the forwards of the exited
+    front end fid still running on replica r, -1 until r has seen it exit. The replica with the admission slots holds a
+    slot of an exited front end for each of its forwards running on any replica, and looks at the others' counts every
+    POLL seconds while it holds some (their forwards end in other processes)."""
+    counts, me, n_replicas = left if left is not None else (None, 0, 1)
 
     pending: list[dict[int, cf.Future]] = [{} for _ in replies]
     pending_lock = threading.Lock()
@@ -366,10 +381,20 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
         if fid not in dead:
             replies[fid].put(message)
 
+    def running(fid):
+        """The forwards of front end fid still running on every replica, None while a replica has not counted them."""
+        with pending_lock:
+            here = len(pending[fid])
+        if counts is None:
+            return here
+        others = [counts[fid * n_replicas + r] for r in range(n_replicas) if r != me]
+        return None if min(others, default=0) < 0 else here + sum(others)
+
     def reclaim_slots(fid):
         """After a frontend dies, its remaining forwards each need one slot until collected."""
-        with pending_lock:
-            outstanding = len(pending[fid])
+        outstanding = running(fid)
+        if outstanding is None:
+            return
         tickets = reserved[fid]
         for _ in range(len(tickets) - outstanding):
             _, ticket = tickets.popitem()
@@ -379,6 +404,8 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
         with pending_lock:
             pending[fid].pop(rid)
             if fid in dead:
+                if counts is not None:
+                    counts[fid * n_replicas + me] = len(pending[fid])
                 requests.put(("reclaim", fid))
                 return
         if f.cancelled():
@@ -387,17 +414,39 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
         exc = f.exception()
         send(fid, (rid, None, _error_line(exc)) if exc is not None else (rid, f.result(), None))
 
+    held = set()   # exited front ends whose slots wait on the other replicas' counts
+    flushes: dict[int, list] = {}   # a flush: [front end that asked, its call, front ends still emptying theirs, stats]
+    tokens = itertools.count()
+
+    def flushed(token, fid):
+        """Front end fid has emptied its caches (or exited): the flush answers once none is left."""
+        f = flushes.get(token)
+        if f is None:
+            return
+        f[2].discard(fid)
+        if not f[2]:
+            del flushes[token]
+            send(f[0], (f[1], f[3], None))
+
     while True:
-        msg = requests.get()
+        try:
+            msg = requests.get(timeout=POLL) if held else requests.get()
+        except queue.Empty:
+            msg = ("reclaim", None)
         command, fid = msg[:2]
         if command == "reclaim":
-            reclaim_slots(fid)
+            for f in [fid] if fid is not None else list(held):
+                reclaim_slots(f)
+                if not reserved[f]:
+                    held.discard(f)
         elif fid in dead:
             continue
         elif command == "frontend_exit":
             with pending_lock:
                 dead.add(fid)
                 outstanding = list(pending[fid].values())
+                if counts is not None:
+                    counts[fid * n_replicas + me] = len(outstanding)
             batcher._planned(-planning[fid])
             planning[fid] = 0
             for rid, ticket in list(reserved[fid].items()):
@@ -407,6 +456,10 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
             for future in outstanding:
                 batcher.cancel_forward(future)
             reclaim_slots(fid)
+            if reserved[fid] and counts is not None:
+                held.add(fid)
+            for token in list(flushes):
+                flushed(token, fid)
             if len(dead) == len(replies):
                 return
         elif command == "begin":
@@ -443,14 +496,19 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
             if exp:
                 payload["experimental"] = exp
             replies[fid].put((rid, payload, None))
-        elif command == "flush":
+        elif command == "flush":   # the engine's caches, then every other front end's (they answer "flushed")
             _, fid, rid = msg
             sessions = batcher.engine.sessions
-            if sessions is not None:
-                sessions.clear()
-            if getattr(batcher.engine, "streams", None) is not None:
-                batcher.engine.streams.clear()
-            replies[fid].put((rid, sessions.stats() if sessions is not None else None, None))
+            batcher.engine.flush_caches()
+            token = next(tokens)
+            flushes[token] = [fid, rid, {f for f in range(len(replies)) if f != fid and f not in dead},
+                              sessions.stats() if sessions is not None else None]
+            for f in flushes[token][2]:
+                send(f, (None, ("flush", me, token), None))
+            flushed(token, fid)
+        elif command == "flushed":
+            _, fid, token = msg
+            flushed(token, fid)
         elif command == "plan":
             _, fid, rid, plan = msg
             planning[fid] -= 1
@@ -460,7 +518,7 @@ def dispatch(batcher, requests, replies, admission=None) -> None:
             fut.add_done_callback(lambda f, fid=fid, rid=rid: answer(f, fid, rid))
 
 
-def _dispatch_channels(batcher, channels, admission=None) -> None:
+def _dispatch_channels(batcher, channels, admission=None, left=None) -> None:
     requests = queue.SimpleQueue()
     replies = [_PipeOutbox(writer) for _, writer in channels]
 
@@ -477,7 +535,7 @@ def _dispatch_channels(batcher, channels, admission=None) -> None:
 
     for fid, (reader, _) in enumerate(channels):
         threading.Thread(target=receive, args=(fid, reader), name="flide-ipc-recv", daemon=True).start()
-    dispatch(batcher, requests, replies, admission)
+    dispatch(batcher, requests, replies, admission, left)
 
 
 def start(n: int, model_dir: str, family_name: str, family_options: dict, model_name: str, host: str, port: int,
@@ -546,9 +604,10 @@ def serve(batcher, fronts, admission=None) -> None:
     raise SystemExit("all HTTP front ends exited")
 
 
-def run_replica(i: int, build, channels, ready, limits=None) -> None:
+def run_replica(i: int, build, channels, ready, limits=None, counts=None) -> None:
     """One replica's GPU process: build its batcher (`build()`, which loads the model), then feed it. `limits`
-    (max running, max queued): this replica keeps the admission slots of the whole server."""
+    (max running, max queued): this replica keeps the admission slots of the whole server. `counts`: the forwards of
+    exited front ends still running, per front end and replica (`dispatch`)."""
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s replica {i} %(name)s %(levelname)s %(message)s")
     _exit_on_sigterm()   # `_stop` ends a replica with SIGTERM: exiting through Python stops its --tp workers too
     admission = None
@@ -559,7 +618,8 @@ def run_replica(i: int, build, channels, ready, limits=None) -> None:
     batcher = build()
     ready.set()
     log.info("replica %d ready", i)
-    _dispatch_channels(batcher, channels, admission)
+    _dispatch_channels(batcher, channels, admission,
+                       (counts, i, len(counts) // len(channels)) if counts is not None else None)
     raise SystemExit("all HTTP front ends exited")
 
 
@@ -572,6 +632,7 @@ def serve_replicas(build, gpus: list[str], fronts, limits=None) -> None:
     route = fronts[3] if len(fronts) > 3 else None
     ctx = mp.get_context("spawn")
     workers = []
+    counts = ctx.Array("i", [-1] * (len(gpus) * len(procs)), lock=False)
     _exit_on_sigterm()
     before = {name: os.environ.get(name) for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
     try:   # the replicas started so far stop too when SIGTERM or an error comes while the others start
@@ -579,7 +640,7 @@ def serve_replicas(build, gpus: list[str], fronts, limits=None) -> None:
             for i, devices in enumerate(gpus):
                 os.environ.update(device_mask(devices))   # a spawned process takes the environment of its start
                 w = ctx.Process(target=run_replica, name=f"flide-replica-{i}",
-                                args=(i, build, channels[i], ready[i], limits if i == 0 else None))
+                                args=(i, build, channels[i], ready[i], limits if i == 0 else None, counts))
                 w.start()
                 workers.append(w)
                 for channel in channels[i]:

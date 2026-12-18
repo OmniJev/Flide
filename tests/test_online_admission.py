@@ -811,4 +811,39 @@ def test_front_ends_answer_the_errors_one_process_answers(remote):
     assert refused == 422 and "a part out of order" in refused_body, (refused, refused_body)
     assert lacks == 500 and "torchvision" in lacks_body, (lacks, lacks_body)
 
+
+class _Keeper:
+    """A family's planners keeping pictures between requests: how often /flush_cache emptied them."""
+
+    def __init__(self):
+        self.flushes = 0
+
+    def flush_caches(self):
+        self.flushes += 1
+
+    def for_thread(self):
+        return self
+
+
+@pytest.mark.parametrize("exits", [False, True])
+def test_flush_empties_every_front_end_before_it_answers(exits):
+    """/flush_cache on one front end empties what every front end keeps, and answers once they all have (a front end
+    that exits instead counts as done)."""
+    engine = SimpleNamespace(sessions=None, flushes=0)
+    engine.flush_caches = lambda: setattr(engine, "flushes", engine.flushes + 1)
+    to_gpu, replies = queue.Queue(), [queue.Queue(), queue.Queue()]
+    threading.Thread(target=dispatch, args=(SimpleNamespace(engine=engine, _planned=lambda d: None), to_gpu, replies),
+                     daemon=True).start()
+    keepers = [_Keeper(), _Keeper()]
+    bridges = [RemoteBatcher(keepers[i], i, [to_gpu], replies[i], planners=1) for i in range(1 if exits else 2)]
+    flush = bridges[0].flush_sessions()
+    if exits:   # front end 1 never reads its pipe, then exits
+        with pytest.raises(cf.TimeoutError):
+            flush.result(timeout=0.3)
+        to_gpu.put(("frontend_exit", 1))
+    assert flush.result(timeout=3) is None
+    assert engine.flushes == 1 and [k.flushes for k in keepers] == [1, 0 if exits else 1]
+    for i in range(len(bridges)):
+        to_gpu.put(("frontend_exit", i))
+
 # SPDX-License-Identifier: Apache-2.0
