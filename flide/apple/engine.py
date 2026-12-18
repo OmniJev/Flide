@@ -114,13 +114,15 @@ class Engine:
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share=None, adapter: str | None = None, prefill_chunk: int = 0,
-                 stream_cache_gb: float = 2.0, **format_options):
-        # stream_cache_gb: the CUDA engine's room for live streams, which a Mac does not run (refused per request)
+                 stream_cache_gb: float = 2.0, experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32",
+                 **format_options):
+        # stream_cache_gb: the CUDA engine's room for live streams, which a Mac does not run (refused per request);
+        # session_mark_dtype: the prefix tree's save points, with the tree refused here
         refused = [what for on, what in (
             (batch_invariant, "--batch-invariant"), (adapters is not None or share is not None, "LoRA adapters"),
             (session_cache_gb == "auto" or (session_cache_gb or 0) > 0, "the session cache"),
             (int((backbone_options or {}).get("tp", 1) or 1) > 1, "tensor parallel"),
-            (bool(prefill_chunk), "--prefill-chunk")) if on]
+            (bool(prefill_chunk), "--prefill-chunk"), (experimental_prefix_tree, "--prefix-tree")) if on]
         if refused:
             raise ValueError(f"on a Mac (device mlx), flide does not run {', '.join(refused)} yet")
         quantize = (backbone_options or {}).get("quantize")
@@ -381,6 +383,9 @@ class Engine:
 
     def cost(self, plan: Plan) -> int:
         return self._rooted(plan).tokens
+
+    def flush_caches(self) -> None:
+        """/flush_cache: nothing to empty, as this engine keeps no session cache or streams yet."""
 
     def warmup(self) -> None:
         """One small plan, so the kernels compile before the first request."""
