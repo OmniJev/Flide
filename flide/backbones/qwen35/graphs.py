@@ -55,8 +55,11 @@ from ...states import PAGE
 from ..parallel import capture_mode, capturing
 from ... import settings
 from ..base import capture_progress, norm_eps
+from ...states import Views
 from .ops import add_rms, ffn, final_norm, last_qkv, qk_norm_rope, rms, rows_ranges
 from .ops import gate as gate_out
+from ...kernels.attention_tree import attention_tree
+from ...kernels.gdn_tree import gdn_tree_level_static
 
 log = logging.getLogger("flide.graphs")
 
@@ -74,10 +77,11 @@ TAIL_LADDER = (256, 512, 1024)
 # of padding costs as much as a real one in the matrix products)
 FLAT_LADDER = (tuple(range(128, 512, 64)) + tuple(range(512, 2048, 128)) + tuple(range(2048, 4096, 128))
                + tuple(range(4096, 8192, 256)) + tuple(range(8192, 16385, 512)))
-# [experimental] dense ladder & static limits for 3/4-span paged prefix-tree CUDA graphs (lazily allocated)
-TREE_LADDER = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)
+# [experimental] prefix-tree CUDA graphs (lazily allocated): the flat graphs' lengths from 256 tokens, so a round pads
+# as little as a flat one, and static limits for their 3/4-span paged attention
+TREE_LADDER = tuple(T for T in FLAT_LADDER if T >= 256)
 TREE_MAX_LEVELS = 4
-TREE_SPAN_ROWS = 8          # 4-span [8, T]: Span 0 paged cached + Spans 1..3 live (serves 3-span & 4-span plans)
+TREE_SPAN_ROWS = 10         # 5-span [10, T]: Span 0 paged cached + Spans 1..4 live (serves 3- to 5-span plans)
 TREE_MAX_PAGES = 2048       # max concatenated cached pages in tree_page_table
 TREE_MAX_READS = 512        # max leaf branch readouts per tree round
 TREE_MAX_SLOTS = 256        # max leaf branch slots (slot 255 stays strictly empty for padded gdn.flat chunks)
@@ -85,7 +89,8 @@ TREE_FLAT_LEVELS = (32, 64, 64)   # fixed prefix-level slot capacities for Tenso
 TREE_MAX_INTERNAL = sum(TREE_FLAT_LEVELS)   # 160 internal prefix GDN slots
 TREE_MAX_RESUMES = 16       # resumed root GDN states (row 16 is zero row; matches SESSION_REQUESTS)
 TREE_MAX_STATE_SLOTS = TREE_MAX_INTERNAL + TREE_MAX_RESUMES
-TREE_MAX_SNAPS = 16         # max save-node snapshots per tree round (matches SESSION_REQUESTS)
+TREE_MAX_SNAPS = 16         # max save-node snapshots per tree round (matches SESSION_REQUESTS); a round with more keeps
+# the shallowest (shared trunks first)
 TREE_TOTAL_SLOTS = TREE_MAX_INTERNAL + TREE_MAX_SLOTS   # 416 total slots in gdn.flat cu
 TREE_FALLBACK_PAGES = 512   # fallback paged pool size when RadixKVArena has no physical k_pools attached
 
@@ -124,21 +129,69 @@ def _rung(ladder, n: int) -> int | None:
     return ladder[i] if i < len(ladder) else None
 
 
-def _grouped_copy(pairs) -> None:
-    """dst.copy_(src) for every (dst, src): the contiguous pairs grouped by dtype into one foreach copy each (a few
-    multi-tensor kernels instead of a copy per tensor), the rest one by one."""
-    groups, rest = {}, []
-    for d, s_ in pairs:
+class _Copies:
+    """dst.copy_(src) pairs gathered for one go (`run`): the contiguous ones grouped by dtype into one foreach copy each
+    (a few multi-tensor kernels instead of a copy per tensor), the rest one by one."""
+
+    def __init__(self):
+        self.groups, self.rest = {}, []
+
+    def add(self, d, s_) -> None:
         if d.is_contiguous() and s_.is_contiguous():
-            groups.setdefault(d.dtype, ([], []))
-            groups[d.dtype][0].append(d)
-            groups[d.dtype][1].append(s_)
+            self.many([d], [s_])
         else:
-            rest.append((d, s_))
-    for ds, ss in groups.values():
-        torch._foreach_copy_(ds, ss)
-    for d, s_ in rest:
-        d.copy_(s_)
+            self.rest.append((d, s_))
+
+    def many(self, ds, ss) -> None:
+        """Pairs known contiguous, all of `ds[0]`'s dtype."""
+        if ds:
+            got = self.groups.setdefault(ds[0].dtype, ([], []))
+            got[0].extend(ds)
+            got[1].extend(ss)
+
+    def run(self) -> None:
+        for ds, ss in self.groups.values():
+            torch._foreach_copy_(ds, ss)
+        for d, s_ in self.rest:
+            d.copy_(s_)
+
+
+def _blocks(ts: list) -> list[list[int]]:
+    """Indices of the tensors `ts` grouped by dtype and shape, the first seen first."""
+    got: dict = {}
+    for n, t in enumerate(ts):
+        got.setdefault((t.dtype, tuple(t.shape)), []).append(n)
+    return list(got.values())
+
+
+def _views(device, specs: list, blocks: list[list[int]]) -> list:
+    """Empty tensors of `specs` ((shape, dtype) each) in one device allocation, those of each of `blocks` (one dtype and
+    shape, as `_blocks` groups them) the rows of one block, each block 256-byte aligned (a block of rows of another size
+    one block a tensor). In the order of `specs`."""
+    spans, at = [], 0
+    for b in blocks:
+        shape, dtype = specs[b[0]]
+        row = int(np.prod(shape)) * dtype.itemsize
+        for one in ([b] if row % 256 == 0 or len(b) == 1 else [[n] for n in b]):
+            spans.append((one, at))
+            at += (row * len(one) + 255) // 256 * 256
+    mem = torch.empty(at, dtype=torch.uint8, device=device)
+    out = [None] * len(specs)
+    for one, o in spans:
+        shape, dtype = specs[one[0]]
+        rows = mem[o: o + int(np.prod(shape)) * dtype.itemsize * len(one)].view(dtype).view(len(one), *shape).unbind(0)
+        for n, v in zip(one, rows):
+            out[n] = v
+    return out
+
+
+def _carve(device, ts: list, blocks: list[list[int]], copies: _Copies) -> list:
+    """Copies of the contiguous tensors `ts` in one device allocation laid out by `_views`; their copies go to
+    `copies`. The copies in the order of `ts`."""
+    out = _views(device, [(t.shape, t.dtype) for t in ts], blocks)
+    for b in blocks:
+        copies.many([out[n] for n in b], [ts[n] for n in b])
+    return out
 
 
 def flat_dims(T: int) -> tuple[int, int, int]:
@@ -1135,9 +1188,19 @@ class RequestGraphs:
         """(sequence the prefix part holds, branches, prefix length, entry, start, end of level 1) of a session request
         (prefix, branches, entry or None, start, mark or None); one branch runs with the prefix as one sequence (with the
         batch-invariant products a branch of its own)."""
-        pre, sufs, entry, start, mark = req
+        pre, sufs, entry, start, mark = req[:5]
         seq, sufs = (pre + sufs[0], []) if len(sufs) == 1 and not settings.batch_invariant else (pre, sufs)
         return seq, sufs, len(pre), entry, start, (mark if mark and mark > start else len(seq))
+
+    @classmethod
+    def _sflat_m2(cls, req) -> int:
+        """Where a session request's level 1 ends: one stride before its save point, so the state there is kept as an
+        earlier save point, else (no save point, no room for one, or a sixth field true: a request that saves at its
+        mark alone, as a live stream's part does, whose levels then fall where the packed path's do) at the save point,
+        or with none at the sequence's end: every level then starts on a chunk of a fresh request's."""
+        _, _, _, _, start, m = cls._sflat_parts(req)
+        saves = req[4] and req[4] > start
+        return m if not saves or len(req) > 5 and req[5] or m - MARK_STRIDE <= start else m - MARK_STRIDE
 
     def sflat_shape(self, reqs) -> int | None:
         """Length of the session flat graph a round of session requests fits, or None."""
@@ -1148,7 +1211,7 @@ class RequestGraphs:
             seq, sufs, _, _, start, m = self._sflat_parts(req)
             tokens += len(seq) - start + sum(map(len, sufs))
             nb += len(sufs)
-            m2 = m - MARK_STRIDE if m - MARK_STRIDE > start else m   # no earlier mark to split at: all in level 1
+            m2 = self._sflat_m2(req)
             chunks += (-(-(m2 - start) // CHUNK) + -(-(m - m2) // CHUNK) + -(-(len(seq) - m) // CHUNK)
                        + sum(-(-len(x) // CHUNK) for x in sufs))
             ctx += len(seq)
@@ -1162,11 +1225,13 @@ class RequestGraphs:
                 return T
         return None
 
-    def _stage_sflat(self, reqs, T: int) -> list:
+    def _stage_sflat(self, reqs, T: int, spots=None, media=None) -> list:
         """Write a session round into the session flat graph's inputs (as `_stage_flat`, with the prefixes in two levels:
         every request's tokens from its resume point to its save point, then every request's rest), the context buffer's
-        metadata and saved keys, the resumed states and convolution windows. Returns per request (context start,
-        save point or None)."""
+        metadata and saved keys, the resumed states and convolution windows. `spots`: per request without branches of
+        its own the positions of its sequence read in place of its last token, or None; `media`: per request the media
+        inside its sequence ((position, rows) spans and the value `embed_media` turns into them) written over their
+        rows, or None. Returns per request (context start, save point or None)."""
         sb = self._session_buffers()
         R = SESSION_REQUESTS
         P, B, C = sflat_dims(T)
@@ -1186,7 +1251,7 @@ class RequestGraphs:
         meta = sb["host_meta"].numpy()
         dump = SESSION_CTX - 1
         parts = [self._sflat_parts(req) for req in reqs]
-        m2s = [m - MARK_STRIDE if m - MARK_STRIDE > start else m for seq, _, _, entry, start, m in parts]
+        m2s = [self._sflat_m2(req) for req in reqs]
         lens = np.zeros(S, np.int64)
         c_at, starts1, starts2, starts3, cstart = 0, [], [], [], []
         at = 0
@@ -1246,9 +1311,9 @@ class RequestGraphs:
         for j, (seq, sufs, Pj, entry, start, m) in enumerate(parts):
             n = len(seq)
             if not sufs:
-                last = where(j, n - 1)
-                reads[nread] = last
-                nread += 1
+                for q in (spots[j] if spots and spots[j] is not None else (n - 1,)):
+                    reads[nread] = where(j, q)
+                    nread += 1
             for sfx in sufs:
                 k_ = len(sfx)
                 s_ = slice(at, at + k_)
@@ -1332,52 +1397,82 @@ class RequestGraphs:
         self.staged.record()
         dev_ids = self.flat_in[lay["ids"][0]: lay["ids"][1]]
         torch.index_select(self.lm.embed_tokens.weight, 0, dev_ids, out=self.emb_flat[:T])
-        pairs = []
+        rows, values = [], []
+        for j, held in enumerate(media or ()):
+            if held is not None:
+                rows += [where(j, a + t) for a, k_ in held[0] for t in range(k_)]
+                values.append(held[1])
+        if values:
+            self.bb.place_media(self.emb_flat, torch.tensor(rows, dtype=torch.long).to(self.emb_flat.device), values)
+        copies = _Copies()
         for j, (seq, _, _, entry, start, m) in enumerate(parts):   # saved states, windows and keys of the resumed
             if entry is None:
                 continue
             st = entry.states[start]
-            for i in sb["S"]:
-                pairs.append((sb["S"][i][j], st["S"][i].view_as(sb["S"][i][j])))
-                at = 0
-                for c in st["conv"][i]:   # [rows, W] pieces of the window, right-aligned into [cd, 4]
-                    c2 = c.reshape(c.shape[-2], c.shape[-1])
-                    pairs.append((sb["convT"][i][j, at: at + c2.shape[0], 4 - c2.shape[1]:], c2))
-                    at += c2.shape[0]
-            for i in sb["K"]:
-                K0, V0 = entry.kv[i]
-                pairs += [(sb["K"][i][cstart[j]: cstart[j] + start], K0[:start]),
-                          (sb["V"][i][cstart[j]: cstart[j] + start], V0[:start])]
-        _grouped_copy(pairs)
+            if isinstance(st["conv"], Views):   # saved by `_sflat_entry`: the pieces of slot j's windows in order
+                sids, dS, wids, dconv = self._entry_slots(j, False)[4]
+                copies.many(dS, [st["S"][i] for i in sids])
+                copies.many(dconv, [c for i in wids for c in st["conv"][i]])
+            else:
+                for i in sb["S"]:
+                    copies.add(sb["S"][i][j], st["S"][i].view_as(sb["S"][i][j]))
+                    at = 0
+                    for c in st["conv"][i]:   # [rows, W] pieces of the window, right-aligned into [cd, 4]
+                        c2 = c.reshape(c.shape[-2], c.shape[-1])
+                        copies.add(sb["convT"][i][j, at: at + c2.shape[0], 4 - c2.shape[1]:], c2)
+                        at += c2.shape[0]
+            kv, c0 = entry.kv, cstart[j]
+            if isinstance(kv, Views):
+                copies.many([t[c0: c0 + start] for i in sb["K"] for t in (sb["K"][i], sb["V"][i])],
+                            [t[:start] for i in sb["K"] for t in kv[i]])
+            else:
+                for i in sb["K"]:
+                    K0, V0 = kv[i]
+                    copies.add(sb["K"][i][c0: c0 + start], K0[:start])
+                    copies.add(sb["V"][i][c0: c0 + start], V0[:start])
+        copies.run()
         return out
 
-    def _sflat_entry(self, j: int, cstart: int, mark: int, pairs: list, second: bool = False,
-                     upto: int | None = None):
-        """(states, kv) at request j's save point, in the Entry layout, as views of one device allocation; the copies
-        that fill it are appended to `pairs` (a round's go in a few grouped copies). `second`: the earlier of the two
-        save points, whose state and window come from level 1's end."""
+    def _entry_slots(self, j: int, second: bool) -> tuple:
+        """Save slot j's sources in the session buffers (the same rows every round): the layers with states, their
+        states, the layers with windows, the windows' pieces ([kd, 4], [kd, 4], [vd, 4], oldest input first), their
+        blocks (`_blocks`) and bytes, and where a resume writes each piece back (`_stage_sflat`)."""
         sb = self.sess
-        states = sb["snapS2"] if second else sb["snapS"]
-        windows = sb["snapconvT2"] if second else sb["snapconvT"]
-        parts = [states[i][j] for i in states]
-        for i in windows:
-            win = windows[i][j]                                             # [cd, 4]: oldest input first
-            kd = self.conv[i][0].shape[1]
-            parts += [win[:kd], win[kd: 2 * kd], win[2 * kd:]]
+        got = sb.setdefault("entry_slots", {}).get((j, second))
+        if got is None:
+            states = sb["snapS2"] if second else sb["snapS"]
+            windows = sb["snapconvT2"] if second else sb["snapconvT"]
+            sids, wids = list(states), list(windows)
+            conv, back = [], []
+            for i in wids:
+                win, kd = windows[i][j], self.conv[i][0].shape[1]
+                conv += [win[:kd], win[kd: 2 * kd], win[2 * kd:]]
+                back += [sb["convT"][i][j, :kd], sb["convT"][i][j, kd: 2 * kd], sb["convT"][i][j, 2 * kd:]]
+            S = [states[i][j] for i in sids]
+            nb = lambda ts: sum(t.numel() * t.element_size() for t in ts)
+            resume = (sids, [sb["S"][i][j] for i in sids], wids, back)
+            got = sb["entry_slots"][(j, second)] = (sids, S, wids, conv, resume, _blocks(S + conv), nb(S), nb(conv))
+        return got
+
+    def _sflat_entry(self, j: int, cstart: int, mark: int, copies: _Copies, second: bool = False,
+                     upto: int | None = None):
+        """(states, kv) at request j's save point, in the Entry layout, as views of one device allocation: the states,
+        each piece of the windows and the keys and values of every layer the rows of a block (`_carve`, `Views`), so a
+        round's saves are a few grouped copies (`copies`) and a resume from it the same (`_stage_sflat`). `second`: the
+        earlier of the two save points, whose state and window come from level 1's end."""
+        sb = self.sess
+        sids, S, wids, conv, _, blocks, s_bytes, c_bytes = self._entry_slots(j, second)
         upto = mark if upto is None else upto   # the packed path's shape: the whole prefix, not only up to the mark
-        parts += [t[cstart: cstart + upto] for i in sb["K"] for t in (sb["K"][i], sb["V"][i])]
-        offsets, at = [], 0
-        for p_ in parts:
-            offsets.append(at)
-            at += (p_.numel() * p_.element_size() + 255) // 256 * 256
-        mem = torch.empty(at, dtype=torch.uint8, device=self.device)
-        views = [mem[o: o + p_.numel() * p_.element_size()].view(p_.dtype).view(p_.shape) for p_, o in zip(parts, offsets)]
-        pairs += zip(views, parts)
-        it = iter(views)
-        S = {i: next(it) for i in states}
-        conv = {i: [next(it) for _ in range(3)] for i in windows}
-        kv = {i: (next(it), next(it)) for i in sb["K"]}
-        return {mark: {"S": S, "conv": conv}}, kv
+        kids = list(sb["K"])
+        kv = [t[cstart: cstart + upto] for i in kids for t in (sb["K"][i], sb["V"][i])]
+        fixed = len(S) + len(conv)
+        out = _carve(self.device, S + conv + kv, blocks + [[fixed + n for n in b] for b in _blocks(kv)], copies)
+        cv = out[len(S): fixed]
+        states = {"S": Views(zip(sids, out[: len(S)]), s_bytes),
+                  "conv": Views(((i, cv[3 * k: 3 * k + 3]) for k, i in enumerate(wids)), c_bytes)}
+        kvs = out[fixed:]
+        return {mark: states}, Views(((i, (kvs[2 * k], kvs[2 * k + 1])) for k, i in enumerate(kids)),
+                                     sum(t.numel() * t.element_size() for t in kv))
 
     @torch.inference_mode()
     def run_sflat(self, reqs):
@@ -1394,17 +1489,17 @@ class RequestGraphs:
         self.graphs[("sflat", T)].replay()
         n = sum(max(1, len(req[1])) for req in reqs)
         hidden = self.out_flat[:n].clone()
-        pairs = []
+        copies = _Copies()
         snaps = []
         for j, (c, mark, earlier) in enumerate(where):
             # one entry, as the packed path saves it: the whole prefix's keys and values, with the state at both
             # marks. Two entries with the same tokens would only duplicate the prefix.
             out = []
             plen = parts_len[j]
-            if earlier:
-                out.append(self._sflat_entry(j, c, earlier, pairs, second=True, upto=plen))
+            if earlier:   # with a later mark only its keys and values are kept, so none for this one
+                out.append(self._sflat_entry(j, c, earlier, copies, second=True, upto=0 if mark else plen))
             if mark:
-                out.append(self._sflat_entry(j, c, mark, pairs, upto=plen))
+                out.append(self._sflat_entry(j, c, mark, copies, upto=plen))
             if not out:
                 snaps.append([])
                 continue
@@ -1413,8 +1508,51 @@ class RequestGraphs:
                 states.update(st)
                 kv = k
             snaps.append([(mark or earlier, (states, kv))])
-        _grouped_copy(pairs)
+        copies.run()
         return hidden, snaps
+
+    @staticmethod
+    def _live_req(part):
+        tokens, start, entry, mark, _, _ = part
+        return (list(tokens), [], entry, start, mark, True)   # one save point: the levels of the packed path
+
+    def live_shape(self, parts) -> int | None:
+        """Length of the session flat graph a round of live streams' parts fits (formats.base.Plan.stream), or None:
+        each part (tokens, start, entry or None, mark or None, media or None, reads) is the stream's tokens run from
+        `start`, resuming `entry` there, with `media` ((position, rows) spans and the value `embed_media` turns into
+        them) written over their rows, read at the positions `reads` and saved at `mark`; reads and media lie in the
+        tokens it runs."""
+        if self.bb.midloop is not None or not parts:   # midloop: the flat graphs only
+            return None
+        T = self.sflat_shape([self._live_req(p) for p in parts])
+        if T is None or sum(len(p[5]) for p in parts) > sum(sflat_dims(T)[:2]):
+            return None
+        for tokens, start, _, _, media, reads in parts:
+            inside = lambda a, n: start <= a and a + n <= len(tokens)
+            if not all(inside(q, 1) for q in reads) or media is not None and not all(inside(a, n) for a, n in media[0]):
+                return None
+        return T
+
+    @torch.inference_mode()
+    def run_live(self, parts):
+        """A round of live streams' parts (`live_shape`) in one replay: per part (final-norm hidden states at its reads,
+        and with its mark (states, kv) there as the packed path saves them, the keys and values of every token, else
+        None), or None when the round does not fit. A part's rows are its own: what runs beside it moves none of them
+        while the graph's length stays the same."""
+        T = self.live_shape(parts)
+        if T is None or not self.capture(("sflat", T)):
+            return None
+        where = self._stage_sflat([self._live_req(p) for p in parts], T, spots=[p[5] for p in parts],
+                                  media=[p[4] for p in parts])
+        self.graphs[("sflat", T)].replay()
+        hidden = self.out_flat[: sum(len(p[5]) for p in parts)].clone()
+        out, at, copies = [], 0, _Copies()
+        for j, ((c, saved, _), p) in enumerate(zip(where, parts)):
+            snap = None if saved is None else self._sflat_entry(j, c, saved, copies, upto=len(p[0]))
+            out.append((hidden[at: at + len(p[5])], snap))
+            at += len(p[5])
+        copies.run()
+        return out
 
     def capture_sflat(self, log_fn=None) -> None:
         """Capture the session flat graphs (the session cache on)."""
@@ -1462,12 +1600,12 @@ class RequestGraphs:
         """(states, kv) of the buffers at P = pos, in the Entry layout the packed path writes."""
         return self._saved(pos, self.S, self.conv)
 
-    def _saved(self, pos: int, S: dict, conv: dict):
+    def _saved(self, pos: int, S: dict, conv: dict, upto: int | None = None):
         """Copies of a recurrent state, its convolution windows and the keys and values before `pos`, as views of one
         device allocation: the session cache grows by an entry per request, and every fresh device allocation can
         stall for 100s of ms, so an entry takes one (carved from the memory the engine reserves for the cache)."""
         parts = [S[i][0] for i in S] + [c[0] for i in conv for c in conv[i]]
-        parts += [t[:pos] for i in self.K for t in (self.K[i], self.V[i])]
+        parts += [t[:pos if upto is None else upto] for i in self.K for t in (self.K[i], self.V[i])]
         offsets, at = [], 0
         for p in parts:
             offsets.append(at)
@@ -1486,7 +1624,7 @@ class RequestGraphs:
 
     def snapshot_mark2(self, pos: int):
         """(states, kv) at the end of segment A1 of the last three-segment continuation, one stride before `pos`."""
-        return self._saved(pos, self.S_mark2, self.conv_mark2)
+        return self._saved(pos, self.S_mark2, self.conv_mark2, upto=0)   # its caller keeps the later point's kv
 
     def _stage_cont(self, a: list[int], W: int, b: list[int] = (), Wb: int = 0) -> None:
         self.staged.synchronize()
@@ -1641,10 +1779,10 @@ class RequestGraphs:
         self.pos_start.fill_(P + offset)
         return self._run_branches(chunks, shapes)
 
-    # ---- [experimental] 3/4-span paged prefix-tree graphs (--experimental-prefix-tree) ----------
+    # ---- [experimental] 3/4-span paged prefix-tree graphs (--prefix-tree) ----------
 
     def attach_tree_arena(self, arena) -> None:
-        """Bind `RadixKVArena` static VMM k_pools/v_pools into tree graphs; invalidates stale graphs if VAs change."""
+        """Bind `RadixKVArena`'s static k_pools/v_pools into the tree graphs; drops stale graphs if the pools move."""
         self._tree_arena = arena
         if self._tree is None or arena is None:
             return
@@ -1667,7 +1805,7 @@ class RequestGraphs:
     def _tree_buffers(self, arena=None, need_emb: bool = False) -> dict:
         """Lazily allocate static device & pinned-host staging buffers for `("tree", T)` / `("mtree", T)` graphs.
 
-        Never called when `--experimental-prefix-tree` is OFF (0 extra HBM bytes on default path).
+        Never called when `--prefix-tree` is OFF (0 extra HBM bytes on default path).
         """
         if arena is not None:
             self._tree_arena = arena
@@ -1823,8 +1961,6 @@ class RequestGraphs:
             o_out = o.reshape(T, nv, m.head_v_dim)
         else:
             # Exact CPU reference path for unit tests without CUDA/Triton (reuses single shared h_buf & gdn_o_buf).
-            from ...kernels.gdn_tree import gdn_tree_level_static
-
             w_conv = w["conv"].float()  # [cd, 4]
             x_c = p[:, :cd].float()
             saved_c = tb["conv_saved"][i].float()
@@ -1883,10 +2019,8 @@ class RequestGraphs:
 
     def _attn_tree_static(self, m, w, x, cos, sin, i: int, T: int, rows=None):
         """Graph-safe 4-span paged attention writing new K/V directly to static k_pool/v_pool via dump-page-0 safe index_copy_."""
-        from ...kernels.attention_tree import attention_tree
-
         tb = self._tree
-        ranges_view = tb["tree_ranges"][: TREE_SPAN_ROWS * T].view(TREE_SPAN_ROWS, T)   # contiguous [8, T] stride (T, 1)
+        ranges_view = tb["tree_ranges"][: TREE_SPAN_ROWS * T].view(TREE_SPAN_ROWS, T)   # contiguous [10, T] stride (T, 1)
         if rows is not None:
             q, gate, k, v = last_qkv(m, w, x, rows, cos, sin)
             kr = ranges_view.index_select(1, rows).contiguous()
@@ -2002,7 +2136,7 @@ class RequestGraphs:
 
     def capture_tree(self, ladder=TREE_LADDER, max_tokens: int | None = None, arena=None,
                      media: bool | None = None, log_fn=None) -> None:
-        """Register and capture static 3/4-span paged tree graphs (called ONLY when --experimental-prefix-tree is on)."""
+        """Register and capture static 3/4-span paged tree graphs (called ONLY when --prefix-tree is on)."""
         self._tree_ladder = tuple(ladder)
         self._tree_ready = True
         if arena is not None:
@@ -2022,6 +2156,25 @@ class RequestGraphs:
                 n_ok += 1
         (log_fn or log.info)(f"captured {n_ok} prefix-tree graphs in {time.perf_counter() - t0:.1f}s")
 
+    def warm_tree(self) -> None:
+        """The prefix tree's attention with span 0 live as well as paged, for the kernel bundles (the backbone's
+        `warm_counts`): the graphs page span 0, and a round no graph takes (more reads, slots or levels than they hold)
+        keeps it live when nothing in it resumes from the cache. One form each: no count of a round specializes it."""
+        tb = self._tree
+        if tb is None:
+            return
+        done = set()
+        for i, kp in tb["k_pools"].items():
+            nh, nkv = self.bb._w[i]["heads"]
+            if (nh, nkv, kp.shape[-1], kp.dtype) in done:
+                continue
+            done.add((nh, nkv, kp.shape[-1], kp.dtype))
+            q, kv = kp.new_zeros((1, nh, kp.shape[-1])), kp.new_zeros((1, nkv, kp.shape[-1]))
+            ranges = torch.zeros((TREE_SPAN_ROWS, 1), dtype=torch.int32, device=kp.device)
+            attention_tree(q, kv, kv, ranges, page_size=PAGE)
+            attention_tree(q, kv, kv, ranges, k_pool=kp, v_pool=tb["v_pools"][i], page_table=tb["tree_page_table"][:1],
+                           page_size=PAGE)
+
     def _stage_tree_host(
         self,
         plan,
@@ -2032,7 +2185,7 @@ class RequestGraphs:
         save_nodes=(),
         embeds=None,
     ) -> dict | None:
-        """Stage a TreePlan into pinned host buffers, commit VMM pages, and issue non-blocking H2D copies.
+        """Stage a TreePlan into pinned host buffers and issue non-blocking H2D copies.
 
         Returns staging metadata for post-replay save extraction, or None if the plan exceeds static fallback capacity.
         """
@@ -2097,7 +2250,7 @@ class RequestGraphs:
             resume_idx_of[nid] = r_i
             resume_slot_of[nid] = TREE_MAX_INTERNAL + r_i
 
-        # Compute physical write pages for any save_nodes BEFORE graph.replay() (and commit VMM granules!).
+        # Compute physical write pages for any save_nodes BEFORE graph.replay().
         using_arena = bool(tb["using_arena_pools"])
         pt_np = np.asarray(plan.page_table, dtype=np.int32)
         # B3: Guard fallback pool & arena bounds BEFORE any copy or allocation.
@@ -2111,7 +2264,6 @@ class RequestGraphs:
         span_write_pages: dict[tuple[int, int], list[int]] = {}
         reserved_this_round: list[int] = []
         save_meta: list[dict] = []
-        all_needed_pages: list[int] = [int(p) for p in pt_np.tolist() if int(p) > 0]
 
         def _rollback_pages(pgs_to_return: list[int]) -> None:
             if not pgs_to_return or not using_arena or arena is None:
@@ -2194,7 +2346,6 @@ class RequestGraphs:
 
                 reserved_this_round.extend(in_flight)
                 in_flight = []
-                all_needed_pages.extend(node_live_pages)
                 res_pages = (
                     list(res_entry[0].kv["pages"][: int(res_entry[1]) // pg])
                     if (res_entry is not None and isinstance(res_entry[0].kv, dict) and "pages" in res_entry[0].kv)
@@ -2265,10 +2416,6 @@ class RequestGraphs:
                 _rollback_pages(to_rb)
                 return None
 
-            # CRITICAL INVARIANT: Commit all VMM physical granules BEFORE graph.replay()!
-            if arena is not None and hasattr(arena, "ensure_pages_committed") and all_needed_pages:
-                arena.ensure_pages_committed(all_needed_pages)
-
             if self.device.type == "cuda":
                 self.staged.synchronize()
 
@@ -2300,8 +2447,8 @@ class RequestGraphs:
             else:
                 h_pos3[:, :T_real] = plan.positions[None, :]
 
-            # Unified 4-span layout: Span 0 is ALWAYS paged (K_pool/V_pool), Spans 1..3 are live.
-            # Uncached plans shift their [6, T_real] live ranges into Spans 1..3 leaving Span 0 empty [0, 0).
+            # Unified 5-span layout: Span 0 is ALWAYS paged (K_pool/V_pool), Spans 1..4 are live.
+            # Uncached plans shift their [6 or 8, T_real] live ranges into Spans 1.. leaving Span 0 empty [0, 0).
             h_ranges[:, :] = 0
             kr_rows = int(plan.key_ranges.shape[0])
             if plan.has_cached_span0:
@@ -2452,16 +2599,16 @@ class RequestGraphs:
 
             # Stage resumed GDN states into compact per-layer `h_resume[i]`, conv windows, and (compat mode) KV pages.
             if resume_items:
-                pairs = []
+                copies = _Copies()
                 for r_i, (entry, st_pos) in enumerate(unique_resumes):
                     st = entry.states[st_pos]
                     for i in tb["h_resume"]:
-                        pairs.append((
+                        copies.add(
                             tb["h_resume"][i][r_i],
                             st["S"][i].to(device=self.device, dtype=torch.float32).view_as(tb["h_resume"][i][r_i]),
-                        ))
+                        )
                         conv_cat = torch.cat(st["conv"][i]).T.to(device=self.device, dtype=self.dtype)
-                        pairs.append((tb["conv_saved"][i][4 * r_i : 4 * r_i + 4], conv_cat))
+                        copies.add(tb["conv_saved"][i][4 * r_i : 4 * r_i + 4], conv_cat)
                 if not using_arena:
                     filled_pages: set[tuple[int, ...]] = set()
                     for nid, entry, st_pos in resume_items:
@@ -2486,10 +2633,9 @@ class RequestGraphs:
                         for i in tb["k_pools"]:
                             K0, V0 = entry.kv[i]
                             for dst_lo, src_lo, length in runs:
-                                pairs.append((tb["k_pools"][i][dst_lo : dst_lo + length], K0[src_lo : src_lo + length]))
-                                pairs.append((tb["v_pools"][i][dst_lo : dst_lo + length], V0[src_lo : src_lo + length]))
-                if pairs:
-                    _grouped_copy(pairs)
+                                copies.add(tb["k_pools"][i][dst_lo : dst_lo + length], K0[src_lo : src_lo + length])
+                                copies.add(tb["v_pools"][i][dst_lo : dst_lo + length], V0[src_lo : src_lo + length])
+                copies.run()
 
             return {
                 "total_reads": len(flat_reads),
@@ -2502,31 +2648,34 @@ class RequestGraphs:
             raise
 
     def _extract_tree_saves(self, stage_info: dict) -> dict:
-        """Read saved GDN states/conv windows and KV payloads after a static tree graph replay."""
+        """Read saved GDN states/conv windows and KV payloads after a static tree graph replay. A save's states and
+        convolution windows are carved as a session save's (`_carve`), its keys and values (when they are not the
+        arena's) laid out by `_views`, and the round's copies go in a few grouped ones (`_Copies`)."""
         tb = self._tree
         save_meta = stage_info["save_meta"]
         if not save_meta:
             return {}
         using_arena = stage_info["using_arena"]
+        gdn_layers = list(tb["snap_buf"])
+        # the convolution windows as [save, cd, 4] (oldest input first), so each third of a window is contiguous
+        wins = {i: tb["snap_conv_out"][i][: len(save_meta)].transpose(1, 2).contiguous() for i in gdn_layers}
+        copies = _Copies()
         saved_out: dict[int, dict] = {}
         for s_pos, sm in enumerate(save_meta):
             nid = sm["nid"]
             end_pos = sm["end_pos"]
-            st_S = {}
-            st_conv = {}
-            for i in tb["snap_buf"]:
-                m = self.bb.layers[i].linear_attn
-                kd, cd = m.key_dim, 2 * m.key_dim + m.value_dim
-                st_S[i] = tb["snap_buf"][i][s_pos].clone()
-                win = tb["snap_conv_out"][i][s_pos]  # [4, cd]
-                st_conv[i] = [
-                    win[:, lo:hi].T.clone(memory_format=torch.contiguous_format)
-                    for lo, hi in ((0, kd), (kd, 2 * kd), (2 * kd, cd))
-                ]
+            srcs = [tb["snap_buf"][i][s_pos] for i in gdn_layers]
+            for i in gdn_layers:
+                kd = self.bb.layers[i].linear_attn.key_dim
+                win = wins[i][s_pos]
+                srcs += [win[:kd], win[kd: 2 * kd], win[2 * kd:]]
+            it = iter(_carve(self.device, srcs, _blocks(srcs), copies))
+            st_S = {i: next(it) for i in gdn_layers}
+            st_conv = {i: [next(it) for _ in range(3)] for i in gdn_layers}
             if using_arena:
                 kv = {"pages": list(sm["res_pages"]) + list(sm["live_pages"])}
             else:
-                kv = {}
+                parts = []   # per layer, keys then values: their pieces in position order
                 res_entry = sm["res_entry"]
                 for i in tb["k_pools"]:
                     k_parts, v_parts = [], []
@@ -2539,10 +2688,15 @@ class RequestGraphs:
                     for phys_pg in sm["live_pages"]:
                         k_parts.append(kp[phys_pg * PAGE : (phys_pg + 1) * PAGE])
                         v_parts.append(vp[phys_pg * PAGE : (phys_pg + 1) * PAGE])
-                    kv[i] = (
-                        k_parts[0].clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=0),
-                        v_parts[0].clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=0),
-                    )
+                    parts += [k_parts, v_parts]
+                specs = [((sum(x.shape[0] for x in ps), *ps[0].shape[1:]), ps[0].dtype) for ps in parts]
+                dsts = _views(self.device, specs, [[n] for n in range(len(specs))])
+                for dst, ps in zip(dsts, parts):
+                    at = 0
+                    for x in ps:
+                        copies.add(dst[at: at + x.shape[0]], x)
+                        at += x.shape[0]
+                kv = {i: (dsts[2 * n], dsts[2 * n + 1]) for n, i in enumerate(tb["k_pools"])}
             saved_out[nid] = {
                 "pos": end_pos,
                 "states": {end_pos: {"S": st_S, "conv": st_conv}},
@@ -2550,6 +2704,7 @@ class RequestGraphs:
             }
             if using_arena:
                 saved_out[nid]["_reserved_round_pages"] = list(stage_info.get("reserved_this_round", ()))
+        copies.run()
         return saved_out
 
     def _tree_fits_graph(self, plan, resumes=None, save_nodes=()) -> int | None:
@@ -2584,21 +2739,21 @@ class RequestGraphs:
             }
             if len(unique_keys) > TREE_MAX_RESUMES:
                 return None
-        if len(save_nodes) > TREE_MAX_SNAPS:
-            return None
         if int(plan.page_table.size) > TREE_MAX_PAGES:
             return None
         total_reads = sum(len(r) for r in plan.branch_read_pos)
         if total_reads > TREE_MAX_READS:
             return None
         kr_rows = int(plan.key_ranges.shape[0])
-        if kr_rows > TREE_SPAN_ROWS or (not plan.has_cached_span0 and kr_rows > 6):
+        if kr_rows > TREE_SPAN_ROWS or (not plan.has_cached_span0 and kr_rows > TREE_SPAN_ROWS - 2):
             return None
         return T
 
     @torch.inference_mode()
     def run_tree(self, plan, arena=None, resumes=None, save_nodes=(), embeds=None, lazy: bool = True):
-        """Execute a TreePlan via static `("tree", T)` / `("mtree", T)` CUDA graph, falling back cleanly to eager."""
+        """Execute a TreePlan via static `("tree", T)` / `("mtree", T)` CUDA graph, falling back cleanly to eager;
+        `tree_way` says which ran ("graph" or "packed")."""
+        self.tree_way = "packed"
         T = self._tree_fits_graph(plan, resumes=resumes, save_nodes=save_nodes)
         media = embeds is not None
         key = ("mtree" if media else "tree", T) if T is not None else None
@@ -2621,6 +2776,7 @@ class RequestGraphs:
             )
         try:
             self.graphs[key].replay()
+            self.tree_way = "graph"
             hidden = self._tree["tree_out"][: stage_info["total_reads"]].clone()
             saved_out = self._extract_tree_saves(stage_info)
             return hidden, saved_out

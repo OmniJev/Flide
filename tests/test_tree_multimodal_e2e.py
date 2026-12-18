@@ -104,11 +104,17 @@ class _SyntheticMultimodalBackbone:
     def vision_embedding_cache(self, max_bytes: int = 256 * 2 ** 20):
         return Qwen35.vision_embedding_cache(self, max_bytes=max_bytes)
 
+    def resolve_media_resume(self, matched_pos, entry, vision, prefix_ids, media_keys, page_size):
+        return Qwen35.resolve_media_resume(self, matched_pos, entry, vision, prefix_ids, media_keys, page_size)
+
     def _encode_vision_indices(self, vision, kind, kind_indices, all_kind_grids, out_dtype):
         return Qwen35._encode_vision_indices(self, vision, kind, kind_indices, all_kind_grids, out_dtype)
 
     def build_tree_embeds(self, tree_plan, sub_plans):
         return Qwen35.build_tree_embeds(self, tree_plan, sub_plans)
+
+    def flush_caches(self):
+        return Qwen35.flush_caches(self)
 
     def vision_positions(self, ids, vision):
         types_arr = vision["mm_token_type_ids"].reshape(-1).numpy()
@@ -541,7 +547,7 @@ def test_mtree_buffers_invalidation_and_embeds_staging():
 
     arena1 = RadixKVArena(
         budget_bytes=2 * 1024 * 1024, page_size=64, layers={1: ((2, 16), (2, 16))},
-        device="cpu", dtype=torch.float32, use_vmm=False,
+        device="cpu", dtype=torch.float32,
     )
     tb = g._tree_buffers(arena=arena1, need_emb=True)
     assert tb["tree_emb"].shape == (TREE_LADDER[-1], D_hidden)
@@ -552,7 +558,7 @@ def test_mtree_buffers_invalidation_and_embeds_staging():
     g.graphs[("flat", 256)] = object()
     arena2 = RadixKVArena(
         budget_bytes=2 * 1024 * 1024, page_size=64, layers={1: ((2, 16), (2, 16))},
-        device="cpu", dtype=torch.float32, use_vmm=False,
+        device="cpu", dtype=torch.float32,
     )
     g.attach_tree_arena(arena2)
     assert ("tree", 256) not in g.graphs and ("mtree", 256) not in g.graphs
@@ -591,5 +597,40 @@ def test_build_tree_embeds_raises_on_missing_vision_grid():
     with pytest.raises(ValueError, match="missing vision grid_thw"):
         bb.build_tree_embeds(tp, [p])
 
+
+def test_flush_caches_drops_the_vision_embeddings():
+    """/flush_cache (Engine.flush_caches) empties the vision embeddings as well: the same picture is encoded again."""
+    bb = _SyntheticMultimodalBackbone()
+    eng = _make_engine(bb, min_tokens=128, stride=64)
+    eng.streams = None
+    p = _make_multimodal_plan(bb, _toks(10, 64), _toks(11, 64), [_toks(20, 10)], color=(200, 30, 30))
+    eng._run_tree([p], skip=set())
+    eng.flush_caches()
+    assert eng.sessions.used == 0
+    bb.vit_calls = 0
+    eng._run_tree([p], skip=set())
+    assert bb.vit_calls == 1
+
+
+def test_tree_round_outside_its_graphs_reports_packed():
+    """A shared round its graphs cannot hold (130 reads a request) runs forward_tree eagerly, and says so."""
+    bb = _SyntheticMultimodalBackbone()
+    eager = []
+    forward_tree = bb.forward_tree
+    bb.forward_tree = lambda plan, **kw: (eager.append(plan.packed_tokens), forward_tree(plan, **kw))[1]
+    eng = _make_engine(bb)
+    eng._slots = None
+    g = RequestGraphs.__new__(RequestGraphs)
+    g.device, g.bb, g._tree_ladder, g.graphs = bb.device, bb, TREE_LADDER, {}
+
+    class TreeOnly:   # the tree's graphs alone: these requests run nothing else
+        run_tree = g.run_tree
+        tree_way = property(lambda self: g.tree_way)
+
+    bb.request_graphs = lambda: TreeOnly()
+    plans = [Plan(_toks(1, 256) + _toks(i + 3, 12), [[7 + i]] * 130, (Read(None),)) for i in range(2)]
+    _, paths = eng.forward(plans, "batch")
+    assert len(eager) == 1 and not g.graphs
+    assert paths == ["packed", "packed"]
 
 # SPDX-License-Identifier: Apache-2.0

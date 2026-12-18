@@ -1,6 +1,7 @@
 """Invariants and regression tests for RadixKVArena (compat mode, splits, bf16 marks, pins, StepPlan, collisions)."""
 from __future__ import annotations
 
+import math
 import time
 
 import numpy as np
@@ -28,7 +29,6 @@ def test_b1_auto_budget_compat_mode_zero_host_ram_oom():
     assert elapsed < 0.25, f"auto budget took too long ({elapsed:.3f}s)"
     assert len(arena.free_pages) == 0
     assert arena.max_pages == 0
-    assert arena.uses_vmm is False
 
 
 def test_b2_mid_edge_split_never_returns_pages_dict_or_corrupts_kv():
@@ -159,7 +159,7 @@ def test_b8_precomputed_hashes_and_pinned_fresh_trunk():
 
 
 def test_sf1_step_plan_monotonic_step_id_and_clear_reset():
-    r0 = RadixKVArena(budget_bytes=800, page_size=64, page_bytes=100)
+    r0 = RadixKVArena(budget_bytes=800, page_size=64, page_bytes=100, record_steps=True)
     r1 = RadixKVArena(budget_bytes=800, page_size=64, page_bytes=100)
     r0.insert_prefix(_toks(1, 128))
     sp1 = r0.export_step_plan()
@@ -211,33 +211,29 @@ def test_r2_block0_collision_preserves_live_res_pages_when_reserved_pages_passed
     assert len(arena.free_pages) == len(set(arena.free_pages)) == arena.max_pages - 1
 
 
-def test_attach_layers_rolls_back_first_buffer_and_close_clears_kv(monkeypatch):
-    created = []
+def test_attach_layers_rolls_back_a_failed_pool_and_close_clears_kv(monkeypatch):
+    real_zeros = torch.zeros
+    made = []
 
-    class _FakeBuf:
-        def __init__(self, shape, device, dtype, page_bytes, use_vmm):
-            if len(created) == 1:
-                raise RuntimeError("simulated OOM on V buffer")
-            self.tensor = torch.zeros(shape, dtype=dtype)
-            self.closed = False
-            created.append(self)
+    def zeros(*args, **kwargs):
+        if made:
+            raise RuntimeError("simulated OOM on the V pool")
+        made.append(real_zeros(*args, **kwargs))
+        return made[-1]
 
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(radix_arena_mod, "LazyArenaBuffer", _FakeBuf)
     arena = RadixKVArena(budget_bytes=4 * 16384, page_size=64, device="cpu", dtype=torch.bfloat16)
+    monkeypatch.setattr(radix_arena_mod.torch, "zeros", zeros)
     with pytest.raises(RuntimeError, match="simulated OOM"):
-        arena.attach_layers({0: ((2, 16), (2, 16))}, device="cpu", dtype=torch.bfloat16, use_vmm=False)
-    assert len(created) == 1 and created[0].closed is True
-    assert arena.K == {} and arena.V == {} and arena._buffers == []
+        arena.attach_layers({0: ((2, 16), (2, 16))}, device="cpu", dtype=torch.bfloat16)
+    assert len(made) == 1
+    assert arena.K == {} and arena.V == {}
 
 
-def test_insert_prefix_rejects_negative_and_oob_pages_and_releases_on_ensure_failure():
+def test_insert_prefix_rejects_negative_and_oob_pages_and_releases_on_failure(monkeypatch):
     layers = {0: ((2, 8), (2, 8))}
     page_bytes = 64 * 2 * (2 * 8) * 2
     arena = RadixKVArena(
-        budget_bytes=4 * page_bytes, page_size=64, layers=layers, device="cpu", dtype=torch.bfloat16, use_vmm=False
+        budget_bytes=4 * page_bytes, page_size=64, layers=layers, device="cpu", dtype=torch.bfloat16
     )
     assert arena.max_pages == 4
     with pytest.raises(ValueError, match="dump page"):
@@ -248,11 +244,11 @@ def test_insert_prefix_rejects_negative_and_oob_pages_and_releases_on_ensure_fai
     reserved = arena.reserve_pages(2)
     assert reserved == [1, 2]
 
-    def _boom(_pid):
-        raise RuntimeError("VMM commit failed")
+    def _boom(_payload):
+        raise RuntimeError("payload copy failed")
 
-    arena._buffers[0].ensure_page = _boom
-    with pytest.raises(RuntimeError, match="VMM commit failed"):
+    monkeypatch.setattr(radix_arena_mod, "_own", _boom)
+    with pytest.raises(RuntimeError, match="payload copy failed"):
         arena.insert_prefix(_toks(100, 128), pages=reserved, pages_reserved=True)
     assert 1 in arena.free_pages and 2 in arena.free_pages
     assert len(arena.free_pages) == len(set(arena.free_pages)) == 4
@@ -284,5 +280,154 @@ def test_linear_extension_without_kv_payload_preserves_parent_kv():
     arena.insert_prefix(p192, kv_payload=None)
     assert parent.kv_payload is not None
 
+
+def _one_mark_entry(i: int) -> Entry:
+    return Entry([i] * 256, {256: {"S": torch.ones(16)}}, {0: (torch.zeros(256, 2), torch.zeros(256, 2))})
+
+
+def test_zero_budget_keeps_nothing():
+    """An auto budget with too little room is 0, and a budget of 0 keeps nothing, as for the session cache."""
+    arena = RadixKVArena(0, min_tokens=256)
+    for i in range(64):
+        arena.insert(_one_mark_entry(i))
+    assert arena.used == 0
+    assert arena.match([63] * 256 + [123] * 64)[1] == 0
+
+
+def test_split_resumes_from_the_child_within_budget():
+    """A shorter prefix ending inside an edge resumes from the child's KV: the split copies nothing past the budget."""
+    def entry(n):
+        return Entry([1] * n, {s: torch.ones(16) for s in (256, 512)}, {0: (torch.randn(n, 2), torch.randn(n, 2))})
+
+    first = entry(768)
+    arena = RadixKVArena(first.bytes)
+    arena.insert(first)
+    arena.insert(entry(640))
+    assert arena.used <= arena.budget
+    hit, start = arena.match([1] * 640)
+    assert start == 512
+    k, v = hit.kv[0]
+    assert torch.equal(k[:512], first.kv[0][0][:512]) and torch.equal(v[:512], first.kv[0][1][:512])
+
+
+def test_step_ops_kept_only_when_recorded():
+    """The op log is for tensor parallel lockstep alone: one card keeps none, so it cannot grow with every save."""
+    for record in (False, True):
+        arena = RadixKVArena(8192, min_tokens=256, record_steps=record)
+        for i in range(64):
+            arena.insert(_one_mark_entry(i))
+        assert arena.used <= arena.budget
+        assert bool(arena._step_ops) == record
+
+
+GDN, FULL = 2, 2   # linear-attention layers (a state S and three window pieces each) and full-attention layers
+
+
+def _s(mark: int, layer: int) -> float:
+    return layer + 1 + mark / 1024   # exact in bfloat16
+
+
+def _positions(n: int) -> torch.Tensor:
+    return torch.arange(n, dtype=torch.float32).to(torch.bfloat16)[:, None, None].expand(n, 2, 16)
+
+
+def _carved(n: int, mark: int) -> Entry:
+    """A prefix of n tokens with a mark, as qwen3_5's session graphs save it (`_sflat_entry`): the mark's states S
+    (float32) and convolution windows and the keys and values of the whole prefix as views of one allocation, each
+    256-byte aligned. A position's keys hold the position and its values minus it."""
+    specs = [((4, 16, 16), torch.float32)] * GDN + [((32, 4), torch.bfloat16)] * 3 * GDN \
+        + [((n, 2, 16), torch.bfloat16)] * 2 * FULL
+    sizes = [math.prod(shape) * dtype.itemsize for shape, dtype in specs]
+    starts = [sum((b + 255) // 256 * 256 for b in sizes[:i]) for i in range(len(sizes))]
+    mem = torch.zeros(starts[-1] + sizes[-1], dtype=torch.uint8)
+    ts = [mem[a: a + b].view(dtype).view(shape) for (shape, dtype), a, b in zip(specs, starts, sizes)]
+    S, conv, kv = ts[:GDN], ts[GDN: 4 * GDN], ts[4 * GDN:]
+    for i in range(GDN):
+        S[i].fill_(_s(mark, i))
+        for j in range(3):
+            conv[3 * i + j].fill_(i + j)
+    for i in range(FULL):
+        kv[2 * i].copy_(_positions(n))
+        kv[2 * i + 1].copy_(-_positions(n))
+    states = {"S": {i: S[i] for i in range(GDN)}, "conv": {i: conv[3 * i: 3 * i + 3] for i in range(GDN)}}
+    return Entry(_toks(7, n), {mark: states}, {i: (kv[2 * i], kv[2 * i + 1]) for i in range(FULL)})
+
+
+def _tensors(x):
+    if isinstance(x, torch.Tensor):
+        yield x
+    elif isinstance(x, (dict, list, tuple)):
+        for v in (x.values() if isinstance(x, dict) else x):
+            yield from _tensors(v)
+
+
+def _held(arena: RadixKVArena) -> tuple[int, int]:
+    """Bytes of the allocations the trie's marks and keys and values hold, each counted once, and how many tensors."""
+    got, n = {}, 0
+    stack = list(arena.root.children.values())
+    while stack:
+        node = stack.pop()
+        for t in _tensors((node.mark_states, node.kv_payload)):
+            s = t.untyped_storage()
+            got[(s.device, s.data_ptr())] = s.nbytes()
+            n += 1
+        stack.extend(node.children.values())
+    return sum(got.values()), n
+
+
+def _check_resume(hit, start: int, mark: int, n: int) -> None:
+    """A resume from `mark` reads the states saved there and the keys and values of its first n positions."""
+    assert start == mark and hit is not None
+    st = hit.states[mark]
+    assert all(torch.equal(st["S"][i], torch.full((4, 16, 16), _s(mark, i))) for i in range(GDN))
+    assert all(torch.equal(st["conv"][i][j], torch.full((32, 4), float(i + j), dtype=torch.bfloat16))
+               for i in range(GDN) for j in range(3))
+    assert all(torch.equal(hit.kv[i][0][:n], _positions(n)) and torch.equal(hit.kv[i][1][:n], -_positions(n))
+               for i in range(FULL))
+
+
+@pytest.mark.parametrize("mark_dtype", ["fp32", "bf16"])
+def test_a_kept_mark_holds_only_what_it_counts(mark_dtype):
+    """A session save's states, windows and keys and values are one allocation: the trie keeps marks without their
+    keys and values (a growing session drops its earlier prefix's copy; a mark on a cached prefix comes with a copy it
+    drops), and in bf16 S apart from its windows, and holds no more memory than it counts (third 12-16 audit)."""
+    arena = RadixKVArena(10**9, mark_dtype=mark_dtype)
+    arena.insert(_carved(1024, 512))
+    arena.insert(_carved(2048, 1536), parent=object())   # the same session grown
+    held, n = _held(arena)
+    assert held - arena.used < 256 * n, f"holds {held} bytes, counts {arena.used}"
+    _check_resume(*arena.match(_toks(7, 1100)), 512, 512)
+
+    arena = RadixKVArena(10**9, mark_dtype=mark_dtype)
+    arena.insert(_carved(1024, 512))
+    arena.insert(_carved(1024, 768))   # a new mark on the cached prefix
+    held, n = _held(arena)
+    assert held - arena.used < 256 * n, f"holds {held} bytes, counts {arena.used}"
+    _check_resume(*arena.match(_toks(7, 1024) + [3] * 100), 768, 1024)
+
+
+def test_a_failed_copy_leaves_the_trie_as_it_was(monkeypatch):
+    """The trie copies a new prefix's keys and values once it has made room for them: a copy that fails (out of memory)
+    leaves it as it was, its reserved pages given back."""
+    arena = RadixKVArena(10**9)
+    arena.insert(_carved(1024, 512))
+    before = (arena.used, arena._count_nodes(), len(arena._probation) + len(arena._protected))
+    own = radix_arena_mod._own
+
+    def failing(x):
+        if isinstance(x, dict) and x and all(isinstance(v, tuple) for v in x.values()):
+            raise RuntimeError("out of memory")
+        return own(x)
+
+    monkeypatch.setattr(radix_arena_mod, "_own", failing)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        arena.insert(_carved(2048, 1536), parent=object())
+    assert (arena.used, arena._count_nodes(), len(arena._probation) + len(arena._protected)) == before
+    assert len(arena.free_pages) == 16
+    monkeypatch.setattr(radix_arena_mod, "_own", own)
+    arena.insert(_carved(2048, 1536), parent=object())
+    held, n = _held(arena)
+    assert arena._count_nodes() == 2 and held - arena.used < 256 * n
+    _check_resume(*arena.match(_toks(7, 1100)), 512, 512)
 
 # SPDX-License-Identifier: Apache-2.0

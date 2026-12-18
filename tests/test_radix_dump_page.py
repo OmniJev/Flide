@@ -1,9 +1,8 @@
-"""Index-0 dump page reservation, monotonic allocation starting at page 1, and CPU-safe LazyArenaBuffer."""
+"""Index-0 dump page reservation and monotonic allocation starting at page 1."""
 from __future__ import annotations
 
 import torch
 
-from flide.runtime.cuda_vmm import LazyArenaBuffer, vmm_available
 from flide.runtime.radix_arena import DUMP_PAGE, RadixKVArena
 
 
@@ -20,7 +19,6 @@ def test_dump_page_is_index_zero_and_never_allocated():
         layers=layers,
         device="cpu",
         dtype=torch.bfloat16,
-        use_vmm=True,
     )
     assert DUMP_PAGE == 0
     assert arena.dump_row() == 0
@@ -29,7 +27,7 @@ def test_dump_page_is_index_zero_and_never_allocated():
     assert arena.K[0].shape == ((5 + 1) * 64, 2, 16)
     assert arena.V[3].shape == ((5 + 1) * 64, 2, 16)
 
-    # Allocate all 5 pages: IDs must start at 1 (never 0) and grow monotonically 1..5 for VMM efficiency.
+    # Allocate all 5 pages: IDs must start at 1 (never 0) and grow monotonically 1..5.
     pages = arena.reserve_pages(5)
     assert pages == [1, 2, 3, 4, 5]
     assert 0 not in pages
@@ -50,15 +48,5 @@ def test_insert_rejects_dump_page_zero():
         assert "dump page" in str(exc)
     else:
         raise AssertionError("expected ValueError when passing dump page 0")
-
-
-def test_lazy_arena_buffer_cpu_fallback_safe():
-    assert vmm_available("cpu") is False
-    buf = LazyArenaBuffer((128, 2, 8), device="cpu", dtype=torch.float32, page_bytes=64 * 2 * 8 * 4, use_vmm=True)
-    assert buf.uses_vmm is False
-    assert buf.tensor.shape == (128, 2, 8)
-    buf.ensure_page(1)
-    buf.close()
-
 
 # SPDX-License-Identifier: Apache-2.0

@@ -1,4 +1,4 @@
-"""Tests for static prefix-tree CUDA-graph staging, VMM binding, HBM budgeting, and fallback contracts."""
+"""Tests for static prefix-tree CUDA-graph staging, arena pool binding, HBM budgeting, and fallback contracts."""
 from __future__ import annotations
 
 import ast
@@ -72,9 +72,9 @@ def _make_tiny_graphs_stub(with_media: bool = True) -> tuple[RequestGraphs, obje
     return g, bb
 
 
-def test_tree_buffers_lazy_zero_alloc_and_vmm_pool_binding():
+def test_tree_buffers_lazy_zero_alloc_and_arena_pool_binding():
     g, bb = _make_tiny_graphs_stub(with_media=False)
-    # Default path (--experimental-prefix-tree OFF) allocates zero tree buffers.
+    # Default path (--prefix-tree OFF) allocates zero tree buffers.
     assert g._tree is None
     assert g._tree_ready is False
     assert g._tree_ladder == TREE_LADDER
@@ -86,13 +86,12 @@ def test_tree_buffers_lazy_zero_alloc_and_vmm_pool_binding():
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
     assert 1 in arena.k_pools and 1 in arena.v_pools
 
     tb = g._tree_buffers(arena=arena)
     assert tb["using_arena_pools"] is True
-    # Fixed virtual base pointers bound directly without copying!
+    # Fixed base pointers bound directly without copying!
     assert tb["k_pools"][1].data_ptr() == arena.k_pools[1].data_ptr()
     assert tb["v_pools"][1].data_ptr() == arena.v_pools[1].data_ptr()
     assert tb["tree_ids"].shape == (TREE_LADDER[-1],)
@@ -121,7 +120,6 @@ def test_tree_buffers_lazy_zero_alloc_and_vmm_pool_binding():
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
     g.attach_tree_arena(arena2)
     assert tb["k_pools"][1].data_ptr() == arena2.k_pools[1].data_ptr()
@@ -129,9 +127,9 @@ def test_tree_buffers_lazy_zero_alloc_and_vmm_pool_binding():
     assert ("flat", 256) in g.graphs   # default flat graphs untouched!
 
 
-def test_tree_graph_body_has_zero_item_cpu_or_vmm_calls():
-    """AST-level proof that graph-captured tree methods contain zero .item() / .cpu() / VMM commit calls."""
-    forbidden_attrs = {"item", "cpu", "ensure_page", "ensure_pages_committed", "cuMemMap", "cuMemCreate"}
+def test_tree_graph_body_has_zero_item_or_cpu_calls():
+    """AST-level proof that graph-captured tree methods contain zero .item() / .cpu() calls."""
+    forbidden_attrs = {"item", "cpu"}
 
     for fn in (RequestGraphs._tree_body, RequestGraphs._attn_tree_static):
         src = textwrap.dedent(inspect.getsource(fn))
@@ -167,8 +165,8 @@ def test_tree_graph_body_has_zero_item_cpu_or_vmm_calls():
                 raise AssertionError(f"{fn.__name__} CUDA path contains graph-unsafe .{node.attr}()")
 
 
-def test_stage_tree_commits_vmm_before_replay_and_protects_cached_pages_with_dump_page_0():
-    """Verify ensure_pages_committed runs pre-replay, kv_write_idx=0 protects cached pages, and spans shift cleanly."""
+def test_stage_tree_protects_cached_pages_with_dump_page_0():
+    """Verify the save node writes to its new page, kv_write_idx=0 protects cached pages, and spans shift cleanly."""
     g, _ = _make_tiny_graphs_stub(with_media=False)
     arena = RadixKVArena(
         budget_bytes=2 * 1024 * 1024,
@@ -176,16 +174,7 @@ def test_stage_tree_commits_vmm_before_replay_and_protects_cached_pages_with_dum
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
-    committed_calls: list[list[int]] = []
-    orig_ensure = arena.ensure_pages_committed
-
-    def spy_ensure(pids):
-        committed_calls.append(list(pids) if not isinstance(pids, int) else [pids])
-        return orig_ensure(pids)
-
-    arena.ensure_pages_committed = spy_ensure
 
     # Reserve page 1 as a cached prefix page and fill it with distinctive sentinel values!
     cached_pages = arena.reserve_pages(1)
@@ -214,12 +203,9 @@ def test_stage_tree_commits_vmm_before_replay_and_protects_cached_pages_with_dum
     assert stage_info is not None
     tb = g._tree
 
-    # 1. ensure_pages_committed MUST have been called BEFORE replay with both cached read page (1) and new write page (2)!
-    assert len(committed_calls) == 1
-    assert 1 in committed_calls[0]
+    # 1. The saved trunk gets the next page (2), after the cached read page (1).
     new_write_pages = stage_info["save_meta"][0]["live_pages"]
     assert new_write_pages == [2]
-    assert 2 in committed_calls[0]
 
     # 2. kv_write_idx: saved trunk tokens [0..64) write to physical page 2 (rows 128..191),
     #    ALL branch & padding tokens [64..256) write to index 0 (dump page 0)!
@@ -272,6 +258,7 @@ def test_run_tree_fallback_conditions_for_oversized_noncausal_and_midloop():
     assert g._tree_fits_graph(plan_big) is None
     g.run_tree(plan_big)
     assert len(calls) == 1
+    assert g.tree_way == "packed"
 
     # 2. Non-causal attention -> returns None.
     plan_nc = types.SimpleNamespace(**{**plan_big.__dict__, "packed_tokens": 128, "attention": "blocks"})
@@ -358,15 +345,15 @@ def test_b2_tree_buffers_hbm_budget_under_limits_for_qwen35_9b_and_27b():
         return total
 
     # Qwen3.5-9B: 24 GDN (nv=32, hk=128, hv=128, kd=2048, vd=4096) + 8 Attn (nkv=4, hd=256), hidden=4096
-    b9_vmm = _estimate_tree_buffer_bytes(24, 8, 4096, 32, 128, 128, 2048, 4096, 4, 256, using_arena=True)
+    b9_arena = _estimate_tree_buffer_bytes(24, 8, 4096, 32, 128, 128, 2048, 4096, 4, 256, using_arena=True)
     b9_fb = _estimate_tree_buffer_bytes(24, 8, 4096, 32, 128, 128, 2048, 4096, 4, 256, using_arena=False)
-    assert b9_vmm < 2.0 * 2**30, f"9B VMM tree buffers too large: {b9_vmm / 2**30:.2f} GiB"
+    assert b9_arena < 2.0 * 2**30, f"9B arena-pool tree buffers too large: {b9_arena / 2**30:.2f} GiB"
     assert b9_fb < 3.5 * 2**30, f"9B fallback tree buffers too large: {b9_fb / 2**30:.2f} GiB"
 
     # Qwen3.5-27B: 48 GDN (nv=48, hk=128, hv=128, kd=2048, vd=6144) + 16 Attn (nkv=4, hd=256), hidden=5120
-    b27_vmm = _estimate_tree_buffer_bytes(48, 16, 5120, 48, 128, 128, 2048, 6144, 4, 256, using_arena=True)
+    b27_arena = _estimate_tree_buffer_bytes(48, 16, 5120, 48, 128, 128, 2048, 6144, 4, 256, using_arena=True)
     b27_fb = _estimate_tree_buffer_bytes(48, 16, 5120, 48, 128, 128, 2048, 6144, 4, 256, using_arena=False)
-    assert b27_vmm < 5.5 * 2**30, f"27B VMM tree buffers too large: {b27_vmm / 2**30:.2f} GiB"
+    assert b27_arena < 5.5 * 2**30, f"27B arena-pool tree buffers too large: {b27_arena / 2**30:.2f} GiB"
     assert b27_fb < 8.0 * 2**30, f"27B fallback tree buffers too large: {b27_fb / 2**30:.2f} GiB"
 
 
@@ -420,7 +407,6 @@ def test_b4_multi_save_nodes_tight_budget_zero_double_free_and_zero_leak():
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
     assert arena.max_pages == 3
 
@@ -594,7 +580,6 @@ def test_r2_ancestor_insert_failure_skips_descendant_without_aliasing():
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
     assert arena.max_pages == 4
 
@@ -667,7 +652,7 @@ def test_r2_ancestor_insert_failure_skips_descendant_without_aliasing():
     assert len(arena.free_pages) == len(set(arena.free_pages)) == arena.max_pages
 
 
-def test_stage_tree_host_rolls_back_reserved_pages_on_ensure_failure():
+def test_stage_tree_host_rolls_back_reserved_pages_on_a_staging_error():
     g, _ = _make_tiny_graphs_stub(with_media=False)
     arena = RadixKVArena(
         budget_bytes=2 * 1024 * 1024,
@@ -675,7 +660,6 @@ def test_stage_tree_host_rolls_back_reserved_pages_on_ensure_failure():
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
     free_before = set(arena.free_pages)
     shared = _toks(200, 128)
@@ -688,12 +672,23 @@ def test_stage_tree_host_rolls_back_reserved_pages_on_ensure_failure():
         max_depth=3,
     )
 
-    def _boom(_pids):
-        raise RuntimeError("VMM commit error")
+    reserved = []
+    reserve = arena.reserve_pages
 
-    arena.ensure_pages_committed = _boom
-    with pytest.raises(RuntimeError, match="VMM commit error"):
+    def spy(*args, **kwargs):
+        got = reserve(*args, **kwargs)
+        reserved.extend(got or [])
+        return got
+
+    class _Boom:   # the host staging after the save node's pages are reserved
+        def numpy(self):
+            raise RuntimeError("staging error")
+
+    arena.reserve_pages = spy
+    g._tree_buffers(arena=arena)["host_ids"] = _Boom()
+    with pytest.raises(RuntimeError, match="staging error"):
         g._stage_tree_host(plan, 256, arena=arena, save_nodes=[0])
+    assert reserved
     assert set(arena.free_pages) == free_before
     assert len(arena.free_pages) == len(set(arena.free_pages))
 
@@ -706,7 +701,6 @@ def test_stage_tree_host_slices_res_pages_to_resume_position():
         layers={1: ((2, 16), (2, 16))},
         device="cpu",
         dtype=torch.float32,
-        use_vmm=False,
     )
     cached_pages = arena.reserve_pages(2)
     assert cached_pages == [1, 2]
@@ -842,13 +836,13 @@ def test_stage_tree_host_deduplicates_shared_resume_slots_and_coalesces_kv_copie
     }
 
     copy_counts = []
-    orig_gc = graphs_mod._grouped_copy
+    orig_run = graphs_mod._Copies.run
 
-    def _spy_gc(pairs):
-        copy_counts.append(len(pairs))
-        return orig_gc(pairs)
+    def _spy_run(copies):
+        copy_counts.append(sum(len(ds) for ds, _ in copies.groups.values()) + len(copies.rest))
+        return orig_run(copies)
 
-    monkeypatch.setattr(graphs_mod, "_grouped_copy", _spy_gc)
+    monkeypatch.setattr(graphs_mod._Copies, "run", _spy_run)
     info = g._stage_tree_host(plan, 256, arena=None, resumes=resumes, save_nodes=())
     assert info is not None
     # 1 unique GDN resume slot (2 pairs: S + conv) + 1 coalesced 192-row KV run (2 pairs: K + V) = 4 pairs total!
@@ -908,6 +902,5 @@ def test_stage_tree_host_deduplicates_shared_resume_slots_and_coalesces_kv_copie
     }
     assert g._tree_fits_graph(plan_17, resumes=resumes_17_distinct) is None
     assert g._stage_tree_host(plan_17, rung, arena=None, resumes=resumes_17_distinct, save_nodes=()) is None
-
 
 # SPDX-License-Identifier: Apache-2.0

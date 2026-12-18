@@ -1,8 +1,7 @@
-"""Patricia-compressed RadixKVArena: paged prefix-tree KV and GDN state cache for --experimental-prefix-tree.
+"""Patricia-compressed RadixKVArena: paged prefix-tree KV and GDN state cache for --prefix-tree.
 
 Extends Flide's states.KVArena page layout (PAGE=64 rows per page on GPU, static per-layer K/V pools) with:
-  1. Index-0 dump page eagerly mapped at init; allocatable pages start at 1..max_pages so padding writes to page 0
-     never fault even under lazy CUDA VMM backing.
+  1. Index-0 dump page; allocatable pages start at 1..max_pages so padding writes to page 0 never touch a saved page.
   2. Patricia-compressed edges keyed by 128-bit blake2b chained block digests with exact np.array_equal verification
      (sub-10 us lookups at 5k tokens and zero silent hash-collision corruption).
   3. Unified KV + GDN mark byte budgeting and O(1) leaf-only Segmented LRU (probation / protected) eviction that never
@@ -20,9 +19,9 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
+import torch
 
 from ..states import PAGE, ArenaRows, Entry, _bytes
-from .cuda_vmm import LazyArenaBuffer
 from .tree_plan import hash_blocks
 
 DUMP_PAGE = 0          # page 0 is reserved for padding/unused writes and is never allocated
@@ -45,10 +44,6 @@ def _normalize_media_keys(
 def _cast_mark_state(state: Any, dtype_name: str):
     """Convert GDN recurrent state tensors to `dtype_name` ('fp32' default bit-exact, 'bf16' opt-in 2x smaller)."""
     if state is None or dtype_name == "fp32":
-        return state
-    try:
-        import torch
-    except ImportError:
         return state
     target = torch.bfloat16 if dtype_name == "bf16" else torch.float32
     if isinstance(state, torch.Tensor):
@@ -81,10 +76,6 @@ def _cast_mark_state(state: Any, dtype_name: str):
 def _restore_mark_state(state: Any):
     """Restore any compressed bf16 recurrent state S back to fp32 on resume (no-op for fp32)."""
     if state is None:
-        return state
-    try:
-        import torch
-    except ImportError:
         return state
     if isinstance(state, dict):
         out = {}
@@ -127,6 +118,49 @@ def _free_kv_payload(kv_payload: Any) -> None:
     free_kv = getattr(kv_payload, "free", None)
     if callable(free_kv):
         free_kv()
+
+
+def _tensors(x: Any):
+    """The tensors of `x`: a tensor, or dicts, lists and tuples of them."""
+    if isinstance(x, torch.Tensor):
+        yield x
+    elif isinstance(x, dict):
+        for v in x.values():
+            yield from _tensors(v)
+    elif isinstance(x, (list, tuple)):
+        for v in x:
+            yield from _tensors(v)
+
+
+def _own(x: Any):
+    """`x` (a mark's states, or a prefix's keys and values) with each tensor whose allocation also holds memory outside
+    `x` copied into an allocation of its own, so what the trie keeps holds no memory it does not count. qwen3_5's
+    session graphs save a prefix's states, convolution windows and keys and values in one allocation (`_carve`): a mark
+    kept without those keys and values, or its S cast to bf16 beside its windows, held all of it. An allocation that
+    `x`'s tensors fill, but for the 256-byte alignment of each, is `x`'s own and stays as it is."""
+    def where(t):
+        s = t.untyped_storage()
+        return s.device, s.data_ptr()
+
+    spans: dict[tuple, set] = {}
+    size: dict[tuple, int] = {}
+    for t in _tensors(x):
+        spans.setdefault(where(t), set()).add((t.data_ptr(), t.numel() * t.element_size()))
+        size[where(t)] = t.untyped_storage().nbytes()
+    shared = {a for a, got in spans.items() if size[a] - sum(n for _, n in got) >= 256 * len(got)}
+    if not shared:
+        return x
+
+    def copy(v):
+        if isinstance(v, torch.Tensor):
+            return v.clone() if where(v) in shared else v
+        if isinstance(v, dict):
+            return {k: copy(u) for k, u in v.items()}
+        if isinstance(v, (list, tuple)):
+            return type(v)(copy(u) for u in v)
+        return v
+
+    return copy(x)
 
 
 class RadixNode:
@@ -237,8 +271,8 @@ class RadixKVArena:
         layers: dict | None = None,
         device="cpu",
         dtype=None,
-        use_vmm: bool = True,
         page_bytes: int | None = None,
+        record_steps: bool = False,
     ):
         if mark_dtype not in ("fp32", "bf16"):
             raise ValueError(f"session_mark_dtype must be 'fp32' or 'bf16', got {mark_dtype!r}")
@@ -251,7 +285,6 @@ class RadixKVArena:
         self.stride = int(stride)
         self.margin = int(margin)
         self.mark_dtype = mark_dtype
-        self.use_vmm = bool(use_vmm)
         self.device = device
         self.dtype = dtype
         self._explicit_page_bytes = int(page_bytes) if page_bytes is not None else 0
@@ -259,7 +292,6 @@ class RadixKVArena:
         # Physical pools: K[layer] / V[layer] of shape ((max_pages + 1) * page_size, *head_shape), page 0 = dump page.
         self.K: dict[int, Any] = {}
         self.V: dict[int, Any] = {}
-        self._buffers: list[LazyArenaBuffer] = []
         self.layer_shapes: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
         self.row_bytes = 0
         self.page_bytes = self._explicit_page_bytes
@@ -299,49 +331,27 @@ class RadixKVArena:
         self.splits = 0
         self.collision_rejects = 0
         self.pinned: set[int] = set()   # compatibility set of id(Entry) pinned by Engine
-        self._step_ops: list[int] = []  # chronological signed int32 op-log (+pid alloc, -pid evict)
+        # chronological signed int32 op-log (+pid alloc, -pid evict) for Rank-0 lockstep (export_step_plan): kept only
+        # when `record_steps`, as nothing reads it on one card and it grows with every save and eviction
+        self.record_steps = bool(record_steps)
+        self._step_ops: list[int] = []
         self._step_id = 0
         self._pending_reset = False
 
         if layers is not None:
-            self.attach_layers(layers, device=device, dtype=dtype, use_vmm=use_vmm)
+            self.attach_layers(layers, device=device, dtype=dtype)
         else:
             self._configure_logical_budget(self._budget)
 
     @property
-    def uses_vmm(self) -> bool:
-        """True only when at least one attached LazyArenaBuffer is actually backed by CUDA VMM."""
-        return any(b.uses_vmm for b in self._buffers)
-
-    @property
     def k_pools(self) -> dict[int, Any]:
-        """Static per-layer paged K pools backed by LazyArenaBuffer (fixed virtual base pointer for CUDA graphs)."""
+        """Static per-layer paged K pools (a fixed base pointer for CUDA graphs)."""
         return self.K
 
     @property
     def v_pools(self) -> dict[int, Any]:
-        """Static per-layer paged V pools backed by LazyArenaBuffer (fixed virtual base pointer for CUDA graphs)."""
+        """Static per-layer paged V pools (a fixed base pointer for CUDA graphs)."""
         return self.V
-
-    def ensure_pages_committed(self, page_ids: Sequence[int] | int) -> None:
-        """Commit CUDA VMM physical granules for all referenced `page_ids` BEFORE CUDA graph replay.
-
-        Must be called outside CUDA graph capture/replay (never inside a graph body). Safe no-op when no VMM
-        buffers are attached or all referenced pages are already committed.
-        """
-        if not self._buffers:
-            return
-        if isinstance(page_ids, int):
-            max_pid = int(page_ids)
-        else:
-            max_pid = 0
-            for p in page_ids:
-                pi = int(p)
-                if pi > max_pid:
-                    max_pid = pi
-        if max_pid > 0:
-            for buf in self._buffers:
-                buf.ensure_page(max_pid)
 
     def release_reserved_pages(self, pages: Sequence[int]) -> None:
         """Return unused pre-reserved physical pages to `free_pages` (recording `-pid` in `_step_ops`)."""
@@ -351,7 +361,8 @@ class RadixKVArena:
             if pi != DUMP_PAGE and pi not in seen:
                 seen.add(pi)
                 self.free_pages.append(pi)
-                self._step_ops.append(-pi)
+                if self.record_steps:
+                    self._step_ops.append(-pi)
 
     @property
     def _pool_mode(self) -> bool:
@@ -367,15 +378,17 @@ class RadixKVArena:
         self.set_budget(nbytes)
 
     def set_budget(self, nbytes: int) -> None:
-        """Set or resize the cache byte budget (called by Engine._auto_cache() when --session-cache-gb auto)."""
+        """Set or resize the cache byte budget (called by Engine._auto_cache() when --session-cache-gb auto). A budget
+        of 0 keeps nothing, as the session cache's: an "auto" cache is 0 until the engine sizes it, and stays 0 when
+        too little memory is left."""
         nbytes = max(0, int(nbytes))
         self._budget = nbytes
         if self.layer_shapes:
             if not self.root.children:
-                self.attach_layers(self.layer_shapes, device=self.device, dtype=self.dtype, use_vmm=self.use_vmm)
+                self.attach_layers(self.layer_shapes, device=self.device, dtype=self.dtype)
         elif not self.root.children:
             self._configure_logical_budget(nbytes)
-        while self._budget > 0 and self.used > self._budget:
+        while self.used > self._budget:
             if not self._evict_one_leaf():
                 break
 
@@ -398,8 +411,7 @@ class RadixKVArena:
 
     def _init_logical_pages(self, n_pages: int) -> None:
         self.max_pages = max(0, int(n_pages))
-        # Pop from end => monotonic 1, 2, 3, ... allocation order so lazy CUDA VMM commits minimally.
-        # Page 0 is strictly excluded (reserved as dump page).
+        # Pop from end => monotonic 1, 2, 3, ... allocation order. Page 0 is strictly excluded (reserved as dump page).
         self.free_pages = list(range(self.max_pages, 0, -1))
 
     def attach(self, store) -> None:
@@ -419,13 +431,10 @@ class RadixKVArena:
             if not self._evict_one_leaf(skip_compat_ids=skip):
                 return None
 
-    def attach_layers(self, layers: dict, device=None, dtype=None, use_vmm: bool | None = None) -> None:
-        """Allocate per-layer static K/V pools with page 0 eagerly mapped as the dump page."""
-        import torch
-
+    def attach_layers(self, layers: dict, device=None, dtype=None) -> None:
+        """Allocate per-layer static K/V pools, page 0 the dump page."""
         dev = torch.device(device if device is not None else self.device)
         dt = dtype if dtype is not None else (self.dtype or torch.bfloat16)
-        vmm = self.use_vmm if use_vmm is None else bool(use_vmm)
         self.device, self.dtype = dev, dt
         elem = torch.empty(0, dtype=dt).element_size()
 
@@ -450,14 +459,8 @@ class RadixKVArena:
         total_rows = (self.max_pages + 1) * self.page_size
         try:
             for layer_idx, (ks, vs) in norm_layers.items():
-                k_page_bytes = self.page_size * math.prod(ks) * elem
-                v_page_bytes = self.page_size * math.prod(vs) * elem
-                kb = LazyArenaBuffer((total_rows,) + ks, dev, dt, page_bytes=k_page_bytes, use_vmm=vmm)
-                self._buffers.append(kb)
-                vb = LazyArenaBuffer((total_rows,) + vs, dev, dt, page_bytes=v_page_bytes, use_vmm=vmm)
-                self._buffers.append(vb)
-                self.K[layer_idx] = kb.tensor
-                self.V[layer_idx] = vb.tensor
+                self.K[layer_idx] = torch.zeros((total_rows,) + ks, device=dev, dtype=dt)
+                self.V[layer_idx] = torch.zeros((total_rows,) + vs, device=dev, dtype=dt)
         except BaseException:
             self.close()
             raise
@@ -475,7 +478,7 @@ class RadixKVArena:
         return int(self._budget * PROTECTED)
 
     def dump_row(self) -> int:
-        """Starting row index of the eagerly mapped index-0 dump page (always 0)."""
+        """Starting row index of the index-0 dump page (always 0)."""
         return DUMP_PAGE * self.page_size
 
     def dump(self, kind: str = "full") -> int:
@@ -484,9 +487,6 @@ class RadixKVArena:
     def close(self) -> None:
         self.K.clear()
         self.V.clear()
-        for buf in self._buffers:
-            buf.close()
-        self._buffers.clear()
 
     # ---- O(1) leaf-only SLRU maintenance --------------------------------------------------------
 
@@ -596,6 +596,11 @@ class RadixKVArena:
         if handle.deepest_node is not None:
             self._unpin_chain_to_root(handle.deepest_node)
 
+    def unpin(self) -> None:
+        """The engine's forward is done with the entries it pinned (as `SessionCache.unpin`): a pinned parent was
+        never dropped here, so only the pins go."""
+        self.pinned.clear()
+
     def unpin_on_event(self, handle: PinHandle, event: Any = None) -> None:
         """Schedule `handle` to release its pages once `event` completes (immediately if `event is None`)."""
         if handle.released:
@@ -697,7 +702,7 @@ class RadixKVArena:
             p_kv = _slice_kv_payload(victim.kv_payload, parent.depth_tokens, clone=True)
             if p_kv is not None:
                 pb = _bytes(p_kv)
-                if self._budget == 0 or (self.used - victim.total_bytes + pb) <= self._budget:
+                if self.used - victim.total_bytes + pb <= self._budget:
                     parent.kv_payload = p_kv
                     parent.payload_bytes = pb
                     self.used_payload_bytes += pb
@@ -711,7 +716,8 @@ class RadixKVArena:
         for p in reversed(victim.pages):
             if p != DUMP_PAGE:
                 self.free_pages.append(p)
-                self._step_ops.append(-p)
+                if self.record_steps:
+                    self._step_ops.append(-p)
         _free_kv_payload(victim.kv_payload)
         self.used_kv_bytes = max(0, self.used_kv_bytes - victim.kv_bytes)
         self.used_payload_bytes = max(0, self.used_payload_bytes - victim.payload_bytes)
@@ -726,13 +732,16 @@ class RadixKVArena:
         return True
 
     def reserve_pages(self, n_pages: int, extra_bytes: int = 0, extra_mark_bytes: int = 0) -> list[int] | None:
-        """Allocate `n_pages` physical pages (all >= 1) plus byte headroom for marks/payloads."""
+        """Allocate `n_pages` physical pages (all >= 1) plus byte headroom for marks/payloads; None when they do not fit
+        (a budget of 0 keeps nothing)."""
         self.reap_events()
+        if self._budget <= 0:
+            return None
         if not self._pool_mode:
             need_total = extra_bytes + extra_mark_bytes
-            if self._budget > 0 and need_total > self._budget:
+            if need_total > self._budget:
                 return None
-            while self._budget > 0 and self.used + need_total > self._budget:
+            while self.used + need_total > self._budget:
                 if not self._evict_one_leaf():
                     return None
             pages: list[int] = []
@@ -743,36 +752,24 @@ class RadixKVArena:
                     pid = self._next_logical_page
                     self._next_logical_page += 1
                 pages.append(pid)
-                self._step_ops.append(pid)
+                if self.record_steps:
+                    self._step_ops.append(pid)
             return pages
 
         need_kv = n_pages * self.page_bytes
         need_total = need_kv + extra_bytes + extra_mark_bytes
-        if self._budget > 0 and need_total > self._budget:
+        if need_total > self._budget:
             return None
         if n_pages > self.max_pages and self.max_pages > 0:
             return None
 
-        while (
-            len(self.free_pages) < n_pages
-            or (self._budget > 0 and self.used + need_total > self._budget)
-        ):
+        while len(self.free_pages) < n_pages or self.used + need_total > self._budget:
             if not self._evict_one_leaf():
                 return None
 
         pages = [self.free_pages.pop() for _ in range(n_pages)]
-        if pages:
-            try:
-                max_pid = max(pages)
-                for buf in self._buffers:
-                    buf.ensure_page(max_pid)
-            except BaseException:
-                # Roll back popped pages in reverse order so free_pages never leaks on VMM/capture errors.
-                for p in reversed(pages):
-                    self.free_pages.append(p)
-                raise
-            for p in pages:
-                self._step_ops.append(p)
+        if self.record_steps:
+            self._step_ops.extend(pages)
         return pages
 
     # ---- Patricia match, pin, and logarithmic edge-splitting insert -----------------------------
@@ -954,7 +951,7 @@ class RadixKVArena:
         if mark_states:
             for mpos, mval in mark_states.items():
                 if 0 < mpos <= len(arr) and mpos % self.page_size == 0:
-                    norm_marks[mpos] = _cast_mark_state(mval, self.mark_dtype)
+                    norm_marks[mpos] = _own(_cast_mark_state(mval, self.mark_dtype))
 
         node = self.root
         b_idx = 0
@@ -1020,7 +1017,7 @@ class RadixKVArena:
                                 sliced_pb = _bytes(sliced_kv)
                         mb = _bytes(mval)
                         need_extra = mb + sliced_pb
-                        if self._budget == 0 or self.used + need_extra <= self._budget:
+                        if self.used + need_extra <= self._budget:
                             if sliced_kv is not None:
                                 cur.kv_payload = sliced_kv
                                 cur.payload_bytes = sliced_pb
@@ -1037,10 +1034,12 @@ class RadixKVArena:
 
         if b_idx >= n_blocks:
             if kv_payload is not None:
-                if node.kv_payload is None and not self.layer_shapes:
+                # a node a longer cached prefix runs through reads its keys and values from there (_find_backing_kv)
+                if (node.kv_payload is None and not self.layer_shapes
+                        and self._find_backing_kv(node, node.depth_tokens) is None):
                     pb = _bytes(kv_payload)
-                    if self._budget == 0 or self.used + pb <= self._budget:
-                        node.kv_payload = kv_payload
+                    if self.used + pb <= self._budget:
+                        node.kv_payload = _own(kv_payload)
                         node.payload_bytes = pb
                         self.used_payload_bytes += pb
                         if node.node_id in self._protected:
@@ -1049,7 +1048,8 @@ class RadixKVArena:
                     else:
                         _free_kv_payload(kv_payload)
                 else:
-                    # Existing node already owns its KV payload (or physical pools are used): free duplicate payload.
+                    # The node already owns its KV payload, a longer prefix through it holds it, or physical pools are
+                    # used: free the duplicate payload.
                     _free_kv_payload(kv_payload)
             _release_unused()
             self._touch_node(node)
@@ -1083,27 +1083,26 @@ class RadixKVArena:
                 if len(new_pages) != rem_blocks:
                     raise ValueError(f"expected {rem_blocks} pages for uncached suffix, got {len(new_pages)}")
                 need_total = kv_b + payload_b + rem_mark_bytes
-                if self._budget > 0 and need_total > self._budget:
+                if need_total > self._budget:   # (a budget of 0 keeps nothing)
                     _release_unused()
                     return None
-                while self._budget > 0 and self.used + need_total > self._budget:
+                while self.used + need_total > self._budget:
                     if not self._evict_one_leaf():
                         _release_unused()
                         return None
-                if new_pages:
-                    max_pid = max(new_pages)
-                    try:
-                        for buf in self._buffers:
-                            buf.ensure_page(max_pid)
-                    except BaseException:
-                        _release_unused()
-                        raise
-                    if not pages_reserved:
-                        self._step_ops.extend(new_pages)
+                if new_pages and not pages_reserved and self.record_steps:
+                    self._step_ops.extend(new_pages)
             else:
                 new_pages = self.reserve_pages(rem_blocks, extra_bytes=payload_b, extra_mark_bytes=rem_mark_bytes)
                 if new_pages is None:
                     return None
+            try:   # once there is room, before the trie changes
+                kept = _own(kv_payload)
+            except BaseException:
+                if pages is None:
+                    self.release_reserved_pages(new_pages)
+                _release_unused()
+                raise
 
             if node is not self.root and node.is_leaf:
                 self._dequeue_leaf(node)
@@ -1119,7 +1118,7 @@ class RadixKVArena:
                 kv_bytes=kv_b,
                 mark_states=rem_marks,
                 mark_bytes=rem_mark_bytes,
-                kv_payload=kv_payload,
+                kv_payload=kept,
                 payload_bytes=payload_b,
                 segment=seg,
             )
@@ -1155,19 +1154,14 @@ class RadixKVArena:
         mid_kv_bytes = split_blocks * self.page_bytes if self._pool_mode else 0
         tail_kv_bytes = (len(child.pages) - split_blocks) * self.page_bytes if self._pool_mode else 0
 
-        mid_kv_payload = None
-        mid_payload_bytes = 0
-        if mid_marks and not self._pool_mode:
-            # Clone sliced dict KV so `mid` owns independent storage (no dangling view into child on eviction).
-            # For non-sliceable ArenaRows (Gemma4/Qwen2/3), do not leave unbacked marks on `mid`.
-            mid_kv_payload = _slice_kv_payload(child.kv_payload, mid_depth, clone=True)
-            if mid_kv_payload is not None:
-                mid_payload_bytes = _bytes(mid_kv_payload)
-                self.used_payload_bytes += mid_payload_bytes
-            elif self._find_backing_kv(child, max(mid_marks)) is None:
-                dropped_mb = sum(_bytes(v) for v in mid_marks.values())
-                self.used_mark_bytes = max(0, self.used_mark_bytes - dropped_mb)
-                mid_marks = {}
+        if mid_marks and not self._pool_mode and self._find_backing_kv(child, max(mid_marks)) is None:
+            # `mid` resumes from the child's keys and values, sliced when read (_find_backing_kv; a slice holds its
+            # tensors, so it outlives the child's eviction, which hands `mid` a copy of its own once `mid` is a leaf):
+            # nothing is copied here, so a split never grows the cache past its budget. Marks with nothing to resume
+            # from go.
+            dropped_mb = sum(_bytes(v) for v in mid_marks.values())
+            self.used_mark_bytes = max(0, self.used_mark_bytes - dropped_mb)
+            mid_marks = {}
 
         mid_mark_bytes = sum(_bytes(v) for v in mid_marks.values())
         tail_mark_bytes = sum(_bytes(v) for v in tail_marks.values())
@@ -1182,8 +1176,6 @@ class RadixKVArena:
             kv_bytes=mid_kv_bytes,
             mark_states=mid_marks,
             mark_bytes=mid_mark_bytes,
-            kv_payload=mid_kv_payload,
-            payload_bytes=mid_payload_bytes,
             segment=child.segment,
         )
         self._next_id += 1
@@ -1244,7 +1236,6 @@ class RadixKVArena:
             else ([] if plan.reset else list(self.free_pages))
         )
         staged_next = 1 if plan.reset else self._next_logical_page
-        max_alloc = 0
         for op in plan.ops.tolist():
             op_i = int(op)
             if op_i == 0:
@@ -1268,11 +1259,6 @@ class RadixKVArena:
                         raise RuntimeError(
                             f"TP rank logical page desync: expected {staged_next} or stack top, got {op_i}"
                         )
-                if op_i > max_alloc:
-                    max_alloc = op_i
-        if max_alloc > 0:
-            for buf in self._buffers:
-                buf.ensure_page(max_alloc)
         if plan.reset:
             self.clear()
             self._pending_reset = False
@@ -1404,6 +1390,5 @@ class RadixKVArena:
             "replaced": self.replaced,
             "returning": self.returning,
         }
-
 
 # SPDX-License-Identifier: Apache-2.0
