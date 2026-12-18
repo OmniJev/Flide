@@ -115,6 +115,7 @@ class SessionCache:
         self.pbytes = 0                    # bytes the probation entries hold
         self.store = None                  # a KVArena the entries keep their keys and values in (`attach`)
         self.pinned: set[int] = set()      # ids of entries a forward being set up reads: `reserve` leaves them
+        self.held: list = []               # entries removed while pinned: their rows go back at `unpin`
         self.clock = 0                     # lookups so far
         self.seen: dict[int, int] = {}     # entry id -> the lookup that last used it
         self.ghosts: OrderedDict[tuple, int] = OrderedDict()   # save point of an evicted entry -> when it was used
@@ -314,10 +315,25 @@ class SessionCache:
         self.pbytes -= entry.bytes
         self._demote_over_share(eid)
 
+    def _let_go(self, entry) -> None:
+        """Give an entry's rows back to the store, or, while a forward still reads it (pinned), once it is done."""
+        if id(entry) in self.pinned:
+            self.held.append(entry)
+        else:
+            _free(entry)
+
+    def unpin(self) -> None:
+        """The forward that pinned entries is done with them: the pins go, and so do the rows of the entries that
+        left the cache while pinned (a replaced parent, an eviction)."""
+        self.pinned.clear()
+        for entry in self.held:
+            _free(entry)
+        self.held.clear()
+
     def _remove(self, eid: int) -> None:
         entry = self.entries.pop(eid)
         self.seen.pop(eid, None)
-        _free(entry)
+        self._let_go(entry)
         self.used -= entry.bytes
         if eid in self.probation:
             self.probation.discard(eid)
@@ -335,9 +351,9 @@ class SessionCache:
 
     def clear(self) -> None:
         """Drop every entry (requests that already matched one keep their reference; with a store its rows go back to
-        it, so nothing may be reading them)."""
+        it once nothing reads them)."""
         for e in self.entries.values():
-            _free(e)
+            self._let_go(e)
         self.entries.clear()
         self.index.clear()
         self.positions.clear()

@@ -64,6 +64,20 @@ def test_store():
     check("too large for the store", c.reserve({"full": 10 ** 6, "sliding": 1}) is None)
     c.clear()
     check("clear gives every page back", {k: len(v) for k, v in a.free_pages.items()} == a.pages)
+    # a later replay of the round resumes from the parent that a longer save replaces: its rows stay until unpin
+    toks = list(rng.randint(100, 1000, 400))
+    K = torch.randn(256, 1, 8).bfloat16()
+    parent = Entry(toks[:256], {256: {}}, c.reserve({"full": 256, "sliding": W}))
+    parent.kv.write(1, K, K + 1)
+    c.insert(parent)
+    c.pinned = {id(parent)}
+    c.insert(Entry(toks, {320: {}}, c.reserve({"full": 320, "sliding": W})), parent=parent)
+    check("pinned parent replaced", c.replaced == 1 and not any(x is parent for x in c.entries.values()))
+    check("pinned parent keeps its rows", torch.equal(parent.kv[1][0], K) and torch.equal(parent.kv[1][1], K + 1))
+    c.unpin()
+    check("unpin gives its rows back", parent.kv.rows == {} and not c.held and not c.pinned)
+    c.clear()
+    check("then every page back", {k: len(v) for k, v in a.free_pages.items()} == a.pages)
 
 
 class _E:   # an entry as session_layout reads it
