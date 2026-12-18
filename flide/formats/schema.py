@@ -295,6 +295,7 @@ class ModelMetadata(BaseModel):
     name: str
     description: str
     release_date: str
+    experimental: dict[str, Any] | None = None
 
 
 class ModelMetadataList(BaseModel):

@@ -13,6 +13,7 @@ arguments, then run on rank 0; the collectives inside meet in the same order. A 
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import socket
 import threading
@@ -33,7 +34,8 @@ log = logging.getLogger("flide.tp")
 GROUP = "flide.tp"   # entry points: a device type's tensor-parallel launcher, from its backbone plugin
 
 MIRRORED_GRAPH_CALLS = {"run", "run_flat", "run_sflat", "run_media", "run_session", "capture", "capture_all",
-                        "capture_flat", "capture_sessions", "capture_sflat", "reset", "restore", "extend"}
+                        "capture_flat", "capture_sessions", "capture_sflat", "capture_tree", "reset", "restore",
+                        "extend"}
 
 
 class _Mirror:
@@ -80,6 +82,22 @@ class TPBackbone(_Mirror):
                                                                                 self._link))
         return self._graphs
 
+    def radix_apply_step_plan(self, step_plan) -> None:
+        """Broadcast Rank 0's compact chronological int32 RadixKVArena StepPlan to all worker ranks in lockstep."""
+        payload = (
+            step_plan.ops,
+            step_plan.page_table,
+            step_plan.write_pages,
+            step_plan.mark_slots,
+            getattr(step_plan, "step_id", 0),
+            bool(getattr(step_plan, "reset", False)),
+        )
+        with self._link.lock:
+            self._link.send("bb", "radix_apply_step_plan", (payload,), {})
+            local_fn = getattr(self._local, "radix_apply_step_plan", None)
+            if callable(local_fn):
+                local_fn(step_plan)
+
     def close(self) -> None:
         self._link.close()
 
@@ -116,8 +134,11 @@ def _init(rank: int, size: int, port: int, device: torch.device) -> None:
                             device_id=device)
 
 
-def _worker(rank, size, port, model_type, model_dir, device, dtype, options, batch_invariant, conn):
+def _worker(rank, size, port, model_type, model_dir, device, dtype, options, batch_invariant, conn,
+            experimental_prefix_tree=False, session_mark_dtype="fp32"):
     settings.batch_invariant = batch_invariant
+    settings.experimental_prefix_tree = experimental_prefix_tree
+    settings.session_mark_dtype = session_mark_dtype
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s tp{rank} %(name)s %(message)s")
     launcher.install()
     kcache.seed()
@@ -143,6 +164,16 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
             try:
                 if target == "bb" and name == "forward":
                     bb.forward(pack(args[0], bb.device), **kwargs)
+                elif target == "bb" and name == "radix_apply_step_plan":
+                    from .radix_arena import StepPlan
+
+                    raw = args[0]
+                    ops, pt, wp, ms = raw[:4]
+                    step_id = int(raw[4]) if len(raw) > 4 else 0
+                    reset = bool(raw[5]) if len(raw) > 5 else False
+                    fn = getattr(bb, "radix_apply_step_plan", None)
+                    if callable(fn):
+                        fn(StepPlan(ops, pt, wp, ms, step_id=step_id, reset=reset))
                 else:
                     out = getattr(objs[target], name)(*args, **kwargs)
                     if name == "request_graphs":
@@ -161,12 +192,32 @@ def plugin_launcher(kind: str):
     raise ValueError(f"tensor parallel on {kind}: no package registers a {GROUP} entry point named {kind!r}")
 
 
-def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
+def launch(
+    model_type: str,
+    model_dir: str,
+    device: str,
+    dtype: str,
+    size: int,
+    options: dict,
+    experimental_prefix_tree: bool = False,
+    session_mark_dtype: str = "fp32",
+) -> TPBackbone:
     """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard. On
     another accelerator, the launcher its plugin registers (`plugin_launcher`)."""
     dev0 = torch.device(device)
     if dev0.type != "cuda":
-        return plugin_launcher(dev0.type)(model_type, model_dir, device, dtype, size, options)
+        launcher_fn = plugin_launcher(dev0.type)
+        if experimental_prefix_tree:
+            params = inspect.signature(launcher_fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            extra = {}
+            if has_var_kw or "experimental_prefix_tree" in params:
+                extra["experimental_prefix_tree"] = True
+            if has_var_kw or "session_mark_dtype" in params:
+                extra["session_mark_dtype"] = session_mark_dtype
+            if extra:
+                return launcher_fn(model_type, model_dir, device, dtype, size, options, **extra)
+        return launcher_fn(model_type, model_dir, device, dtype, size, options)
     first = dev0.index or 0
     if first + size > torch.cuda.device_count():
         raise ValueError(f"tensor parallel over {size} GPUs from cuda:{first}: only {torch.cuda.device_count()} visible")
@@ -176,7 +227,8 @@ def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, 
     for r in range(1, size):
         a, b = ctx.Pipe()
         p = ctx.Process(target=_worker, args=(r, size, port, model_type, model_dir, f"cuda:{first + r}", dtype, options,
-                                             settings.batch_invariant, b), daemon=True)
+                                             settings.batch_invariant, b, bool(experimental_prefix_tree),
+                                             session_mark_dtype), daemon=True)
         p.start()
         conns.append(a)
         procs.append(p)

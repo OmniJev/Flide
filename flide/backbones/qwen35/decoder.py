@@ -1038,4 +1038,390 @@ class Qwen35(Backbone):
             b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = (Kc[c0: c0 + P].clone(), Vc[c0: c0 + P].clone())
         return mm(gate_out(o, gate), w["o"])
 
+    # ---- [experimental] single-pass prefix-tree forward (--experimental-prefix-tree) ------------
+
+    @staticmethod
+    def _gdn_tree_layout(plan, resume_items: list, save_nodes: Sequence[int], device) -> dict:
+        """Build Gated DeltaNet flat-kernel layout (`kernels/gdn.py`) for an arbitrary breadth-first TreePlan.
+
+        Every TreeNode across all levels becomes one contiguous slot in `cu`. Level-0 slots start from their cached
+        resume state (or zero row `R`); deeper levels inherit `h0 = parent_slot` directly from their parent trunk's
+        final recurrent state. `src` wires the 4-tap causal conv1d cleanly across parent->child tree boundaries.
+        """
+        T = int(plan.packed_tokens)
+        R = len(resume_items)
+        resume_idx_of = {nid: r for r, (nid, _, _) in enumerate(resume_items)}
+        nodes = plan.nodes
+        has_empty_internal = any(not nd.is_leaf and nd.stream_hi <= nd.stream_lo for nd in nodes)
+
+        cu = [0]
+        level_counts = []
+        node_to_slot: dict[int, int] = {}
+        first: list[int] = []
+        h0: list[int] = []
+
+        if not has_empty_internal:
+            for lvl_idx, lvl in enumerate(plan.levels):
+                cnt = 0
+                for nid in lvl.node_ids:
+                    nd = nodes[nid]
+                    L = nd.stream_hi - nd.stream_lo
+                    if L <= 0:
+                        continue
+                    slot = len(node_to_slot)
+                    node_to_slot[nid] = slot
+                    cu.append(nd.stream_hi)
+                    if lvl_idx == 0:
+                        first.append(resume_idx_of.get(nid, R))
+                    else:
+                        h0.append(node_to_slot[nd.parent_id])
+                    cnt += 1
+                if cnt > 0 and not lvl.is_leaf_level:
+                    level_counts.append(cnt)
+
+        def tail_predecessors(nid: int, k: int) -> list[int]:
+            """Last `k` stream rows (oldest first) ending at the end of `nid`, walking ancestors / resume windows."""
+            out = [-1] * k
+            rem = k
+            cur_id = nid
+            while rem > 0 and cur_id >= 0:
+                nd = nodes[cur_id]
+                L = nd.stream_hi - nd.stream_lo
+                take = min(rem, L)
+                if take > 0:
+                    for j in range(take):
+                        out[rem - 1 - j] = nd.stream_hi - 1 - j
+                    rem -= take
+                if rem == 0:
+                    break
+                if nd.parent_id >= 0:
+                    cur_id = nd.parent_id
+                else:
+                    r = resume_idx_of.get(cur_id)
+                    if r is not None:
+                        _, _, st = resume_items[r]
+                        avail = min(rem, min(4, st))
+                        for j in range(avail):
+                            out[rem - 1 - j] = T + 4 * r + 3 - j
+                    break
+            return out
+
+        src = np.full((3, T), -1, dtype=np.int32)
+        for lvl in plan.levels:
+            for nid in lvl.node_ids:
+                nd = nodes[nid]
+                lo, hi = nd.stream_lo, nd.stream_hi
+                L = hi - lo
+                if L <= 0:
+                    continue
+                # Boundary predecessors immediately before `nd.stream_lo` (oldest first: [p-3, p-2, p-1]).
+                if nd.parent_id >= 0:
+                    pre3 = tail_predecessors(nd.parent_id, 3)
+                elif nid in resume_idx_of:
+                    r = resume_idx_of[nid]
+                    _, _, st = resume_items[r]
+                    pre3 = [T + 4 * r + 4 - d if d <= st else -1 for d in (3, 2, 1)]
+                else:
+                    pre3 = [-1, -1, -1]
+                for d in (1, 2, 3):
+                    if L > d:
+                        src[d - 1, lo + d : hi] = np.arange(lo, hi - d, dtype=np.int32)
+                    for u in range(min(L, d)):
+                        # Tap `d` before local offset `u` falls `d - u` steps before `lo`.
+                        back = d - u
+                        src[d - 1, lo + u] = pre3[3 - back]
+
+        saves = []
+        win_rows: list[int] = []
+        for nid in save_nodes:
+            nd = nodes[nid]
+            if has_empty_internal:
+                if nd.write_state_slot < 0:
+                    continue
+                slot_idx = int(nd.write_state_slot)
+            else:
+                if nid not in node_to_slot:
+                    continue
+                slot_idx = node_to_slot[nid]
+            end_pos = nd.pos_start + (nd.stream_hi - nd.stream_lo)
+            saves.append((nid, end_pos, slot_idx))
+            win_rows.extend(tail_predecessors(nid, 4))
+
+        cu_np = np.asarray(cu, dtype=np.int64)
+        if not has_empty_internal and len(cu_np) > 1:
+            per = (np.diff(cu_np) + 63) // 64
+            chunks = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
+            chunks = np.stack([np.repeat(np.arange(len(per)), per), chunks], 1)
+        else:
+            chunks = np.zeros((0, 2), dtype=np.int64)
+
+        return {
+            "src": torch.from_numpy(src).to(device),
+            "cu": torch.from_numpy(cu_np).to(device),
+            "chunks": torch.from_numpy(chunks).to(device),
+            "levels": tuple(level_counts),
+            "h0": torch.tensor(h0, dtype=torch.int32, device=device),
+            "first": torch.tensor(first, dtype=torch.int32, device=device) if (R and not has_empty_internal) else None,
+            "saves": saves,
+            "window": torch.tensor(win_rows, dtype=torch.long, device=device) if saves else None,
+            "use_gdn_tree_fallback": has_empty_internal,
+            "plan": plan if has_empty_internal else None,
+        }
+
+    def _gated_delta_tree(self, m, w, x, lay: dict, resume_items: list, saved_out: dict, i: int):
+        """Gated DeltaNet over a breadth-first TreePlan using Flide's TensorCore `gdn.conv` + `gdn.flat`
+        (or exact `gdn_tree_forward` when any internal node is a zero-token fully-cached root)."""
+        import torch.nn.functional as F
+
+        from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
+        from ...kernels.fla.utils.hardware import custom_device_ctx
+
+        T = x.shape[0]
+        kd, vd, nv = m.key_dim, m.value_dim, m.num_v_heads
+        cd = 2 * kd + vd
+        p = mm(x, w["in"])
+        z = p[:, cd : cd + vd]
+        S0 = saved_conv = None
+        if resume_items:
+            R = len(resume_items)
+            ref = resume_items[0][1].states[resume_items[0][2]]["S"][i]
+            S0 = torch.zeros((R + 1,) + tuple(ref.shape), device=x.device, dtype=torch.float32)
+            saved_conv = p.new_empty(4 * R, cd)
+            for r, (_, entry, start) in enumerate(resume_items):
+                st = entry.states[start]
+                S0[r].copy_(st["S"][i])
+                saved_conv[4 * r : 4 * r + 4].copy_(torch.cat(st["conv"][i]).T)
+        fused = m.head_k_dim == 128
+        with custom_device_ctx(x.device.index):
+            a, beta = gdn.gates(p, nv)
+            q, k, v = gdn.conv(p, w["conv"], lay["src"], kd, vd, saved=saved_conv, l2norm_heads=128 if fused else 0)
+            q, k = q.view(1, T, m.num_k_heads, m.head_k_dim), k.view(1, T, m.num_k_heads, m.head_k_dim)
+            if not fused:
+                q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
+            if lay.get("use_gdn_tree_fallback"):
+                from ...kernels.gdn_tree import gdn_tree_forward
+
+                g_decay = -torch.exp(m.A_log.float()) * F.softplus(a[0].float() + m.dt_bias.float())
+                res_map = {nid: entry.states[st]["S"][i] for nid, entry, st in resume_items}
+                o, ht, _ = gdn_tree_forward(
+                    q[0], k[0], v.view(T, nv, m.head_v_dim), g_decay, beta[0],
+                    lay["plan"], scale=m.head_k_dim ** -0.5, resume_states=res_map,
+                )
+            else:
+                o, ht = gdn.flat(
+                    q, k, v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias,
+                    lay["cu"], lay["chunks"], lay["levels"], lay["h0"],
+                    resume=S0, resume_idx=lay["first"],
+                )
+        if lay["saves"]:
+            idx = lay["window"]
+            rows = p[:, :cd].index_select(0, idx.clamp(0, T - 1))
+            if saved_conv is not None:
+                rows = torch.where((idx >= T)[:, None], saved_conv.index_select(0, (idx - T).clamp(min=0)), rows)
+            rows = torch.where((idx >= 0)[:, None], rows, 0).view(-1, 4, cd)
+            parts = ((0, kd), (kd, 2 * kd), (2 * kd, cd))
+            for n_idx, (nid, end_pos, slot) in enumerate(lay["saves"]):
+                rec = saved_out.setdefault(nid, {"pos": end_pos, "states": {}, "kv": {}})
+                st_rec = rec["states"].setdefault(end_pos, {"S": {}, "conv": {}})
+                st_rec["S"][i] = ht[slot].clone()
+                st_rec["conv"][i] = [
+                    rows[n_idx, :, lo:hi].T.clone(memory_format=torch.contiguous_format) for lo, hi in parts
+                ]
+        y = self._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
+        return mm(y, w["out"])
+
+    def _attention_tree_layer(
+        self, m, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
+        resume_items: list, save_chains: dict, saved_out: dict, i: int, rows=None, arena=None,
+    ):
+        """Full-attention over a breadth-first TreePlan using TensorCore-tiled 3/4-span `attention_tree`."""
+        from ...kernels.attention_tree import attention_tree
+
+        T = x.shape[0]
+        hd = m.head_dim
+        nh, nkv = w["heads"]
+        if rows is not None and not save_chains:
+            q, gate, k, v = last_qkv(m, w, x, rows, cos, sin)
+            kr = key_ranges_dev[:, rows].contiguous()
+        else:
+            p = mm(x, w["qkv"])
+            qg = p[:, : nh * 2 * hd].view(T, nh, 2 * hd)
+            q, gate = qg[..., :hd], qg[..., hd:]
+            k = p[:, nh * 2 * hd : nh * 2 * hd + nkv * hd].view(T, nkv, hd)
+            v = p[:, nh * 2 * hd + nkv * hd :].view(T, nkv, hd)
+            q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, norm_eps(m.q_norm))
+            if rows is not None:
+                q_use = q.index_select(0, rows)
+                gate = gate.index_select(0, rows)
+                kr = key_ranges_dev[:, rows].contiguous()
+            else:
+                q_use = q
+                kr = key_ranges_dev
+            if save_chains:
+                for nid, (end_pos, spans, res_entry) in save_chains.items():
+                    k_parts, v_parts = [], []
+                    if res_entry is not None:
+                        entry, st = res_entry
+                        if isinstance(entry.kv, dict) and i in entry.kv:
+                            K0, V0 = entry.kv[i]
+                            k_parts.append(K0[:st])
+                            v_parts.append(V0[:st])
+                        elif (
+                            arena is not None
+                            and i in getattr(arena, "k_pools", {})
+                            and isinstance(entry.kv, dict)
+                            and "pages" in entry.kv
+                        ):
+                            pg = int(plan.page_size)
+                            kp_a, vp_a = arena.k_pools[i], arena.v_pools[i]
+                            for p_idx, phys_pg in enumerate(entry.kv["pages"]):
+                                rem = min(pg, st - p_idx * pg)
+                                if rem <= 0:
+                                    break
+                                k_parts.append(kp_a[phys_pg * pg : phys_pg * pg + rem])
+                                v_parts.append(vp_a[phys_pg * pg : phys_pg * pg + rem])
+                    for lo, hi in spans:
+                        k_parts.append(k[lo:hi])
+                        v_parts.append(v[lo:hi])
+                    K_s = k_parts[0].clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
+                    V_s = v_parts[0].clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
+                    saved_out.setdefault(nid, {"pos": end_pos, "states": {}, "kv": {}})["kv"][i] = (K_s, V_s)
+            q = q_use
+
+        k_pool = v_pool = pt = None
+        if plan.has_cached_span0 and resume_items:
+            pg = int(plan.page_size)
+            use_arena_pool = (
+                arena is not None
+                and i in getattr(arena, "k_pools", {})
+                and i in getattr(arena, "v_pools", {})
+                and all(isinstance(entry.kv, dict) and "pages" in entry.kv for _, entry, _ in resume_items)
+            )
+            if use_arena_pool:
+                k_pool = arena.k_pools[i]
+                v_pool = arena.v_pools[i]
+                pt = page_table_dev
+            else:
+                n_pool_pages = (int(page_table_dev.max().item()) + 1) if page_table_dev.numel() else 1
+                k_pool = k.new_zeros((n_pool_pages * pg, nkv, hd))
+                v_pool = v.new_zeros((n_pool_pages * pg, nkv, hd))
+                filled_pages: set[tuple[int, ...]] = set()
+                for nid, entry, st in resume_items:
+                    nd = plan.nodes[nid]
+                    pkey = tuple(nd.cached_pages)
+                    if pkey in filled_pages:
+                        continue
+                    filled_pages.add(pkey)
+                    K0, V0 = entry.kv[i]
+                    for p_idx, phys_pg in enumerate(nd.cached_pages):
+                        src_lo = p_idx * pg
+                        src_hi = min(st, src_lo + pg)
+                        if src_hi <= src_lo:
+                            break
+                        dst_lo = phys_pg * pg
+                        k_pool[dst_lo : dst_lo + (src_hi - src_lo)].copy_(K0[src_lo:src_hi])
+                        v_pool[dst_lo : dst_lo + (src_hi - src_lo)].copy_(V0[src_lo:src_hi])
+                pt = page_table_dev
+
+        o = attention_tree(
+            q, k, v, kr, scale=m.scaling,
+            k_pool=k_pool, v_pool=v_pool, page_table=pt, page_size=int(plan.page_size),
+        )
+        return mm(gate_out(o, gate), w["o"])
+
+    @torch.inference_mode()
+    def forward_tree(
+        self,
+        plan,
+        *,
+        resumes: dict | None = None,
+        save_nodes: Sequence[int] = (),
+        inputs_embeds: torch.Tensor | None = None,
+        arena=None,
+    ):
+        """Single-pass breadth-first prefix-tree forward for --experimental-prefix-tree.
+
+        Returns `(final_hidden_at_branch_reads [N_branches, hidden], saved_nodes_dict)`.
+        """
+        T = int(plan.packed_tokens)
+        dev = self.device
+        if inputs_embeds is not None:
+            if int(inputs_embeds.shape[0]) != T:
+                raise ValueError(f"inputs_embeds has {inputs_embeds.shape[0]} rows for TreePlan of {T} tokens")
+            h = inputs_embeds.to(device=dev, dtype=self.dtype)
+        else:
+            ids = torch.as_tensor(plan.input_ids, dtype=torch.long, device=dev)
+            h = self.lm.embed_tokens(ids)
+        if plan.pos3 is not None:
+            pos3 = torch.as_tensor(plan.pos3, dtype=torch.long, device=dev).view(3, 1, T)
+        else:
+            pos3 = torch.as_tensor(plan.positions, dtype=torch.long, device=dev).view(1, 1, T).expand(3, 1, T)
+        cos, sin = self.lm.rotary_emb(h[None], pos3)
+        cos, sin = cos[0], sin[0]
+
+        resume_items = [(nid, entry, st) for nid, (entry, st) in (resumes or {}).items()]
+        resume_by_nid = {nid: (entry, st) for nid, entry, st in resume_items}
+        lay = self._gdn_tree_layout(plan, resume_items, save_nodes, dev)
+        key_ranges_dev = torch.as_tensor(plan.key_ranges, dtype=torch.int32, device=dev)
+        page_table_dev = torch.as_tensor(plan.page_table, dtype=torch.int32, device=dev)
+
+        # Precompute ancestor stream spans for any node whose KV is being saved into RadixKVArena.
+        save_chains: dict[int, tuple[int, list[tuple[int, int]], Any]] = {}
+        for nid in save_nodes:
+            nd = plan.nodes[nid]
+            chain_spans: list[tuple[int, int]] = []
+            cur = nd
+            res_entry = None
+            while True:
+                chain_spans.append((cur.stream_lo, cur.stream_hi))
+                if cur.parent_id >= 0:
+                    cur = plan.nodes[cur.parent_id]
+                else:
+                    res_entry = resume_by_nid.get(cur.node_id)
+                    break
+            chain_spans.reverse()
+            end_pos = nd.pos_start + (nd.stream_hi - nd.stream_lo)
+            save_chains[nid] = (end_pos, chain_spans, res_entry)
+
+        read_rows = torch.tensor(
+            [pos for req_reads in plan.branch_read_pos for pos in req_reads],
+            dtype=torch.long,
+            device=dev,
+        )
+        saved_out: dict[int, dict] = {}
+        top = self.num_layers
+        order = self.layer_order(top)
+        last = top - 1 if self.layer_types[top - 1] != "linear_attention" and not order[-1][2] else -1
+
+        h = self.stream(h)
+        n0 = self.layers[0].input_layernorm
+        x = rms(h, n0.weight, norm_eps(n0), self.xdtype)
+        start = None
+        for p_idx, (i, first_flag, end_flag) in enumerate(order):
+            layer = self.layers[i]
+            if first_flag:
+                start = h
+            w = self._w[i]
+            if self.layer_types[i] == "linear_attention":
+                d = self._gated_delta_tree(layer.linear_attn, w, x, lay, resume_items, saved_out, i)
+            else:
+                if i == last:
+                    d = self._attention_tree_layer(
+                        layer.self_attn, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
+                        resume_items, save_chains, saved_out, i, rows=read_rows, arena=arena,
+                    )
+                    n2 = layer.post_attention_layernorm
+                    h, x = add_rms(h.index_select(0, read_rows), d, n2.weight, norm_eps(n2), self.xdtype)
+                    h = h + ffn(w, x)
+                    return final_norm(self.lm.norm, h), saved_out
+                d = self._attention_tree_layer(
+                    layer.self_attn, w, x, cos, sin, plan, key_ranges_dev, page_table_dev,
+                    resume_items, save_chains, saved_out, i, arena=arena,
+                )
+            n2 = layer.post_attention_layernorm
+            h, x = add_rms(h, d, n2.weight, norm_eps(n2), self.xdtype)
+            d = ffn(w, x)
+            h, x = self.next_input(h, d, order[p_idx + 1][0] if p_idx + 1 < len(order) else None, start if end_flag else None)
+        return final_norm(self.lm.norm, h.index_select(0, read_rows)), saved_out
+
 # SPDX-License-Identifier: Apache-2.0
