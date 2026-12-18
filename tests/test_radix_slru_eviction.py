@@ -126,5 +126,4 @@ def test_unified_kv_and_gdn_mark_byte_budget_and_bf16_compression():
     assert h.mark_state["S"].dtype == torch.float32
     arena_bf16.unpin_on_event(h)
 
-
 # SPDX-License-Identifier: Apache-2.0

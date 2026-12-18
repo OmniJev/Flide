@@ -283,5 +283,4 @@ def test_run_tree_batches_shared_cached_root_with_disjoint_live_tails():
     assert len(resumes) == 3
     assert save_nodes == []
 
-
 # SPDX-License-Identifier: Apache-2.0

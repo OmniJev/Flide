@@ -229,5 +229,4 @@ def test_onejev_plan_gates_attach_media_keys_and_skips_remote_urls(monkeypatch):
     assert plan_url.media_keys is None
     assert "media_digests" not in plan_url.vision and "media_spans" not in plan_url.vision
 
-
 # SPDX-License-Identifier: Apache-2.0
