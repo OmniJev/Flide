@@ -28,9 +28,11 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import numpy as np
 import torch
 
 from .merge import _key
+from .tree_plan import PackedTokenTracker, precompute_prefix_hashes
 
 log = logging.getLogger("flide.online")
 
@@ -162,8 +164,12 @@ class Batcher:
         self.queue_s = 0.0
         self.forward_s = 0.0
         self.max_round = 0
+        self._capture_more(graphs)
         self._thread = threading.Thread(target=self._loop, name="flide-gpu", daemon=True)
         self._thread.start()
+
+    def _capture_more(self, graphs) -> None:
+        """Graphs this batcher's rounds replay besides the flat ones, captured before the GPU thread starts (none)."""
 
     def _init_planner(self):
         self._local.format = self.engine.format.for_thread()
@@ -384,7 +390,7 @@ class Batcher:
 
 
 class RadixBatcher(Batcher):
-    """Tree-aware Batcher subclass used only when --experimental-prefix-tree is enabled.
+    """Tree-aware Batcher subclass used only when --prefix-tree is enabled.
 
     Precomputes 128-bit prefix block hashes and contiguous int32 token arrays on CPU planner threads (both `plan()`
     and `follow_up()`) so the GPU thread performs ~6 us verified Patricia lookups. Uses incremental O(N * blocks)
@@ -394,9 +400,6 @@ class RadixBatcher(Batcher):
 
     @staticmethod
     def _attach_radix_meta(plan):
-        import numpy as np
-
-        from .tree_plan import precompute_prefix_hashes
 
         prefix = getattr(plan, "prefix", None)
         if prefix:
@@ -422,6 +425,13 @@ class RadixBatcher(Batcher):
 
         return self._planners.submit(run)
 
+    def _capture_more(self, graphs) -> None:
+        """The prefix-tree graphs up to a round's size: the engine captures them up to its capture limit, and a round
+        that shares a trunk can reach `max_round_tokens` (as the flat graphs above), so the first burst that needs a
+        larger one does not wait for its capture."""
+        if self.ordered and graphs is not None and hasattr(graphs, "capture_tree") and self._can_dedup_round():
+            graphs.capture_tree(max_tokens=self.max_round_tokens)
+
     def _can_dedup_round(self) -> bool:
         eng = getattr(self, "engine", None)
         if eng is None:
@@ -437,20 +447,27 @@ class RadixBatcher(Batcher):
         raw = getattr(item.plan, "tokens", 0)
         return max(0, raw - item.cost)
 
-    def _take_ordered(self, wait: bool) -> list[_Item]:
-        from .tree_plan import PackedTokenTracker
+    def _adds(self, tracker, item: _Item, dedup: bool, keep: bool = True) -> int:
+        """Tokens `item` adds to a round: all of them, as Batcher counts them, less what an earlier request of the
+        round already computes beyond the cache (the tree runs that once). A round that shares nothing beyond the
+        cache runs the session paths, so it is cut where Batcher cuts it and the next round's setup overlaps this
+        one's GPU work; `keep` records the item in `tracker`."""
+        if not dedup:
+            return item.plan.tokens
+        st = self._cached_start(item)
+        add = tracker.added_tokens(item.plan, cached_start=st)
+        if keep:
+            tracker.add(item.plan, cached_start=st)
+        return st + add
 
+    def _take_ordered(self, wait: bool) -> list[_Item]:
         if not self._waiting:
             self._pull(None if wait else 0)
         dedup = self._can_dedup_round()
 
         def waiting_tokens() -> int:
-            if not dedup:
-                return sum(it.plan.tokens for it in self._waiting)
             tr = PackedTokenTracker()
-            for it in self._waiting:
-                tr.add(it.plan, cached_start=self._cached_start(it))
-            return tr.total
+            return sum(self._adds(tr, it, dedup) for it in self._waiting)
 
         start = time.perf_counter()
         while waiting_tokens() < self.max_round_tokens:
@@ -465,23 +482,43 @@ class RadixBatcher(Batcher):
         self._waiting.sort(key=(lambda it: it.t_in + it.cost / rate) if rate > 0 else (lambda it: it.t_in))
 
         tracker = PackedTokenTracker()
-        chosen: list[_Item] = []
-        raw_total = 0
-        cost = 0
+        n = tokens = cost = 0
         for it in self._waiting:
-            st = self._cached_start(it)
-            add = tracker.added_tokens(it.plan, cached_start=st) if dedup else it.plan.tokens
-            next_tok = (tracker.total + add) if dedup else (raw_total + add)
-            if chosen and (next_tok > self.max_round_tokens or it.cost > 2 * max(1, cost)):
+            add = self._adds(tracker, it, dedup, keep=False)
+            if n and (tokens + add > self.max_round_tokens or it.cost > 2 * max(1, cost)):
                 break
-            if dedup:
-                tracker.add(it.plan, cached_start=st)
-            else:
-                raw_total += add
-            chosen.append(it)
+            self._adds(tracker, it, dedup)
+            n += 1
+            tokens += add
             cost += it.cost
-        n = len(chosen)
+        if dedup and n > 1:
+            n = self._fit(n)
         items, self._waiting = self._waiting[:n], self._waiting[n:]
         return items
+
+    def _fit(self, n: int) -> int:
+        """The most of the first `n` waiting requests whose tree the engine runs within `max_round_tokens`: the
+        tracker counts every shared block once, the engine's plan shares two levels of starts (a start shared at a
+        third level runs once per request), so the round is cut where the engine's own plan fits (a round that fits
+        whatever the tree shares builds none)."""
+        size = getattr(getattr(self, "engine", None), "tree_tokens", None)
+        if size is None:
+            return n
+
+        def fits(k: int) -> bool:
+            head = self._waiting[:k]
+            try:
+                return size([it.plan for it in head], [self._cached_start(it) for it in head],
+                            cap=self.max_round_tokens) <= self.max_round_tokens
+            except ValueError:   # a plan the planner refuses: the engine runs it another way, the tracker's cut holds
+                return True
+
+        if fits(n):
+            return n
+        lo, hi = 1, n   # one request runs alone whatever its size
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if fits(mid) else (lo, mid)
+        return lo
 
 # SPDX-License-Identifier: Apache-2.0

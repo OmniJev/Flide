@@ -21,15 +21,15 @@ def validate_prefix_tree_options(
     mark_dtype: str,
     invariant: bool,
 ) -> str:
-    """Validate --experimental-prefix-tree and --session-mark-dtype against --batch-invariant.
+    """Validate --prefix-tree and --session-mark-dtype against --batch-invariant.
 
     Bit-exact fp32 checkpoints are the default; bf16 halves GDN mark HBM at the cost of small rounding
-    drift and is therefore refused when --batch-invariant is enabled or when --experimental-prefix-tree is off.
+    drift and is therefore refused when --batch-invariant is enabled or when --prefix-tree is off.
     """
     if mark_dtype not in VALID_MARK_DTYPES:
         raise ValueError(f"--session-mark-dtype must be one of {VALID_MARK_DTYPES}, got {mark_dtype!r}")
     if mark_dtype == "bf16" and not experimental:
-        raise ValueError("--session-mark-dtype bf16 requires --experimental-prefix-tree")
+        raise ValueError("--session-mark-dtype bf16 requires --prefix-tree")
     if invariant and mark_dtype == "bf16":
         raise ValueError(
             "--session-mark-dtype bf16 cannot be combined with --batch-invariant: bf16 state compression "

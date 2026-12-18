@@ -188,12 +188,23 @@ class OneJev(Format):
         self._processor = None
         self._marker_checks = 0     # plans whose first branch was also rendered whole (MARKER_CHECKS of them)
         self._marker_ok = True
+        self._pictures = mmedia.Pictures()   # shared by the planner threads' twins (`for_thread` copies)
+        self._digests = None
 
     def for_thread(self):
         twin = super().for_thread()
         twin._processor = None
         twin._raw_ip = None
+        twin._digests = None
         return twin
+
+    def flush_caches(self) -> None:
+        """Forget the pictures kept between requests (/flush_cache)."""
+        self._pictures.clear()
+
+    def _media_keys(self) -> bool:
+        """Pictures are keyed by their bytes for the prefix tree (`--prefix-tree`)."""
+        return settings.experimental_prefix_tree or getattr(self, "_prefix_tree_media_keys", False)
 
     @property
     def processor(self):
@@ -410,6 +421,10 @@ class OneJev(Format):
     def _qwen_images(self, items: list[dict], raw) -> tuple:
         """(uint8 [3, h, w] per image as the processor would resize it, or None when it does not give uint8; the sizes
         it resizes them to; grids [n, 3]; the decoded images)."""
+        if self._media_keys() and getattr(self, "_rgb_fast", None) is True and all("data" in m for m in items):
+            got = self._kept_images(items, raw)
+            if got is not None:
+                return got
         images, _, _ = mmedia.load(items, self.media_root, self.allow_local_paths, self.allow_media_urls)
         imgs, grids, sizes = [], [], []
         for im in images:
@@ -432,6 +447,28 @@ class OneJev(Format):
             sizes.append(fast[1])
             grids.append(fast[2])
         return imgs, sizes, torch.cat(grids), images
+
+    def _kept_images(self, items: list[dict], raw) -> tuple | None:
+        """`_qwen_images` for pictures sent as data while the prefix tree keys them by their bytes: each one's bytes
+        decoded from base64 once, for its digest and its pixels, and the pixels read once per digest (`_pictures`); the
+        digests kept for `_attach_media_keys`. The decoded images are not kept (the processor's path, which needs them,
+        is not taken once `_rgb_fast` holds). None for a picture `_rgb_image` does not read."""
+        imgs, sizes, grids, digests = [], [], [], []
+        for m in items:
+            data = mmedia.media_bytes(str(m["data"]))
+            key = mmedia.digest(data)
+            got = self._pictures.get(key)
+            if got is None:
+                got = self._rgb_image(mmedia.decode(data), raw)
+                if got is None:
+                    return None
+                self._pictures.put(key, got)
+            imgs.append(got[0])
+            sizes.append(got[1])
+            grids.append(got[2])
+            digests.append(key)
+        self._digests = (items, tuple(digests))
+        return imgs, sizes, torch.cat(grids), [None] * len(items)
 
     @staticmethod
     def _rgb_image(im, raw):
@@ -505,7 +542,7 @@ class OneJev(Format):
                 raise ValueError(f"the state spells the media token {spelled[0]} in its text")
             prefix_ids, suffixes, first_prompt, vision = self._prefix_and_suffix_media(request.state, rendered, items,
                                                                                        start_vision)
-            if settings.experimental_prefix_tree or getattr(self, "_prefix_tree_media_keys", False):
+            if self._media_keys():
                 media_keys = self._attach_media_keys(prefix_ids, vision, items)
         else:
             prefix_ids, suffixes, first_prompt = self._prefix_and_suffix_ids(request.state, rendered)
@@ -536,16 +573,21 @@ class OneJev(Format):
         spans = [(int(a), int(e), int(arr[a])) for a, e in zip(starts.tolist(), ends.tolist()) if int(arr[a]) in (1, 2)]
         if len(spans) != len(items):
             return None
-        try:
-            # Decline caching remote http(s) URLs (allow_urls=False) so mutable URLs never reuse stale KV/ViT entries.
-            digests = [
-                mmedia.media_digest_bytes(
-                    m, root=self.media_root, allow_paths=self.allow_local_paths, allow_urls=False
-                )[0]
-                for m in items
-            ]
-        except Exception:
-            return None
+        kept, self._digests = self._digests, None
+        if kept is not None and kept[0] is items:   # `_kept_images` hashed these pictures' bytes already
+            digests = list(kept[1])
+        else:
+            try:
+                # Decline caching remote http(s) URLs (allow_urls=False) so mutable URLs never reuse stale KV/ViT
+                # entries.
+                digests = [
+                    mmedia.media_digest_bytes(
+                        m, root=self.media_root, allow_paths=self.allow_local_paths, allow_urls=False
+                    )[0]
+                    for m in items
+                ]
+            except Exception:
+                return None
         vision["media_digests"] = tuple(digests)
         vision["media_spans"] = tuple(spans)
         return mmedia.compute_media_block_keys(

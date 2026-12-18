@@ -48,7 +48,7 @@ def test_existing_2span_kernels_are_untouched():
 
 
 def test_legacy_session_cache_behavior_unchanged():
-    # Smoke-check legacy SessionCache semantics stay intact when --experimental-prefix-tree is off.
+    # Smoke-check legacy SessionCache semantics stay intact when --prefix-tree is off.
     c = SessionCache(budget_bytes=10 ** 9, min_tokens=256, stride=256, margin=32)
     toks = list(range(10, 10 + 1024))
     e = Entry(toks[:768], {768: {"S": [1.0]}}, {})
@@ -56,6 +56,5 @@ def test_legacy_session_cache_behavior_unchanged():
     hit, pos = c.match(toks)
     assert hit is e and pos == 768
     assert c.stats()["hits"] == 1
-
 
 # SPDX-License-Identifier: Apache-2.0

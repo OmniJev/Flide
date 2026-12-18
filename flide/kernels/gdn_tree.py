@@ -1,4 +1,4 @@
-"""Isolated multi-level tree Gated DeltaNet forward with periodic mid-loop snapshots for --experimental-prefix-tree.
+"""Isolated multi-level tree Gated DeltaNet forward with periodic mid-loop snapshots for --prefix-tree.
 
 Placed in a dedicated module (leaving kernels/gdn.py and kernels/gdn_sm90.py 100% untouched!) so Triton kernel
 line-number keys in Flide's precompiled bundles never shift and default execution paths remain bit-identical.
@@ -408,6 +408,5 @@ def gdn_tree_level_static(
         if w_idx >= 0:
             h_buf[w_idx].copy_(state.to(h_buf.dtype))
     return o
-
 
 # SPDX-License-Identifier: Apache-2.0

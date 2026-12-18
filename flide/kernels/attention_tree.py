@@ -1,7 +1,4 @@
-"""Isolated TensorCore-tiled 3/4-span paged attention kernel for --experimental-prefix-tree.
-
-Leaves Flide's existing 2-span kernels (attention.py, attention_gl.py, attention_gl120.py) 100% untouched so default
-execution paths stay bit-identical and within the +/-2% speed gate.
+"""Paged and live multi-span attention for --prefix-tree.
 
 Each query token t reads up to 3 (or 4 in mixed cached+uncached rounds) causal key/value spans specified by
 `key_ranges` of shape [2*S, T] int32:
@@ -10,9 +7,12 @@ Each query token t reads up to 3 (or 4 in mixed cached+uncached rounds) causal k
   - Span 1: [lo1, hi1) -- live shared document / trunk span in `K_live/V_live`.
   - Span 2: [lo2, hi2) -- live document / branch span in `K_live/V_live`.
   - Span 3 (optional): [lo3, hi3) -- live branch span when a mixed batch combines cached Span 0 + L0 + L1 + leaf.
+  - Span 4 (optional): [lo4, hi4) -- the leaf under a request's tail split at its save point in such a batch.
 
-Uses block-tiled TensorCore `tl.dot` with FP32 online softmax (matching attention.py's FMA contraction) and puts
-query tiles on program_id(0) (gridDim.x limit 2^31 - 1) so 65,536-token rounds never hit CUDA's 65,535 gridDim.y limit.
+A live span runs main's attention loops (attention.py) on the tile's key range: the key blocks every query of the tile
+sees whole without a mask, the rest masked by each query's own range (main's exact-range path). The tiles are main's
+(`_config`: 128 queries by 64 keys, 8 warps for 256-dim heads on H100 and H200). Query tiles sit on program_id(0)
+(gridDim.x limit 2^31 - 1), so 65,536-token rounds never hit CUDA's 65,535 gridDim.y limit, the last tile first.
 """
 from __future__ import annotations
 
@@ -25,6 +25,9 @@ from ..states import PAGE
 try:
     import triton
     import triton.language as tl
+
+    from . import gpu
+    from .attention import _attend_full, _attend_source, _config
 except ImportError:  # pragma: no cover - CPU environments without Triton still run attention_tree_ref
     triton = None
     tl = None
@@ -34,43 +37,29 @@ if triton is not None:
     _INF_IDX = tl.constexpr(2147483647)
 
     @triton.jit
-    def _attend_span_live_tiled(
-        acc, m_i, l_i, q, qlo, qhi, mq, K, V, hk, scale_log2,
-        sk_t, sk_h, sv_t, sv_h,
+    def _attend_span_live(
+        acc, m_i, l_i, q, qlo, qhi, mq, K, V, hk, scale_log2, sk_t, sk_h, sv_t, sv_h, offs_d,
         D: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
-        """TensorCore-tiled online softmax over contiguous live span [qlo, qhi) per query in the tile."""
+        """One live span [qlo, qhi) per query: the tile's key range in three parts, the blocks before every query's
+        own start masked, then the whole blocks every query sees in full (unmasked), then the rest masked."""
         active = mq & (qhi > qlo)
-        tile_lo = tl.min(tl.where(active, qlo, _INF_IDX), axis=0)
-        tile_hi = tl.max(tl.where(active, qhi, 0), axis=0)
-        if tile_hi <= tile_lo:
-            return acc, m_i, l_i
-        offs_d = tl.arange(0, D)
-        offs_n_base = tl.arange(0, BLOCK_N)
-        n_blocks = tl.cdiv(tile_hi - tile_lo, BLOCK_N)
-        for bi in range(n_blocks):
-            start = tile_lo + bi * BLOCK_N
-            offs_n = start + offs_n_base
-            mk = offs_n < tile_hi
-            k = tl.load(
-                K + offs_n[:, None].to(tl.int64) * sk_t + hk * sk_h + offs_d[None, :],
-                mask=mk[:, None],
-                other=0.0,
-            )
-            s = tl.dot(q, tl.trans(k)) * scale_log2
-            vis = active[:, None] & (offs_n[None, :] >= qlo[:, None]) & (offs_n[None, :] < qhi[:, None]) & mk[None, :]
-            m_new = tl.maximum(m_i, tl.max(tl.where(vis, s, float("-inf")), axis=1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            p = tl.where(vis, tl.exp2(s - m_safe[:, None]), 0.0)
-            alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp2(m_i - m_safe))
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            v = tl.load(
-                V + offs_n[:, None].to(tl.int64) * sv_t + hk * sv_h + offs_d[None, :],
-                mask=mk[:, None],
-                other=0.0,
-            )
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
-            m_i = m_new
+        lo = tl.min(tl.where(active, qlo, _INF_IDX), axis=0)
+        hi = tl.max(tl.where(active, qhi, 0), axis=0)
+        every = tl.max(tl.where(mq & (qhi <= qlo), 1, 0), axis=0) == 0
+        f0 = tl.max(tl.where(mq, qlo, 0), axis=0)
+        f1 = tl.min(tl.where(mq, qhi, _INF_IDX), axis=0)
+        n_full = tl.where(every & (f1 > f0), (f1 - f0) // BLOCK_N, 0)
+        f0 = tl.where(n_full > 0, f0, hi)
+        f1 = f0 + n_full * BLOCK_N
+        acc, m_i, l_i = _attend_source(acc, m_i, l_i, q, qlo, qlo, qlo, qlo, qlo, qhi, K, V, K, K, K, K, lo, f0, hk,
+                                       sk_t, sk_h, sv_t, sv_h, scale_log2, 0, offs_d, offs_d, D, BLOCK_N,
+                                       False, False, False, True)
+        acc, m_i, l_i = _attend_full(acc, m_i, l_i, q, K, V, f0, f1, hk, sk_t, sk_h, sv_t, sv_h, scale_log2, offs_d,
+                                     offs_d, D, BLOCK_N, False)
+        acc, m_i, l_i = _attend_source(acc, m_i, l_i, q, qlo, qlo, qlo, qlo, qlo, qhi, K, V, K, K, K, K, f1, hi, hk,
+                                       sk_t, sk_h, sv_t, sv_h, scale_log2, 0, offs_d, offs_d, D, BLOCK_N,
+                                       False, False, False, True)
         return acc, m_i, l_i
 
     @triton.jit
@@ -79,17 +68,13 @@ if triton is not None:
         hk, scale_log2, sk_t, sk_h, sv_t, sv_h,
         PAGE_SIZE: tl.constexpr, D: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
-        """TensorCore-tiled online softmax over paged Span 0 with strict page-table & pool bounds clamping."""
+        """Online softmax over paged Span 0 with strict page-table & pool bounds clamping (main's masked arithmetic)."""
         active = mq & (qhi > qlo)
         tile_lo = tl.min(tl.where(active, qlo, _INF_IDX), axis=0)
         tile_hi = tl.max(tl.where(active, qhi, 0), axis=0)
-        if tile_hi <= tile_lo:
-            return acc, m_i, l_i
         offs_d = tl.arange(0, D)
         offs_n_base = tl.arange(0, BLOCK_N)
-        n_blocks = tl.cdiv(tile_hi - tile_lo, BLOCK_N)
-        for bi in range(n_blocks):
-            start = tile_lo + bi * BLOCK_N
+        for start in range(tile_lo, tile_hi, BLOCK_N):
             offs_n = start + offs_n_base
             mk = offs_n < tile_hi
             safe_kn = tl.where(mk, tl.maximum(offs_n, 0), 0)
@@ -106,17 +91,12 @@ if triton is not None:
                 other=0.0,
             )
             s = tl.dot(q, tl.trans(k)) * scale_log2
-            vis = (
-                active[:, None]
-                & (offs_n[None, :] >= qlo[:, None])
-                & (offs_n[None, :] < qhi[:, None])
-                & phys_ok[None, :]
-            )
-            m_new = tl.maximum(m_i, tl.max(tl.where(vis, s, float("-inf")), axis=1))
+            vis = (offs_n[None, :] >= qlo[:, None]) & (offs_n[None, :] < qhi[:, None]) & phys_ok[None, :]
+            m_new = tl.maximum(m_i, tl.max(tl.where(vis, s, float("-inf")), 1))
             m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
             p = tl.where(vis, tl.exp2(s - m_safe[:, None]), 0.0)
-            alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp2(m_i - m_safe))
-            l_i = l_i * alpha + tl.sum(p, axis=1)
+            alpha = tl.exp2(m_i - m_safe)
+            l_i = l_i * alpha + tl.sum(p, 1)
             v = tl.load(
                 V_pool + phys_row[:, None] * sv_t + hk * sv_h + offs_d[None, :],
                 mask=phys_ok[:, None],
@@ -126,17 +106,18 @@ if triton is not None:
             m_i = m_new
         return acc, m_i, l_i
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["T", "PT_LEN", "MAX_POOL_PAGES"])
     def _attention_tree_tiled(
         Q, K_live, V_live, K_pool, V_pool, PAGE_TABLE, RANGES, O,
         scale_log2, T, PT_LEN, MAX_POOL_PAGES,
         sq_t, sq_h, skl_t, skl_h, svl_t, svl_h, skp_t, skp_h, svp_t, svp_h, so_t, so_h,
         G: tl.constexpr, D: tl.constexpr, PAGE_SIZE: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-        SPAN0_PAGED: tl.constexpr, HAS_SPAN3: tl.constexpr,
+        SPAN0_PAGED: tl.constexpr, HAS_SPAN3: tl.constexpr, HAS_SPAN4: tl.constexpr,
     ):
-        """Block-tiled 3/4-span attention kernel: program (pid_m, h) keeps T on gridDim.x."""
-        pid_m = tl.program_id(0)
+        """Block-tiled 3/4/5-span attention kernel: program (pid_m, h) keeps T on gridDim.x; the last tiles (the leaves,
+        which see the most keys) run first."""
+        pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
         h = tl.program_id(1)
         hk = h // G
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -168,27 +149,22 @@ if triton is not None:
                 PAGE_SIZE=PAGE_SIZE, D=D, BLOCK_N=BLOCK_N,
             )
         else:
-            acc, m_i, l_i = _attend_span_live_tiled(
-                acc, m_i, l_i, q, lo0, hi0, mq, K_live, V_live, hk, scale_log2,
-                skl_t, skl_h, svl_t, svl_h, D=D, BLOCK_N=BLOCK_N,
-            )
-
-        acc, m_i, l_i = _attend_span_live_tiled(
-            acc, m_i, l_i, q, lo1, hi1, mq, K_live, V_live, hk, scale_log2,
-            skl_t, skl_h, svl_t, svl_h, D=D, BLOCK_N=BLOCK_N,
-        )
-        acc, m_i, l_i = _attend_span_live_tiled(
-            acc, m_i, l_i, q, lo2, hi2, mq, K_live, V_live, hk, scale_log2,
-            skl_t, skl_h, svl_t, svl_h, D=D, BLOCK_N=BLOCK_N,
-        )
-
+            acc, m_i, l_i = _attend_span_live(acc, m_i, l_i, q, lo0, hi0, mq, K_live, V_live, hk, scale_log2,
+                                              skl_t, skl_h, svl_t, svl_h, offs_d, D=D, BLOCK_N=BLOCK_N)
+        acc, m_i, l_i = _attend_span_live(acc, m_i, l_i, q, lo1, hi1, mq, K_live, V_live, hk, scale_log2,
+                                          skl_t, skl_h, svl_t, svl_h, offs_d, D=D, BLOCK_N=BLOCK_N)
+        acc, m_i, l_i = _attend_span_live(acc, m_i, l_i, q, lo2, hi2, mq, K_live, V_live, hk, scale_log2,
+                                          skl_t, skl_h, svl_t, svl_h, offs_d, D=D, BLOCK_N=BLOCK_N)
         if HAS_SPAN3:
             lo3 = tl.load(RANGES + 6 * T + offs_m, mask=mq, other=0)
             hi3 = tl.load(RANGES + 7 * T + offs_m, mask=mq, other=0)
-            acc, m_i, l_i = _attend_span_live_tiled(
-                acc, m_i, l_i, q, lo3, hi3, mq, K_live, V_live, hk, scale_log2,
-                skl_t, skl_h, svl_t, svl_h, D=D, BLOCK_N=BLOCK_N,
-            )
+            acc, m_i, l_i = _attend_span_live(acc, m_i, l_i, q, lo3, hi3, mq, K_live, V_live, hk, scale_log2,
+                                              skl_t, skl_h, svl_t, svl_h, offs_d, D=D, BLOCK_N=BLOCK_N)
+        if HAS_SPAN4:
+            lo4 = tl.load(RANGES + 8 * T + offs_m, mask=mq, other=0)
+            hi4 = tl.load(RANGES + 9 * T + offs_m, mask=mq, other=0)
+            acc, m_i, l_i = _attend_span_live(acc, m_i, l_i, q, lo4, hi4, mq, K_live, V_live, hk, scale_log2,
+                                              skl_t, skl_h, svl_t, svl_h, offs_d, D=D, BLOCK_N=BLOCK_N)
 
         out = acc / tl.where(l_i > 0.0, l_i, 1.0)[:, None]
         tl.store(
@@ -281,7 +257,7 @@ def attention_tree(
     page_table: torch.Tensor | None = None,
     page_size: int = PAGE,
 ) -> torch.Tensor:
-    """3/4-span paged/live attention dispatcher: TensorCore-tiled Triton on CUDA, exact reference elsewhere."""
+    """3/4/5-span paged/live attention dispatcher: TensorCore-tiled Triton on CUDA, exact reference elsewhere."""
     T, H_q, D = q.shape
     H_kv = k_live.shape[1]
     if H_q % H_kv != 0:
@@ -294,7 +270,7 @@ def attention_tree(
         triton is not None
         and q.is_cuda
         and T > 0
-        and key_ranges.shape[0] in (6, 8)
+        and key_ranges.shape[0] in (6, 8, 10)
         and (D & (D - 1)) == 0
         and D in (64, 128, 256)
     ):
@@ -311,14 +287,14 @@ def attention_tree(
         pt_len = int(pt.numel()) if span0_paged else 0
         max_pool_pages = int(kp_c.shape[0] // page_size) if span0_paged else 0
         ranges_c = key_ranges.contiguous().to(dtype=torch.int32, device=q_c.device)
+        if ranges_c.shape[0] < 10:   # a 3- or 4-span plan runs as 5 spans, the others empty (no keys: the same bits), so
+            # the kernel has the one form the graphs run, and a round no graph takes compiles nothing new
+            ranges_c = torch.cat([ranges_c, ranges_c.new_zeros((10 - ranges_c.shape[0], T))])
         o = torch.empty(q_c.shape, dtype=q_c.dtype, device=q_c.device)
         scale_log2 = float(scale) * (1.0 / math.log(2.0))
-        if D == 256 or q_c.element_size() >= 4:
-            block_m, block_n, warps, stages = 32, 32, 4, 2
-        else:
-            block_m, block_n, warps, stages = 64, 64, 4, 2
-        has_span3 = key_ranges.shape[0] == 8
-        grid = (triton.cdiv(T, block_m), H_q)
+        cfg = _config(q_c.device, q_c.dtype, D)   # main's tiles for this card, dtype and head size
+        has_span3 = ranges_c.shape[0] >= 8
+        grid = (triton.cdiv(T, cfg["BLOCK_M"]), H_q)
         _attention_tree_tiled[grid](
             q_c, kl_c, vl_c, kp_c, vp_c, pt, ranges_c, o,
             scale_log2, T, pt_len, max_pool_pages,
@@ -329,10 +305,10 @@ def attention_tree(
             vp_c.stride(0), vp_c.stride(1),
             o.stride(0), o.stride(1),
             G=H_q // H_kv, D=D, PAGE_SIZE=page_size,
-            BLOCK_M=block_m, BLOCK_N=block_n,
-            SPAN0_PAGED=span0_paged, HAS_SPAN3=has_span3,
-            num_warps=warps,
-            num_stages=stages,
+            BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"],
+            SPAN0_PAGED=span0_paged, HAS_SPAN3=has_span3, HAS_SPAN4=ranges_c.shape[0] == 10,
+            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"], **gpu.SAME_BITS,
+            **({"waves_per_eu": cfg["waves_per_eu"]} if "waves_per_eu" in cfg else {}),
         )
         return o
 
@@ -340,6 +316,5 @@ def attention_tree(
         q, k_live, v_live, key_ranges, scale=scale,
         k_pool=k_pool, v_pool=v_pool, page_table=page_table, page_size=page_size,
     )
-
 
 # SPDX-License-Identifier: Apache-2.0

@@ -22,16 +22,16 @@ def test_experimental_flags_default_off_and_fp32():
     assert args.experimental_prefix_tree is False
     assert args.session_mark_dtype == "fp32"
 
-    args_on = _parse("--experimental-prefix-tree")
+    args_on = _parse("--prefix-tree")
     assert args_on.experimental_prefix_tree is True
     assert args_on.session_mark_dtype == "fp32"
 
-    args_bf16 = _parse("--experimental-prefix-tree", "--session-mark-dtype", "bf16")
+    args_bf16 = _parse("--prefix-tree", "--session-mark-dtype", "bf16")
     assert args_bf16.experimental_prefix_tree is True
     assert args_bf16.session_mark_dtype == "bf16"
 
     with pytest.raises(SystemExit) as exc:
-        _parse("--experimental-prefix-tree", "--session-mark-dtype", "fp8")
+        _parse("--prefix-tree", "--session-mark-dtype", "fp8")
     assert exc.value.code == 2
 
 
@@ -40,7 +40,7 @@ def test_batch_invariant_refuses_bf16_marks_and_allows_fp32():
     assert settings.validate_prefix_tree_options(True, "bf16", False) == "bf16"
     with pytest.raises(ValueError, match="--session-mark-dtype bf16"):
         settings.validate_prefix_tree_options(True, "bf16", True)
-    with pytest.raises(ValueError, match="requires --experimental-prefix-tree"):
+    with pytest.raises(ValueError, match="requires --prefix-tree"):
         settings.validate_prefix_tree_options(False, "bf16", False)
 
 
@@ -108,10 +108,9 @@ def test_serve_dispatches_radix_batcher_only_when_flag_on(monkeypatch):
     assert m_eng.call_args.kwargs["experimental_prefix_tree"] is False
 
     # Flag ON uses RadixBatcher and auto-enables session_cache_gb='auto'.
-    serve.run(_parse("--experimental-prefix-tree"))
+    serve.run(_parse("--prefix-tree"))
     assert m_radix.call_count == 1
     assert m_eng.call_args.kwargs["experimental_prefix_tree"] is True
     assert m_eng.call_args.kwargs["session_cache_gb"] == "auto"
-
 
 # SPDX-License-Identifier: Apache-2.0

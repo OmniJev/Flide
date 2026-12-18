@@ -1,4 +1,4 @@
-"""Single-pass N-level Prefix-Tree planning (`TreePlan`) for --experimental-prefix-tree.
+"""Single-pass N-level Prefix-Tree planning (`TreePlan`) for --prefix-tree.
 
 Groups a batch of concurrent requests that share partial prefixes (e.g., 4k shared rubric -> 1k unique document ->
 5 questions) into a depth-bounded, breadth-first packed token stream so:
@@ -76,7 +76,7 @@ class TreeRequest:
     block_hashes: Sequence[bytes] | None = None      # optional precomputed hashes from planner thread
     positions: np.ndarray | None = None              # optional [3, P] M-RoPE positions for prefix
     offset: int | None = None                        # optional M-RoPE suffix offset (suffix starts at P + offset)
-    save_mark: int = 0                               # optional page-aligned split point for single-request save
+    save_mark: int = 0                               # optional page-aligned save point inside the request's own tail
 
 
 @dataclass
@@ -225,6 +225,45 @@ def _common_aligned_blocks(
     return k
 
 
+SPLIT_MAX_DEPTH = 2   # a split tail's second half sits at prefix depth 2 at most: 3 prefix levels and, with a paged
+# span 0, 5 spans for a leaf (what the tree graphs carry)
+
+
+def _tail_node(
+    idx: int,
+    arrs: list[np.ndarray],
+    starts: list[int],
+    cached_pages_list: list[tuple[int, ...]],
+    cached_page_bases: list[int],
+    cur_pos: int,
+    depth: int,
+    parent: "_BuildNode | None",
+    save_marks: Sequence[int] | None,
+    page_size: int,
+) -> _BuildNode:
+    """Request `idx`'s own tail from `cur_pos`: one node, or two split at its save point (page-aligned, inside the tail,
+    the second half at most SPLIT_MAX_DEPTH deep), so the state there is a node's end and the round can save it as
+    the session cache saves a request's own mark."""
+    m = int(save_marks[idx]) if save_marks is not None else 0
+    split = cur_pos < m < len(arrs[idx]) and m % page_size == 0 and depth + 1 <= SPLIT_MAX_DEPTH
+    node = _BuildNode(
+        depth=depth,
+        parent=parent,
+        tokens=arrs[idx][cur_pos:m] if split else arrs[idx][cur_pos:],
+        pos_start=cur_pos,
+        cached_start=starts[idx] if parent is None else 0,
+        cached_pages=cached_pages_list[idx] if parent is None else (),
+        cached_page_base=cached_page_bases[idx] if parent is None else 0,
+    )
+    if split:
+        rest = _BuildNode(depth=depth + 1, parent=node, tokens=arrs[idx][m:], pos_start=m)
+        rest.req_indices.append(idx)
+        node.children.append(rest)
+    else:
+        node.req_indices.append(idx)
+    return node
+
+
 def _build_prefix_subtree(
     req_indices: list[int],
     arrs: list[np.ndarray],
@@ -238,27 +277,19 @@ def _build_prefix_subtree(
     page_size: int,
     parent: _BuildNode | None,
     media_keys_list: Sequence[Any] | None = None,
+    save_marks: Sequence[int] | None = None,
 ) -> list[_BuildNode]:
-    """Recursively group `req_indices` into shared `page_size`-aligned prefix segments up to `max_prefix_depth`."""
+    """Recursively group `req_indices` into shared `page_size`-aligned prefix segments up to `max_prefix_depth`; each
+    request's own tail split at its save point (`_tail_node`)."""
     if not req_indices:
         return []
 
     if len(req_indices) == 1 or depth >= max_prefix_depth:
-        out: list[_BuildNode] = []
-        for idx in req_indices:
-            tail = arrs[idx][cur_pos:]
-            node = _BuildNode(
-                depth=depth,
-                parent=parent,
-                tokens=tail,
-                pos_start=cur_pos,
-                cached_start=starts[idx] if parent is None else 0,
-                cached_pages=cached_pages_list[idx] if parent is None else (),
-                cached_page_base=cached_page_bases[idx] if parent is None else 0,
-            )
-            node.req_indices.append(idx)
-            out.append(node)
-        return out
+        return [
+            _tail_node(idx, arrs, starts, cached_pages_list, cached_page_bases, cur_pos, depth, parent, save_marks,
+                       page_size)
+            for idx in req_indices
+        ]
 
     b_cur = cur_pos // page_size
     groups: dict[bytes, list[int]] = {}
@@ -327,22 +358,14 @@ def _build_prefix_subtree(
                     page_size,
                     parent=trunk,
                     media_keys_list=media_keys_list,
+                    save_marks=save_marks,
                 )
             )
         nodes.append(trunk)
 
     for idx in singles:
-        node = _BuildNode(
-            depth=depth,
-            parent=parent,
-            tokens=arrs[idx][cur_pos:],
-            pos_start=cur_pos,
-            cached_start=starts[idx] if parent is None else 0,
-            cached_pages=cached_pages_list[idx] if parent is None else (),
-            cached_page_base=cached_page_bases[idx] if parent is None else 0,
-        )
-        node.req_indices.append(idx)
-        nodes.append(node)
+        nodes.append(_tail_node(idx, arrs, starts, cached_pages_list, cached_page_bases, cur_pos, depth, parent,
+                                save_marks, page_size))
 
     return nodes
 
@@ -670,6 +693,7 @@ def build_tree_plan(
                 page_size=page_size,
                 parent=None,
                 media_keys_list=media_keys_list,
+                save_marks=[int(r.save_mark) for r in requests],
             )
         )
 
@@ -682,6 +706,9 @@ def build_tree_plan(
 
     max_p_depth = max(prefix_by_depth) if prefix_by_depth else 0
     leaf_depth = max_p_depth + 1
+    # a split tail adds a level: the leaves under it read one span more
+    eff_max_depth = max(eff_max_depth, (1 if any_cached else 0) + leaf_depth + 1)
+    span_rows = 2 * eff_max_depth
 
     nodes: list[TreeNode] = []
     levels: list[TreeLevel] = []
@@ -960,6 +987,5 @@ def estimate_packed_tokens(
         st = int(cached_starts[idx]) if cached_starts is not None else 0
         tracker.add(plan, cached_start=st)
     return tracker.total
-
 
 # SPDX-License-Identifier: Apache-2.0
