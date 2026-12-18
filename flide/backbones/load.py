@@ -66,6 +66,25 @@ def tensor_files(model_dir: str) -> dict[str, Path]:
     return {k: d / f for k, f in json.loads(index.read_text())["weight_map"].items()}
 
 
+def holds_vision(model_dir: str, loader: str = "direct") -> bool | None:
+    """Whether the checkpoint's safetensors hold a vision tower (a tensor named with "visual" or "vision"), read from
+    their index or headers; None without safetensors (a configuration alone, as the kernel export reads) or with the
+    "none" loader, which reads no weights (the export's directory may hold a head's own file, a readout.safetensors).
+    Some text-only checkpoints keep their base model's vision_config but none of its tower's weights."""
+    if loader == "none":
+        return None
+    names = list(tensor_files(model_dir))
+    if not names:
+        try:
+            files = checkpoint_files(model_dir)
+        except FileNotFoundError:
+            return None
+        for path in files:
+            with safe_open(str(path), framework="pt", device="cpu") as f:
+                names += list(f.keys())
+    return any("visual" in k or "vision" in k for k in names)
+
+
 def _set_dtype(config, dtype) -> None:
     """transformers builds sub-models from their own config's dtype; make every level say the run dtype."""
     seen = set()

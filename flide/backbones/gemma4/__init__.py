@@ -32,7 +32,7 @@ from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
 from ..base import Backbone, stamp_eps
-from ..load import read_whole
+from ..load import holds_vision, read_whole
 from .meta import _Meta, vision_runs, window_ranges
 from .fused import DENSE_KEYS, FusedDecoder
 from .. import quant
@@ -128,7 +128,7 @@ class Gemma4(Backbone):
         _register()
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
         if vision is None:
-            vision = getattr(config, "vision_config", None) is not None
+            vision = getattr(config, "vision_config", None) is not None and holds_vision(model_dir, loader) is not False
         if config.model_type == "gemma4_text":
             arch, cfg, key_map = transformers.Gemma4ForCausalLM, config, []
         elif vision:
@@ -197,14 +197,18 @@ class Gemma4(Backbone):
                 torch.cuda.empty_cache()
         if model is None:
             store = None   # transformers loads 16 bits; quantize_fp8 converts them after   # transformers maps checkpoint names only for the class the checkpoint was saved from
-            if config.model_type == "gemma4_text":
+            # the decoder alone, under the direct read's names, where the checkpoint holds no tower; one with its tower
+            # is read whole, under the class it was saved from (a layout without the model. prefix too)
+            text_only = config.model_type != "gemma4_text" and not vision and holds_vision(model_dir) is False
+            if config.model_type == "gemma4_text" or text_only:
                 arch = transformers.Gemma4ForCausalLM
             elif config.model_type == "gemma4_unified":
                 arch = transformers.Gemma4UnifiedForConditionalGeneration
             else:
                 arch = transformers.Gemma4ForConditionalGeneration
-            model = read_whole(arch, model_dir, why, config=config, dtype=getattr(torch, dtype),
-                               device_map={"": str(device)}, low_cpu_mem_usage=True, attn_implementation=IMPL)
+            model = read_whole(arch, model_dir, why, config=cfg if text_only else config, dtype=getattr(torch, dtype),
+                               device_map={"": str(device)}, low_cpu_mem_usage=True, attn_implementation=IMPL,
+                               **({"key_mapping": dict(key_map)} if text_only else {}))
         if vision:   # flide's attention takes the packed decoder only; the towers keep transformers' own
             for sub in ("vision_config", "audio_config"):
                 c = getattr(model.config, sub, None)
