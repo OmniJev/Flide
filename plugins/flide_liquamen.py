@@ -1,6 +1,8 @@
-"""Liquamen family (plantwaterer/liquamen, a full fine-tune of Gemma 4 31B): the release's board engine
-(lenavg_bayes_balanced_k5_engine and the engines under it) with its Latent01 head (vbll_head.safetensors, schema
-jev-l01post-head-v1), which the checkpoint ships.
+"""Liquamen family (plantwaterer/liquamen, a full fine-tune of Gemma 4 31B, and the checkpoints that share its head:
+oenogarum, allec, muria): the release's board engine with its Latent01 head (vbll_head.safetensors, schema
+jev-l01post-head-v1), which the checkpoint ships. The board engine is the most derived one the checkpoint ships:
+lenavg_bayes_balanced_k5_engine (liquamen), then lenavg_bayes_l6k_engine, then lenavg_bayes_engine (oenogarum, allec);
+with none of them the single pass of dikit_engine (muria).
 
 Every question is one user turn in the chat template, thinking off: the state, "Question:" with the instructions, the
 options lettered A..Z then a..z, and a closing line, tokenized whole. A choice shows its options in a non-identity order
@@ -14,12 +16,20 @@ head runs on the CPU in float64 (garas_vbll_engine, vbll_core): the letter logit
 yes/no question shifted by the head's mean and widened by its posterior variance along the letter-orthogonal state,
 then a 16-node Gauss-Hermite integral at the head's temperature.
 
-Averaging, for a short request (the release's 939 characters, or one question of at most 6,000): a choice is read again
-in three more orders (fixed-seed permutations up to 4 options, cyclic shifts by round(j K / 4) from 5 to 52 options)
-and the four head outputs are averaged at T_HEAD; a yes/no question is read again with No first, its native letter
-probabilities averaged at T_NOUL and moved by the head's log-odds correction on the averaged logits. A choice of more
-than 52 options is split into chunks by a hash of the request and its best options asked again in a second round.
+Averaging, for a short request (the release's 939 characters; with l6k or balanced_k5 also one question of at most
+6,000): a choice is read again in three more orders (fixed-seed permutations; balanced_k5 from 5 to 52 options cyclic
+shifts by round(j K / 4)) and the four head outputs are averaged at T_HEAD; a yes/no question is read again with No
+first, its native letter probabilities averaged at T_NOUL and moved by the head's log-odds correction on the averaged
+logits. A choice of more than 52 options is split into chunks by a hash of the request and its best options asked
+again in a second round.
 Score questions, choices of one option and prompts that do not fit 32,768 tokens with the whole state are refused.
+
+The munku family (plantwaterer/munku, a Gemma 4 31B merge whose engine is eshbar-lulilla's renamed) reads the same way
+with the same head math, from its own files: head.safetensors and head.json (schema binary-laplace-head-v1), the
+attention policy under config.json's attention_policy, and the single-token labels of its package's labels.json (A..Z,
+a..z, then AA, AB, ...) in place of the 52 letters. Every choice is one prompt (the API takes up to 256 options, the
+labels run to 2,591), averaged like the others with balanced shifts from 5 options (its BalancedEngine). Its card runs
+it with the route off, so every answer is the first pass's; that is the reading here.
 """
 from __future__ import annotations
 
@@ -57,6 +67,11 @@ K52_EPS = 0.001
 KIND = {"choice": 0, "noul": 1, "score": 2}
 HEAD = "liquamen"
 READ = Read(HEAD)
+ENGINES = ("lenavg_bayes_balanced_k5_engine.py", "lenavg_bayes_l6k_engine.py", "lenavg_bayes_engine.py")
+M_SCHEMA = "binary-laplace-head-v1"
+M_HEAD_FILE, M_HEAD_META, M_PINS = "head.safetensors", "head.json", "PINS.json"
+M_LABELS_SHA16 = "30435b1faa49af2a"   # munku/labels.py LIST_SHA16: sha256 of the labels joined by newlines
+M_ARMS = ("munku",)                     # the PINS.json arms read here (the others run their route on)
 
 
 def _dumps(x: Any) -> str:
@@ -104,10 +119,10 @@ def _base_order(k: int, seed: int) -> list[int]:
             return o
 
 
-def _reletterings(k: int) -> list[list[int]]:
-    """The three further letterings of a choice: fixed-seed permutations up to 4 options (repeats kept), cyclic shifts
-    by round(j K / 4) from 5 options."""
-    if k <= 4:
+def _reletterings(k: int, balanced: bool) -> list[list[int]]:
+    """The three further letterings of a choice: fixed-seed permutations (repeats kept); `balanced`, from 5 options
+    cyclic shifts by round(j K / 4) instead."""
+    if k <= 4 or not balanced:
         return [[int(x) for x in np.random.default_rng(SEED + 1000 * j + k).permutation(k)] for j in range(1, K_AVG)]
     used = []
     for s in (int(round(j * k / K_AVG)) % k for j in range(K_AVG)):
@@ -115,6 +130,21 @@ def _reletterings(k: int) -> list[list[int]]:
             s = (s + 1) % k
         used.append(s)
     return [[(i + s) % k for i in range(k)] for s in used[1:]]
+
+
+def _board_engine(root: Path) -> tuple[bool, bool, bool]:
+    """The rules of the board engine, the most derived of ENGINES the checkpoint ships: (balanced orders, one long
+    question averaged, averaging at all); with none of them the single pass."""
+    shipped = {p.name for p in root.glob("*_engine.py")}
+    balanced = ENGINES[0] in shipped
+    one_long = balanced or ENGINES[1] in shipped
+    return balanced, one_long, one_long or ENGINES[2] in shipped
+
+
+def _averaged(averages: bool, one_long: bool, l_raw: int, l_ren: int, n: int) -> bool:
+    """Whether a request of n questions is read in more orders: L_RAW characters as sent, or with one_long a single
+    question of at most L_ONE characters with the state rendered."""
+    return averages and (l_raw <= L_RAW or (one_long and n == 1 and l_ren <= L_ONE))
 
 
 def _chunks(run_id: str, key: str, keys: list[str]) -> list[list[str]]:
@@ -178,8 +208,11 @@ def _extract(h, ell, ks, kinds, st, c):
          "row_rms": ((ell_c.pow(2) * m).sum(1) / m.sum(1).clamp_min(1.0) + 1.0).sqrt(),
          "dm_noul": torch.zeros(n, dtype=torch.float64), "var_noul": torch.zeros(n, dtype=torch.float64),
          "res": torch.zeros(n, dtype=torch.float64), "dz_c": torch.zeros_like(ell_c)}
-    if c["alpha"] != 0.0:
-        d["dz_c"] = centre((h @ st["E"].T)[:, :K]) - ell_c
+    if c["alpha"] != 0.0:   # past E's rows the letters' own logits stand in (binary_extract)
+        z = (h @ st["E"].T)[:, :K]
+        if K > z.shape[1]:
+            z = torch.cat([z, ell[:, z.shape[1]:K]], 1)
+        d["dz_c"] = centre(z) - ell_c
     if c["sig"] > 0.0:
         hp = _hperp(h, st["V_E"]) - st["mu_hp"]
         u = hp @ st["V_perp"]
@@ -230,7 +263,7 @@ def _probs(d, st, t, c, gh):
 
 
 class _Letters:
-    """The 52 letters' soft-capped logits in float32 and the final-norm state, side by side, kept on the device."""
+    """The labels' soft-capped logits in float32 and the final-norm state, side by side, kept on the device."""
 
     on_device = True
 
@@ -244,41 +277,62 @@ class _Letters:
 @register("liquamen")
 class Liquamen(Format):
     backbones = ("gemma4",)
+    attention = "blocks"
     max_choice_options = 256
     backbone_options = {"vision": False}
+    schema, head_file, head_meta, policy_key = SCHEMA, HEAD_FILE, HEAD_META, "jev_attention_policy"
+    chunk: int | None = MAX_K   # a choice of more options is split into chunks (None: never)
 
     def __init__(self, model_dir: str, tokenizer=None):
         self.model_dir = model_dir
         root = Path(model_dir)
-        meta = json.loads((root / HEAD_META).read_text())
-        if meta.get("schema") != SCHEMA:
-            raise ValueError(f"{model_dir}: {HEAD_META} has schema {meta.get('schema')!r}, this family reads {SCHEMA}")
-        policy = (json.loads((root / "config.json").read_text()).get("text_config") or {}).get("jev_attention_policy")
+        meta = json.loads((root / self.head_meta).read_text())
+        if meta.get("schema") != self.schema:
+            raise ValueError(f"{model_dir}: {self.head_meta} has schema {meta.get('schema')!r}, this family reads "
+                             f"{self.schema}")
+        policy = (json.loads((root / "config.json").read_text()).get("text_config") or {}).get(self.policy_key)
         if policy != "B":
             raise ValueError(f"{model_dir}: attention policy {policy!r}, this family reads policy B")
-        raw = (root / HEAD_FILE).read_bytes()
+        raw = (root / self.head_file).read_bytes()
         if hashlib.sha256(raw).hexdigest() != meta["tensor_sha256"]:
-            raise ValueError(f"{model_dir}: {HEAD_FILE} differs from the sha256 in {HEAD_META}")
+            raise ValueError(f"{model_dir}: {self.head_file} differs from the sha256 in {self.head_meta}")
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self._pieces = Pieces(self.tokenizer)
+        self.labels = self._labels(root)
         ids = []
-        for ch in LABELS:
+        for ch in self.labels:
             t = self._enc(ch)
             if len(t) != 1:
                 raise ValueError(f"{model_dir}: the letter {ch!r} is not one token")
             ids.append(t[0])
-        if ids != list(meta["label_ids"]):
-            raise ValueError(f"{model_dir}: the letters' token ids differ from {HEAD_META}'s label_ids")
+        self._check_label_ids(ids, list(meta["label_ids"]))
         self.label_ids = ids
-        t = load_file(str(root / HEAD_FILE))
+        t = load_file(str(root / self.head_file))
         self.head = {k: t[k].double() for k in ("E", "V_E", "V_perp", "mu", "S")}
         self.head["mu_hp"] = t["mu_hp"].double().reshape(1, -1)
         self.head["rel_s"] = {k: float(v) for k, v in meta["rel_s"].items()}
         self.head["res_mean"] = float(meta["res_mean"])
         self.c = dict(meta["constants"])
         self.temperature = float(meta.get("temperature", 1.0))
+        self.balanced, self.one_long, self.averages = self._rules(root)
         self.gh = _gauss_hermite()
         torch.set_num_threads(max(1, torch.get_num_threads()))
+
+    def _labels(self, root: Path) -> list[str]:
+        """The option labels in the order options take them."""
+        return list(LABELS)
+
+    def _check_label_ids(self, ids: list[int], head_ids: list[int]) -> None:
+        if ids != head_ids:
+            raise ValueError(f"{self.model_dir}: the letters' token ids differ from {self.head_meta}'s label_ids")
+
+    def _rules(self, root: Path) -> tuple[bool, bool, bool]:
+        """(balanced orders, one long question averaged, averaging at all)."""
+        return _board_engine(root)
+
+    def _width(self, ks) -> int:
+        """How many label columns the head reads."""
+        return MAX_K
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -309,7 +363,7 @@ class Liquamen(Format):
 
     def _build(self, st: str, n_state, unit: dict, order: list[int]) -> str | None:
         """The prompt in this order; the state cut to the tokens left when it does not fit (the caller refuses that)."""
-        opts = "\n".join(f"{LABELS[j]}) {unit['texts'][o]}" for j, o in enumerate(order))
+        opts = "\n".join(f"{self.labels[j]}) {unit['texts'][o]}" for j, o in enumerate(order))
         budget = MAX_LEN - len(self._enc(self._render("", unit["instructions"], opts))) - MARGIN
         if budget <= 0:
             return None
@@ -323,7 +377,7 @@ class Liquamen(Format):
         base = _base_order(k, _seed(st, unit["hkey"], unit["keys"])) if unit["type"] == "choice" else list(range(k))
         orders = [base]
         if averaged and not unit["k52"]:
-            rs = [[1, 0]] if unit["type"] == "noul" else _reletterings(k)
+            rs = [[1, 0]] if unit["type"] == "noul" else _reletterings(k, self.balanced)
             orders += [[base[j] for j in r] for r in rs]
         out = []
         for i, order in enumerate(orders):
@@ -350,11 +404,11 @@ class Liquamen(Format):
 
     def plan(self, request: SystemOneRequest, **_) -> Plan:
         if getattr(request, "images", None):
-            raise ValueError("images: the liquamen family reads text only")
+            raise ValueError(f"images: the {self.name} family reads text only")
         raw = {key: q.model_dump(exclude_unset=True) for key, q in request.questions.items()}
         for key, q in raw.items():
             if q.get("type") not in ("choice", "noul"):
-                raise ValueError(f"question type {q.get('type')!r}: the liquamen family answers choice and noul")
+                raise ValueError(f"question type {q.get('type')!r}: the {self.name} family answers choice and noul")
         try:
             l_raw, l_ren = _length(request.state, raw), _length(_state(request.state), raw)
         except (TypeError, AttributeError) as e:
@@ -365,7 +419,7 @@ class Liquamen(Format):
             if "|" in key:
                 raise ValueError(f"question key with '|': {key!r}")
         st = _state(request.state)
-        averaged = l_raw <= L_RAW or (len(raw) == 1 and l_ren <= L_ONE)
+        averaged = _averaged(self.averages, self.one_long, l_raw, l_ren, len(raw))
         counted = []
 
         def n_state():
@@ -383,7 +437,7 @@ class Liquamen(Format):
                 continue
             crit = {str(k): _text(v) for k, v in q["criteria"].items()}
             keys = list(crit)
-            if len(keys) <= MAX_K:
+            if self.chunk is None or len(keys) <= self.chunk:
                 units.append(self._unit(key, key, "choice", keys, [crit[k] or k for k in keys], instructions))
                 continue
             rid = rid or _request_id(request.state, raw)
@@ -402,11 +456,13 @@ class Liquamen(Format):
         """Every unit's probabilities over its options, in their order."""
         d = plan.data
         y = torch.stack([out[0][0] for out in outputs]).double().cpu()
-        ell, h = y[:, :MAX_K], y[:, MAX_K:]
+        nl = len(self.label_ids)
+        ell, h = y[:, :nl], y[:, nl:]
         ks = torch.tensor([len(o) for _, o in d["prompts"]])
+        ell = ell[:, :self._width(ks)]
         kinds = torch.tensor([KIND[d["units"][ui]["type"]] for ui, _ in d["prompts"]])
         p = _probs(_extract(h, ell, ks, kinds, self.head, self.c), self.head, self.temperature, self.c, self.gh)
-        native = torch.softmax(ell.masked_fill(torch.arange(MAX_K)[None] >= ks[:, None], float("-inf")), -1)
+        native = torch.softmax(ell.masked_fill(torch.arange(ell.shape[1])[None] >= ks[:, None], float("-inf")), -1)
         p, native = p.numpy(), native.numpy()
         rows: list[list[tuple]] = [[] for _ in d["units"]]
         for b, (ui, order) in enumerate(d["prompts"]):
@@ -504,9 +560,49 @@ class Liquamen(Format):
             else:
                 answers[key] = make_choice(list(dist), list(dist.values()))
         usage = Usage(input_tokens=d["tokens"] + plan.tokens, output_tokens=len(request.questions))
-        return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "liquamen",
+        return SystemOneResponse(model="", answers=answers, usage=usage), {"format": self.name,
                                                                           "prompts": len(d["prompts"]),
                                                                           "averaged": d["averaged"],
                                                                           "rounds": d["round"]}
+
+
+@register("munku")
+class Munku(Liquamen):
+    """plantwaterer/munku: the liquamen reading with its own head files, policy key and labels, no chunks, and its
+    BalancedEngine's rules (balanced shifts, one question of at most 6,000 characters averaged)."""
+    schema, head_file, head_meta, policy_key = M_SCHEMA, M_HEAD_FILE, M_HEAD_META, "attention_policy"
+    chunk = None
+
+    @classmethod
+    def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
+        root = Path(model_dir)
+        try:
+            schema = json.loads((root / M_HEAD_META).read_text()).get("schema")
+            arm = json.loads((root / M_PINS).read_text()).get("arm")
+        except (OSError, ValueError, AttributeError):
+            return False
+        return schema == M_SCHEMA and arm in M_ARMS and (root / arm / "labels.json").is_file()
+
+    def _labels(self, root: Path) -> list[str]:
+        """The package's labels.json (munku/labels.py), checked against the sha256 its labels() checks."""
+        arm = json.loads((root / M_PINS).read_text())["arm"]
+        lab = json.loads((root / arm / "labels.json").read_text(encoding="utf-8"))
+        got = hashlib.sha256("\n".join(lab).encode()).hexdigest()[:16]
+        if got != M_LABELS_SHA16:
+            raise ValueError(f"{self.model_dir}: {arm}/labels.json sha256[:16] {got}, its engine checks {M_LABELS_SHA16}")
+        return lab
+
+    def _check_label_ids(self, ids: list[int], head_ids: list[int]) -> None:
+        """munku's readout: the labels' ids distinct, the head's label_ids their first ones."""
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"{self.model_dir}: two labels share a token id")
+        if ids[: len(head_ids)] != head_ids:
+            raise ValueError(f"{self.model_dir}: the head was trained with other label tokens")
+
+    def _rules(self, root: Path) -> tuple[bool, bool, bool]:
+        return True, True, True
+
+    def _width(self, ks) -> int:
+        return int(ks.max())
 
 # SPDX-License-Identifier: Apache-2.0
