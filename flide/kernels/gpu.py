@@ -7,9 +7,11 @@ ROCm reports an MI210 (gfx90a) as compute capability 9.0, which every NVIDIA tes
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 AMD = torch.version.hip is not None
 
@@ -113,5 +115,15 @@ def choose_blas() -> None:
     rocBLAS, at the same speed). NVIDIA builds are left as they are."""
     if AMD:
         torch.backends.cuda.preferred_blas_library("cublas")   # the name stands for rocBLAS on ROCm
+
+
+def tower_attention(device):
+    """The attention kernels a transformers tower (an image or audio encoder) runs with on a GPU: memory-efficient,
+    then math. cuDNN's, which PyTorch picks otherwise on Hopper, builds a plan for every new input length (about
+    50 ms on an H200), and with another job on the GPU it gave other bits in another process (LFM2-VL's image
+    tower, 72-wide heads, on H100 and H200)."""
+    if _off(device):
+        return contextlib.nullcontext()
+    return sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
 
 # SPDX-License-Identifier: Apache-2.0

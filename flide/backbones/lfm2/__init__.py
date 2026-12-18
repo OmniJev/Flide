@@ -18,9 +18,10 @@ import transformers
 from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
+from ...kernels import gpu
 from ..pack import PackedBatch
 from ..base import Backbone, stamp_eps
-from ..load import read_whole
+from ..load import holds_vision, read_whole
 from .meta import _Meta
 from .. import quant
 from .fused import FusedDecoder, conv_prev
@@ -29,6 +30,7 @@ from .fused import FusedDecoder, conv_prev
 class Lfm2(Backbone):
     model_types = ("lfm2", "lfm2_vl")
     session_states = False   # not yet: a resumed prefix needs its saved convolution inputs
+    chunked_rows = True   # a long prefix runs whole, its per-token work in chunks (Engine prefill_chunk)
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
@@ -38,7 +40,7 @@ class Lfm2(Backbone):
         uses transformers' from_pretrained, "none" reads no weights (zeros)."""
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
         if vision is None:
-            vision = getattr(config, "vision_config", None) is not None
+            vision = getattr(config, "vision_config", None) is not None and holds_vision(model_dir, loader) is not False
         if config.model_type == "lfm2":
             arch, cfg, key_map = transformers.Lfm2ForCausalLM, config, []
         elif vision:   # checkpoints keep the tower's SigLIP2 names under vision_model, which transformers drops
@@ -63,10 +65,14 @@ class Lfm2(Backbone):
                 logging.getLogger("flide.load").warning("direct load failed (%s); using transformers", exc)
                 model, why = None, exc
                 torch.cuda.empty_cache()
-        if model is None:
-            arch = transformers.Lfm2ForCausalLM if config.model_type == "lfm2" else transformers.Lfm2VlForConditionalGeneration
-            model = read_whole(arch, model_dir, why, config=config, dtype=getattr(torch, dtype),
-                               device_map={"": str(device)}, low_cpu_mem_usage=True)
+        if model is None:   # transformers names a checkpoint's tensors for the class it was saved from: one with its
+            # tower is read whole under that class, the language model alone of one without under the direct read's names
+            text_only = config.model_type != "lfm2" and not vision and holds_vision(model_dir) is False
+            if config.model_type != "lfm2" and not text_only:
+                arch, cfg = transformers.Lfm2VlForConditionalGeneration, config
+            model = read_whole(arch, model_dir, why, config=cfg, dtype=getattr(torch, dtype),
+                               device_map={"": str(device)}, low_cpu_mem_usage=True,
+                               **({"key_mapping": dict(key_map)} if text_only else {}))
         for sub in ("vision_config",):   # the tower keeps transformers' own attention
             c = getattr(model.config, sub, None)
             if c is not None:
@@ -136,7 +142,8 @@ class Lfm2(Backbone):
             px = v["pixel_values"].to(self.device, self.dtype)
             shapes = v["spatial_shapes"].to(self.device)
             mask = v["pixel_attention_mask"].to(self.device)
-            out = inner.get_image_features(pixel_values=px, spatial_shapes=shapes, pixel_attention_mask=mask)
+            with gpu.tower_attention(self.device):
+                out = inner.get_image_features(pixel_values=px, spatial_shapes=shapes, pixel_attention_mask=mask)
             out = getattr(out, "pooler_output", out)
             feats.extend(out if isinstance(out, (list, tuple)) else [out])
         feats = torch.cat([f.reshape(-1, h.shape[-1]) for f in feats]).to(h.dtype)
@@ -177,7 +184,7 @@ class Lfm2(Backbone):
         T = ids.shape[0]
         prev = conv_prev(T, b.n_prefix_tokens, b.cu_prefix, b.cu_suffix, b.branch, b.branch_job, dec.keep)
         top = self.num_layers if FINAL in b.reads else max(ints, default=0)
-        h, res = dec(emb, b.positions, meta, prev, top=top, reads={k: b.reads[k] for k in ints})
+        h, res = dec(emb, b.positions, meta, prev, top=top, reads={k: b.reads[k] for k in ints}, rows=self.prefill_rows)
         if FINAL in b.reads:
             res[FINAL] = dec.final(h[b.reads[FINAL]])
         return res
