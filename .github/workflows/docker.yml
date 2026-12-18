@@ -15,11 +15,15 @@ on:
 
 env:
   IMAGE: omnijev/flide
+  SUMMARY: "Fast inference for decision models with exact state forking. Serves the /v1/systemone API."
 
+# The Docker Hub token lives in the dockerhub environment, whose jobs wait for a maintainer's approval. One approval
+# starts the three images; the image without a suffix then updates the overview, so no later job waits again.
 jobs:
   image:
     if: github.event_name == 'release' || inputs.images
     runs-on: ubuntu-latest
+    environment: dockerhub
     strategy:
       fail-fast: false
       matrix:
@@ -75,11 +79,19 @@ jobs:
       - name: Smoke
         if: matrix.suffix == ''
         run: docker run --rm ${{ env.IMAGE }}:${{ steps.v.outputs.version }} --help
+      - uses: peter-evans/dockerhub-description@v4   # the overview, from .github/dockerhub.md of the code in the image
+        if: matrix.suffix == ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.IMAGE }}
+          short-description: ${{ env.SUMMARY }}
+          readme-filepath: src/.github/dockerhub.md
 
-  overview:   # the repository's overview on Docker Hub, from .github/dockerhub.md of the code in the image
-    needs: image
-    if: always() && (needs.image.result == 'success' || needs.image.result == 'skipped')
+  overview:   # the overview alone, when run by hand without images
+    if: github.event_name == 'workflow_dispatch' && !inputs.images
     runs-on: ubuntu-latest
+    environment: dockerhub
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,7 +100,7 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: omnijev/flide
-          short-description: "Fast inference for decision models with exact state forking. Serves the /v1/systemone API."
+          repository: ${{ env.IMAGE }}
+          short-description: ${{ env.SUMMARY }}
           readme-filepath: .github/dockerhub.md
 
