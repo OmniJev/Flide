@@ -37,6 +37,7 @@ class FakeEngine:
         left = [name for name, r in held if r() is not None]
         assert not left, f"building {model}: {left} still held"
         self.backbone = Backbone() if model.startswith("own") else Plain()
+        self.budget = 65536
         held.append((model, weakref.ref(self.backbone)))
 
 
@@ -53,7 +54,8 @@ def main():
         tempfile.tempdir = d   # the export's own cache directory goes here
         try:
             args = Namespace(model=["own_a", "plain_b", "own_c", "own_d"], out=f"{d}/out/k.tar.xz", format=None,
-                             device="cpu", dtype=None, sessions=False, no_weights=True, quantize=None, tuning=None)
+                             device="cpu", dtype=None, sessions=False, prefix_tree=False, no_weights=True, quantize=None,
+                             tuning=None)
             Path(d, "out").mkdir()
             kernels_cli.export(args)
             gc.collect()

@@ -571,20 +571,24 @@ def _clip(seconds: float) -> str:
 
 class _Calls:
     """Notes how the backbones call the kernels whose compiled forms follow a round's counts while models warm: the
-    attention tile scan (`attention.block_ranges`), the grouped expert products (kernels/moe.py), Hopper's Gluon ones
-    (kernels/moe_sm90.py), the block float8 experts (kernels/moe_block8.py, their tile follows the round) and Hopper's
-    Gluon Gated DeltaNet (kernels/gdn_sm90.py, its lanes follow the round's slots), for `warm_counts`."""
+    attention tile scan (`attention.block_ranges`), the grouped expert products (kernels/moe.py) and the sum of their
+    rows (`moe.combine`), Hopper's Gluon ones (kernels/moe_sm90.py), the block float8 experts (kernels/moe_block8.py,
+    their tile follows the round) and Hopper's Gluon Gated DeltaNet (kernels/gdn_sm90.py, its lanes follow the round's
+    slots), for `warm_counts`."""
 
     def __enter__(self):
         from .. import settings
         from ..kernels import attention, gdn, moe
 
         self.tiles, self.experts, self.sm90, self.block8, self.gdn90, ids = set(), {}, {}, {}, {}, [None]
+        self.sums = set()
         gdn90 = gdn._gluon()
         self.real = [(attention, "block_ranges"), (moe, "align"), (moe, "grouped"), (moe, "grouped_fp8"),
-                     (moe, "_experts_sm90"), (moe, "_experts_block8")] + ([(gdn90, "fwd_xo")] if gdn90 else [])
+                     (moe, "_experts_sm90"), (moe, "_experts_block8"), (moe, "combine")] + (
+                         [(gdn90, "fwd_xo")] if gdn90 else [])
         self.real = [(m, name, getattr(m, name)) for m, name in self.real]
-        block_ranges, align, grouped, grouped_fp8, experts_sm90, experts_block8 = (f for _, _, f in self.real[:6])
+        block_ranges, align, grouped, grouped_fp8, experts_sm90, experts_block8, combine = (
+            f for _, _, f in self.real[:7])
 
         def held(x):   # rows of one tensor, columns of one, or vectors of their own
             own = x[0].untyped_storage().data_ptr() != x[1].untyped_storage().data_ptr()
@@ -630,16 +634,20 @@ class _Calls:
                                                           ids.shape[1], act))
             return y
 
+        def noted_combine(y, shared, gate, k):
+            self.sums.add((y.dtype, y.shape[1], shared.dtype, gate.dtype, k, str(y.device)))
+            return combine(y, shared, gate, k)
+
         def noted_gdn90(q, k, v, A, beta, g, o, cu, scale, h0=None, h0_idx=None, ht=None, long=1, taken=None, **kw):
             per_token = tuple((t.shape[2:], t.dtype) for t in (q, k, v, A, beta, g))
             self.gdn90.setdefault((per_token, None if h0 is None else (h0.shape[1:], h0.dtype, getattr(h0_idx, "dtype", None)),
                                    None if ht is None else (ht.shape[1:], ht.dtype), cu.dtype, long, taken is not None,
                                    scale, tuple(sorted(kw.items())), q.device), None)
-            return self.real[6][2](q, k, v, A, beta, g, o, cu, scale, h0=h0, h0_idx=h0_idx, ht=ht, long=long,
+            return self.real[7][2](q, k, v, A, beta, g, o, cu, scale, h0=h0, h0_idx=h0_idx, ht=ht, long=long,
                                    taken=taken, **kw)
 
         for (m, name, _), f in zip(self.real, (noted_ranges, noted_align, noted_grouped, noted_fp8, noted_sm90,
-                                               noted_block8, noted_gdn90)):
+                                               noted_block8, noted_combine, noted_gdn90)):
             setattr(m, name, f)
         return self
 
@@ -648,15 +656,23 @@ class _Calls:
             setattr(m, name, f)
 
 
-def warm_counts(calls: _Calls) -> None:
+def warm_counts(calls: _Calls, tokens: int = 65536) -> None:
     """The kernels that take a round's counts, in every form Triton compiles them: a kernel differs with whether a count
     is one or a multiple of 16 and whether a vector starts on 16 bytes, all of which follow the rows and tokens of a
     packed round, and the expert products change their tiles with the round. A family or a round of other counts than
-    the warm-up's would compile one while it answers, so each kind of call the models made runs at counts of every class."""
+    the warm-up's would compile one while it answers, so each kind of call the models made runs at counts of every class.
+    On AMD a kernel also differs with whether each tensor it is given passes 2 GiB (Triton's buffer ops take 32-bit
+    offsets below that), and a micro-batch of up to `tokens` tokens (the engine's budget) takes the expert products' and
+    their sum's float32 rows past it (from 32,768 tokens with 8 experts a token on rows of 2,048): those run from that
+    count too."""
     import torch
 
     from .. import settings
-    from ..kernels import attention, gdn, moe
+    from ..kernels import attention, gdn, gpu, moe
+
+    def past_2gb(*per_count: int) -> list[int]:
+        """The counts up to `tokens` from which a tensor of these bytes a count passes 2 GiB, on AMD (none elsewhere)."""
+        return sorted({(2 ** 31 - 1) // b + 1 for b in per_count if b and (2 ** 31 - 1) // b + 1 <= tokens}) if gpu.AMD else []
 
     def vectors(T, how, device):
         if how == "apart":
@@ -680,11 +696,14 @@ def warm_counts(calls: _Calls) -> None:
     for key, (w, scale) in calls.experts.items():
         (E, N, KD), _, dtype, width, out_dtype, K, by_token, weight_dtype, ids_dtype = key
         fp8, done = scale is not None, set()
-        for T in (*range(1, 600), *range(28000 // K - 600, 28000 // K + 1200), *range(15000 // K, 15000 // K + 600)):
+        big = past_2gb(K * N * out_dtype.itemsize, (1 if by_token else K) * width * dtype.itemsize,
+                       K * weight_dtype.itemsize if weight_dtype is not None else 0)   # its rows, products and weights
+        for T in (*range(1, 600), *range(28000 // K - 600, 28000 // K + 1200), *range(15000 // K, 15000 // K + 600),
+                  *(T for s in big for T in range(s, s + 600))):
             n = T * K   # every tile the count picks, pairs and row blocks a multiple of 16 or not
             t = moe.tile(n, fp8, w.device)
             blocks_n = -(-(n + E * (t[0] - 1)) // t[0])
-            kind = (t, n % 16 == 0, blocks_n % 16 == 0)
+            kind = (t, n % 16 == 0, blocks_n % 16 == 0, sum(T >= s for s in big))
             if kind in done:
                 continue
             done.add(kind)
@@ -696,6 +715,10 @@ def warm_counts(calls: _Calls) -> None:
                 moe.grouped_fp8(a, w, scale, out, rows, blocks, used, K, by_token, weights, tile=t)
             else:
                 moe.grouped(a, w, out, rows, blocks, used, K, by_token, weights, tile=t)
+    for y_dtype, H, s_dtype, g_dtype, K, device in sorted(calls.sums, key=str):   # the expert rows [T * K, H] and the
+        for T in past_2gb(K * H * y_dtype.itemsize, H * s_dtype.itemsize):   # shared expert's [T, H] (and the sum)
+            moe.combine(torch.zeros((T * K, H), dtype=y_dtype, device=device),
+                        torch.zeros((T, H), dtype=s_dtype, device=device), torch.zeros((T, 1), dtype=g_dtype, device=device), K)
     sm90 = moe._gluon()
     for x_dtype, width, sx, device, w, top_dtype, ids_dtype, K, act in calls.sm90.values() if sm90 else ():
         done = set()   # from the fewest pairs the Gluon products take: each block size, pairs a multiple of 16 or not
