@@ -91,12 +91,8 @@ class QwenAudioJevTrunk(Qwen35):
 
     def embed_media(self, values: list) -> torch.Tensor:
         """Each value's clips encoded once (the questions of one request share theirs), values one after another."""
-        done = {}
-        out = []
-        for v in values:
-            if id(v) not in done:
-                done[id(v)] = self.audio.encode(v["speech"])
-            out.append(done[id(v)])
-        return torch.cat(out)
+        once = {id(v): v for v in values}
+        done = dict(zip(once, self.audio.encode_many([v["speech"] for v in once.values()])))
+        return torch.cat([done[id(v)] for v in values])
 
 # SPDX-License-Identifier: Apache-2.0 AND MIT
