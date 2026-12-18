@@ -1,0 +1,19 @@
+{
+  "extends": "vllm-sr__d3",
+  "match": {
+    "repos": [
+      "yabel/stealth-sheep-2b-release",
+      "yabel/stealth-sheep-27b"
+    ],
+    "files": [
+      "readout.safetensors",
+      "decision_config.json"
+    ],
+    "decision_config": {
+      "format_id": "stealth-sheep-code-readout-v1",
+      "prompt": "code-readout-v1",
+      "attention_mode": "noncausal_full_attention",
+      "pooling": "last"
+    }
+  }
+}

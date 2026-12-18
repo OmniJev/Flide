@@ -34,7 +34,10 @@ the model is asked and read:
                rendered without the fork is read both ways whole. Both shared-prefix modes are text only
   images       {"min_pixels", "max_pixels"}: the model reads a request's images (data URLs or base64), ahead of the text of
                the last user turn as one image block each, resized by the checkpoint's processor within those bounds;
-               without it images are refused. max_prompt_tokens counts the images' tokens
+               without it images are refused. max_prompt_tokens counts the images' tokens. "fit_pixels": an image
+               over that many pixels is first scaled down to fit (aspect kept, LANCZOS; sides floored, then the
+               longer one shortened until it fits) and stored again, PNG as PNG and anything else as JPEG at quality
+               95, before the processor reads it
   midloop      the checkpoint's recurrent depth (decision_config "midloop"): blocks of layers that run again inside the
                pass, each pass stepping from the stream that entered it (the backbone's set_midloop)
   types, max_options, max_prompt_tokens
@@ -42,6 +45,7 @@ the model is asked and read:
                reads it as state_text), "max_tokens", "min_tokens", "keep" ("head" or "tail", or one per state shape
                {"list": ..., "default": ...}) and "marks" (the text before and after the kept tokens, per side); while
                the longest prompt is over max_prompt_tokens the budget shrinks by the excess plus "slack", "tries" times
+A configuration with "extends" (the name of a shipped one) is that one with its own keys in their place.
 A value "@file#a.b" is key a.b of that JSON file of the checkpoint, and "@file#a.b|v" is v (JSON) when the file
 or the key is missing. A checkpoint the match does not find (a copy in
 a directory of another name) is served with --format template --format-arg spec=<a file, or a shipped name>.
@@ -57,6 +61,7 @@ temperature of its type.
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
@@ -70,13 +75,14 @@ import jinja2
 import jinja2.meta
 import jinja2.sandbox
 import transformers
+from PIL import Image
 from safetensors.torch import load_file
 
 from .checkpoint import load_tokenizer
 from .answers import make_choice, make_noul, make_score
 from .schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from .registry import register
-from .base import Format, Plan, Read
+from .base import Format, Plan, Read, media_bytes
 from .next_token import NextToken, TokenRows
 from .tokens import Pieces
 
@@ -113,6 +119,18 @@ def _refuse(message: str):
     raise ValueError(message)
 
 
+def _fit(w: int, h: int, cap: int) -> tuple[int, int]:
+    """(w, h) scaled down to at most `cap` pixels, aspect kept: the sides floored, then the longer one shortened."""
+    s = (cap / (w * h)) ** 0.5
+    w2, h2 = max(1, int(w * s)), max(1, int(h * s))
+    while w2 * h2 > cap:
+        if w2 >= h2:
+            w2 -= 1
+        else:
+            h2 -= 1
+    return w2, h2
+
+
 def _given(model) -> dict:
     """The fields a request set on a pydantic object, as the request wrote them."""
     if model is None:
@@ -143,12 +161,19 @@ def _value(v: Any, model_dir: str) -> Any:
     return v
 
 
+def load_spec(f: Path) -> dict:
+    """A configuration file; with "extends" (the name of a shipped one) that one's keys, under the file's own."""
+    spec = json.loads(Path(f).read_text())
+    base = spec.pop("extends", None)
+    return spec if base is None else {**load_spec(KNOWN / f"{base}.json"), **spec}
+
+
 def known(model_dir: str, decision_config: dict | None) -> dict | None:
     """The shipped configuration that claims a checkpoint: by its Hub repository in the path, else by its files."""
     parts = {p.lower() for p in Path(model_dir).resolve().parts}   # the Hub cache's models--org--name, whole: a repo whose
     # name extends another's (Sieve-31B-v3 after Sieve-31B) is not claimed by the shorter one
     for f in sorted(KNOWN.glob("*.json")):
-        spec = json.loads(f.read_text())
+        spec = load_spec(f)
         m = spec.get("match", {})
         if any(f"models--{r.lower().replace('/', '--')}" in parts for r in m.get("repos", ())):
             return spec
@@ -178,7 +203,7 @@ class Template(Format):
     def __init__(self, model_dir: str, tokenizer=None, spec: dict | str | None = None):
         self.model_dir = model_dir
         if isinstance(spec, str):   # a file, or the name of a configuration that ships with Flide
-            spec = json.loads((Path(spec) if Path(spec).is_file() else KNOWN / f"{spec}.json").read_text())
+            spec = load_spec(Path(spec) if Path(spec).is_file() else KNOWN / f"{spec}.json")
         if spec is None:
             p = Path(model_dir) / "decision_config.json"
             dc = json.loads(p.read_text()) if p.is_file() else None
@@ -268,7 +293,21 @@ class Template(Format):
                                                   enable_thinking=self.thinking) + self.reply
 
     _vision = NextToken._vision
-    _open = staticmethod(NextToken._open)
+
+    def _open(self, ref: Any):
+        """A request's image as NextToken opens it, first fitted within images "fit_pixels" when it is over."""
+        im = NextToken._open(ref)
+        cap = self.images.get("fit_pixels")
+        if not cap or im.width * im.height <= cap:
+            return im
+        with Image.open(io.BytesIO(media_bytes(ref))) as src:
+            png = src.format == "PNG"
+            mode = "RGBA" if png and ("A" in src.mode or "transparency" in src.info) else "RGB"
+            small = src.convert(mode).resize(_fit(src.width, src.height, cap), Image.LANCZOS)
+        buf = io.BytesIO()
+        small.save(buf, format="PNG" if png else "JPEG", **({} if png else {"quality": 95}))
+        with Image.open(io.BytesIO(buf.getvalue())) as im:
+            return im.convert("RGB")
 
     @property
     def processor(self):
@@ -564,4 +603,4 @@ class Template(Format):
                                                                           "prefix_tokens": len(plan.prefix),
                                                                           "branches": len(plan.suffixes)}
 
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND MIT

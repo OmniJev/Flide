@@ -1,0 +1,18 @@
+{
+  "extends": "vllm-sr__d3",
+  "match": {
+    "files": [
+      "readout.safetensors",
+      "decision_config.json",
+      "meteor/prompt.py"
+    ],
+    "decision_config": {
+      "format_id": "meteor-code-readout-v1",
+      "prompt": "meteor",
+      "attention_mode": "noncausal_full_attention",
+      "pooling": "last"
+    }
+  },
+  "images": null,
+  "max_prompt_tokens": "@config.json#text_config.max_position_embeddings"
+}
