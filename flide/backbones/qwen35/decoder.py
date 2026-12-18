@@ -27,6 +27,7 @@ import re
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import transformers
 
 from ... import lora
@@ -38,10 +39,13 @@ from ...kernels.fp8 import mm
 from .ops import add_rms, ffn, final_norm, gated_rms, last_qkv, lerp, merge, qk_norm_rope, rms, rows_ranges, swiglu
 from .ops import gate as gate_out
 from ..parallel import split
-from ..load import blank, build, load_into, part, read_whole
+from ..load import blank, build, holds_vision, load_into, part, read_whole
 from .. import quant
-from .vision import mrope_positions, pixels
+from .vision import (VisionEmbeddingCache, extract_media_spans, media_span_digests, media_span_grids, mrope_positions,
+                     patchify, pixels, resized, resolve_multimodal_resume)
 from ..quant import Slot
+from ...kernels.attention_tree import attention_tree
+from ...kernels.gdn_tree import gdn_tree_forward
 
 
 _FP8_RE = None
@@ -258,7 +262,7 @@ class Qwen35(Backbone):
             quantize = "fp8"
         quant.check(quantize, device, "qwen3_5")   # before any weight is read as float8 or int8
         if vision is None:
-            vision = getattr(config, "vision_config", None) is not None
+            vision = getattr(config, "vision_config", None) is not None and holds_vision(model_dir, loader) is not False
         archs = getattr(config, "architectures", None) or []
         moe = config.model_type.startswith(cls.MOE_TYPE)   # a mixture of experts in every layer (kernels/moe.py)
         if moe and tp is not None:
@@ -454,6 +458,24 @@ class Qwen35(Backbone):
             self._graphs = RequestGraphs(self)
         return self._graphs
 
+    @property
+    def state_slots(self) -> int | None:
+        """The most prefix levels a packed micro-batch takes (`schedule.group`). Gated DeltaNet holds a float32 state
+        for every level of a micro-batch (`gdn.flat`'s final states), so under the token budget alone a round of many
+        short sequences of their own under block attention put thousands in one: 2,114 of 31 tokens, 4.1 GiB on
+        Qwen3.5-9B, out of memory on an A40; past 2 GiB, Triton for ROCm also builds `_fwd_xo` again without its
+        32-bit pointer form. The states of a micro-batch take at most 1 GiB."""
+        mods = [layer.linear_attn for layer, kind in zip(self.layers, self.layer_types) if kind == "linear_attention"]
+        per = max((m.num_v_heads * m.head_k_dim * m.head_v_dim * 4 for m in mods), default=0)
+        return max(1, (1 << 30) // per) if per else None
+
+    def warm_counts(self) -> None:
+        """The prefix tree's kernels in the forms a round that no graph takes runs (graphs.warm_tree), for the kernel
+        bundles; nothing when the tree did not run."""
+        graphs = getattr(self, "_graphs", None)
+        if graphs is not None:
+            graphs.warm_tree()
+
     def _graphs_fit(self) -> bool:
         """Whether the request graphs run this model: their convolution L2-normalizes key heads of one 128-channel block
         itself, where the eager path normalizes other widths after it. Said once when they do not."""
@@ -534,13 +556,26 @@ class Qwen35(Backbone):
         return self._vision_graphs
 
     def vision_embedding_cache(self, max_bytes: int = 256 * 2 ** 20):
-        """Bounded LRU cache of merged vision embeddings for --experimental-prefix-tree (allocated lazily)."""
+        """Bounded LRU cache of merged vision embeddings for --prefix-tree (allocated lazily)."""
         cache = getattr(self, "_vision_emb_cache", None)
         if cache is None:
-            from .vision import VisionEmbeddingCache
-
             cache = self._vision_emb_cache = VisionEmbeddingCache(max_bytes=max_bytes)
         return cache
+
+    def flush_caches(self) -> None:
+        """Drop the prefix tree's vision embeddings (Engine.flush_caches)."""
+        cache = getattr(self, "_vision_emb_cache", None)
+        if cache is not None:
+            cache.clear()
+
+    def resolve_media_resume(self, matched_pos: int, entry, vision, prefix_ids, media_keys, page_size: int):
+        """A prefix-tree match of a request with media, made safe: `resolve_multimodal_resume` with this model's media
+        tokens and its vision embedding cache."""
+        cfg = getattr(self.vlm, "config", None) if self.vlm is not None else None
+        return resolve_multimodal_resume(matched_pos, entry, vision, prefix_ids, media_keys=media_keys,
+                                         vit_cache=self.vision_embedding_cache(),
+                                         image_token_id=getattr(cfg, "image_token_id", None),
+                                         video_token_id=getattr(cfg, "video_token_id", None), page_size=page_size)
 
     @torch.inference_mode()
     def _encode_vision_indices(
@@ -552,8 +587,6 @@ class Qwen35(Backbone):
         out_dtype: torch.dtype,
     ) -> list[torch.Tensor]:
         """Run the vision tower ONLY for the requested `kind_indices` (0-based within `kind`: 1=image, 2=video)."""
-        from .vision import patchify, resized
-
         pix_key = "pixel_values" if kind == 1 else "pixel_values_videos"
         grid_key = "image_grid_thw" if kind == 1 else "video_grid_thw"
         merge = int(getattr(getattr(self.vlm, "config", None), "vision_config", None).spatial_merge_size)
@@ -614,8 +647,6 @@ class Qwen35(Backbone):
         - Mid-image resume cuts slice the exact cached tail via `VisionEmbeddingCache.get_slice(...)`.
         - Uncached live images run the vision tower once and populate `VisionEmbeddingCache` for subsequent turns.
         """
-        from .vision import extract_media_spans, media_span_digests, media_span_grids
-
         T = int(tree_plan.packed_tokens)
         ids = torch.as_tensor(tree_plan.input_ids, dtype=torch.long, device=self.device)
         h = self.lm.embed_tokens(ids)
@@ -1253,7 +1284,7 @@ class Qwen35(Backbone):
             b.saved.setdefault(j, {"states": {}, "kv": {}})["kv"][i] = (Kc[c0: c0 + P].clone(), Vc[c0: c0 + P].clone())
         return mm(gate_out(o, gate), w["o"])
 
-    # ---- [experimental] single-pass prefix-tree forward (--experimental-prefix-tree) ------------
+    # ---- [experimental] single-pass prefix-tree forward (--prefix-tree) ------------
 
     @staticmethod
     def _gdn_tree_layout(plan, resume_items: list, save_nodes: Sequence[int], device) -> dict:
@@ -1386,8 +1417,6 @@ class Qwen35(Backbone):
     def _gated_delta_tree(self, m, w, x, lay: dict, resume_items: list, saved_out: dict, i: int):
         """Gated DeltaNet over a breadth-first TreePlan using Flide's TensorCore `gdn.conv` + `gdn.flat`
         (or exact `gdn_tree_forward` when any internal node is a zero-token fully-cached root)."""
-        import torch.nn.functional as F
-
         from ...kernels.fla.modules.norm.l2norm import l2norm_fwd
         from ...kernels.fla.utils.hardware import custom_device_ctx
 
@@ -1414,8 +1443,6 @@ class Qwen35(Backbone):
             if not fused:
                 q, k = l2norm_fwd(q)[0], l2norm_fwd(k)[0]
             if lay.get("use_gdn_tree_fallback"):
-                from ...kernels.gdn_tree import gdn_tree_forward
-
                 g_decay = -torch.exp(m.A_log.float()) * F.softplus(a[0].float() + m.dt_bias.float())
                 res_map = {nid: entry.states[st]["S"][i] for nid, entry, st in resume_items}
                 o, ht, _ = gdn_tree_forward(
@@ -1450,8 +1477,6 @@ class Qwen35(Backbone):
         resume_items: list, save_chains: dict, saved_out: dict, i: int, rows=None, arena=None,
     ):
         """Full-attention over a breadth-first TreePlan using TensorCore-tiled 3/4-span `attention_tree`."""
-        from ...kernels.attention_tree import attention_tree
-
         T = x.shape[0]
         hd = m.head_dim
         nh, nkv = w["heads"]
@@ -1554,7 +1579,7 @@ class Qwen35(Backbone):
         inputs_embeds: torch.Tensor | None = None,
         arena=None,
     ):
-        """Single-pass breadth-first prefix-tree forward for --experimental-prefix-tree.
+        """Single-pass breadth-first prefix-tree forward for --prefix-tree.
 
         Returns `(final_hidden_at_branch_reads [N_branches, hidden], saved_nodes_dict)`.
         """

@@ -3,7 +3,8 @@
 Plans are sorted by token count so a micro-batch holds plans of similar size. A plan larger than the
 budget is split by its suffixes into pieces that each carry the full prefix; a piece that still exceeds
 the budget (one long branch, or a prefix longer than the budget with up to a budget of branches on it)
-gets a micro-batch of its own.
+gets a micro-batch of its own. A backbone that keeps a recurrent state for every prefix level of a micro-batch
+caps their number too (`group`'s `slots`).
 """
 from __future__ import annotations
 
@@ -87,26 +88,37 @@ def split_plan(i: int, plan: Plan, budget: int, session: dict | None = None) -> 
     return pieces
 
 
-def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = None) -> list[MicroBatch]:
+def schedule(plans: Sequence[Plan | None], budget: int, sessions: dict | None = None,
+             slots: int | None = None) -> list[MicroBatch]:
     pieces = []
     for i, p in enumerate(plans):
         if p is not None:
             pieces.extend(split_plan(i, p, budget, (sessions or {}).get(i)))
-    return group(pieces, budget)
+    return group(pieces, budget, slots)
 
 
-def group(pieces: list[Piece], budget: int) -> list[MicroBatch]:
-    """Pieces into micro-batches of at most `budget` tokens, shortest first."""
+def levels(job: Job) -> int:
+    """The prefix levels a job puts in a micro-batch: its prefix cut at the marks inside it, as `pack` cuts it."""
+    return 1 + len({m for m in job.marks if job.start < m < len(job.prefix)})
+
+
+def group(pieces: list[Piece], budget: int, slots: int | None = None) -> list[MicroBatch]:
+    """Pieces into micro-batches of at most `budget` tokens, shortest first; with `slots`, also of at most that many
+    prefix levels (a backbone that holds a recurrent state for every level of a micro-batch: its `state_slots`)."""
     pieces = sorted(pieces, key=lambda x: x.job.tokens)
     batches: list[MicroBatch] = []
     cur = MicroBatch()
+    held = 0
     for piece in pieces:
         t = piece.job.tokens
-        if cur.pieces and cur.tokens + t > budget:
+        n = levels(piece.job) if slots is not None else 0
+        if cur.pieces and (cur.tokens + t > budget or (slots is not None and held + n > slots)):
             batches.append(cur)
             cur = MicroBatch()
+            held = 0
         cur.pieces.append(piece)
         cur.tokens += t
+        held += n
     if cur.pieces:
         batches.append(cur)
     return batches
