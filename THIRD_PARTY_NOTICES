@@ -154,6 +154,10 @@ For apertixai/cerno-31b-v1 it follows the adaptation of that reader in Cerno's i
 (https://github.com/apertixsk/cerno-inference, commit 4673f69: evals/decision_index/engine_fdm.py), used under the
 Apache License, Version 2.0, whose text is in LICENSE.
 
+For agentscope-ai/Piccolo-27B it follows the checkpoint's own reader
+(https://huggingface.co/agentscope-ai/Piccolo-27B, revision 8f40a43d: piccolo_inference.py, and piccolo_layout.py, the
+same FlexDM layout under the MIT License above), used under the Apache License, Version 2.0, whose text is in LICENSE.
+
 
 plugins/cerno ports the read-twice rules, option reversal, temperatures and readouts of Cerno's inference code
 (https://github.com/apertixsk/cerno-inference, commit 4673f69: evals/decision_index/engine.py, engine_text.py,
@@ -276,6 +280,28 @@ revision be495428), matilda_decision_runtime.py.
 perplexity-ai__pplx-decider-v1.1.json: perplexity-ai/pplx-decider-v1.1-27b
 (https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b, revision 14c9d901).
 
+vllm-sr__d3.json: vllm-sr/d3 (https://huggingface.co/vllm-sr/d3, revision cbff3a3c), d3_format.py. Its NOTICE asks that
+redistributions keep it:
+
+    d3 (Decision 3.0)
+    Copyright 2026 vLLM Semantic Router Team
+
+The three layouts below extend it and hold the same prompt text, as each release's own copy has it.
+
+chiranko__pku-kcl-meteor.json: chiranko/PKU-KCL-Meteor-v1.5-0.8B
+(https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B, revision 437d4e0a), meteor/prompt.py, whose code is under
+the Apache License, Version 2.0 (its LICENSE-CODE). Copyright 2026 Knowledge Computing Lab (KCL), Peking University.
+
+rover00__wemm-decision.json: Rover00/WeMM-Decision (https://huggingface.co/Rover00/WeMM-Decision, revision 0d39bb6e),
+d3_format.py and d3_runtime.py.
+
+yabel__stealth-sheep.json: yabel/stealth-sheep-2b-release (https://huggingface.co/yabel/stealth-sheep-2b-release,
+revision 36dc1f0b), stealth_sheep_format.py.
+
+gump2049__apus-reflex.json: gump2049/APUS_Reflex2.2 (https://huggingface.co/gump2049/APUS_Reflex2.2, revision
+867cc8c0), runtime/render.py, which its THIRD_PARTY_NOTICES adapts from tattrongvu/Jeffan-27B-1211 (revision f0ce7043),
+Copyright 2026 tattrongvu, with vllm-sr/d3-ultra, Copyright 2026 vLLM Semantic Router Team.
+
 The following are used under the MIT License, whose text is above:
 
 plugins/open_jev ports the candidate prompts of Open-Jev (https://github.com/Zefan-Cai/Open-Jev, commit bd411888,
@@ -288,6 +314,10 @@ plugins/jdi follows the image downscaling of JDI-Decision-V1's inference helpers
 (https://huggingface.co/JoyIndustrial/JDI-Decision-V1, revision dacb7851, inference/_images.py). Copyright (c) 2026
 Apolinário Passos. Its prompt layout, flide/formats/known/joyindustrial__jdi-decision.json, and its OCR note follow
 d3_format.py and ocr_inference/ocr.py of the same revision, whose model card gave the Apache License, Version 2.0.
+
+flide/formats/template.py scales an image down to fit a pixel budget (fit_pixels, used by
+rover00__wemm-decision.json) as the image helpers of WeMM-Decision do (https://huggingface.co/Rover00/WeMM-Decision,
+revision 0d39bb6e, inference/_images.py). Copyright (c) 2026 Apolinário Passos.
 
 The AutoJev prompt (https://github.com/denis-pplx/autojev, commit ee63c151, src/autojev/model.py), Copyright (c) 2026
 Denis Yarats, is the prompt text of final-bench__darwin-rsi-decision.json, final-bench__darwin-ztc.json,
