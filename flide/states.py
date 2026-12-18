@@ -97,6 +97,16 @@ class ArenaRows:
             self.rows, self.dev = {}, {}
 
 
+class Views(dict):
+    """Saved tensors by layer that are rows of a few blocks of one device allocation (the qwen3_5 session graphs save
+    them so, with copies grouped by block): a dict as any entry's, its bytes counted once (`arena_bytes`, as the rows
+    of a KVArena count theirs)."""
+
+    def __init__(self, items, nbytes: int):
+        super().__init__(items)
+        self.arena_bytes = nbytes
+
+
 class Entry:
     """A prefix and the backbone state at some of its positions: states[pos] holds what the backbone needs to
     continue from pos (for qwen3_5: "S" and "conv" per linear-attention layer); kv[layer] the full-attention keys
