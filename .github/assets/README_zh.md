@@ -39,12 +39,12 @@
 - ⚡ **2026-12-18** Flide 0.2.5 新增 [d3 v3.1](https://huggingface.co/vllm-sr/d3)、[APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2)、[Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B)、[oenogarum](https://huggingface.co/plantwaterer/oenogarum)、[munku](https://huggingface.co/plantwaterer/munku)、[PKU-KCL-Meteor](https://docs.flide.org/models/meteor/)、[Stealth Sheep](https://docs.flide.org/models/stealth_sheep/) 和更快的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 实时流，最高比它们的发布版快 8.5 倍。
 - 🧩 **2026-12-10** Flide 0.2.4 新增 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d)、[cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304)、[Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4) 和 [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)，最高比它们的发布版快 9.4 倍；[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) 最高比 vLLM 快 7.4 倍。
 - 🧩 **2026-12-07** Flide 0.2.3 新增 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) 和 FunAudioLLM 的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)，最高分别比 vLLM 快 7.2 倍和 5.5 倍。
-- 🎧 **2026-12-01** Flide 0.2.2 支持音频，新增 LiquidAI 的 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) 和 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)，以及 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 模型。
-- 🍎 **2026-11-29** Flide 0.2.1 支持 Apple 芯片的 [Mac](https://docs.flide.org/install/#macs)（通过 MLX）。
-- 🚀 **2026-11-27** Flide 0.2.0 支持 AMD Instinct 显卡，在一张 MI210 上最高比 vLLM 快 6.9 倍。
 
 <details><summary>更早的动态</summary>
 
+- 🎧 **2026-12-01** Flide 0.2.2 支持音频，新增 LiquidAI 的 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) 和 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)，以及 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 模型。
+- 🍎 **2026-11-29** Flide 0.2.1 支持 Apple 芯片的 [Mac](https://docs.flide.org/install/#macs)（通过 MLX）。
+- 🚀 **2026-11-27** Flide 0.2.0 支持 AMD Instinct 显卡，在一张 MI210 上最高比 vLLM 快 6.9 倍。
 - 💬 **2026-11-26** Flide 0.1.22 新增 [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e) 和 [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) 聊天模型、[kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b)、[kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b)、[Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) 和 [clef-omni](https://huggingface.co/Cloudflare/clef-omni) 的文字部分，以及稠密 Qwen3.5 的 `--quantize int8`。
 - 🧩 **2026-11-24** Flide 0.1.21 新增 [kudhab](https://huggingface.co/plantwaterer/kudhab)、[joey-1](https://huggingface.co/baselabs/joey-1)、[KnowLine-4B-Gen5.5](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5) 和小尺寸的 [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) 模型，以及 `flide serve` 的请求上限。
 - 🤖 **2026-11-23** Flide 0.1.20 新增 Gemma 4 的 agent 会话。

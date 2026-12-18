@@ -39,12 +39,12 @@
 - ⚡ **2026-12-18** Flide 0.2.5에서 [d3 v3.1](https://huggingface.co/vllm-sr/d3), [APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2), [Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B), [oenogarum](https://huggingface.co/plantwaterer/oenogarum), [munku](https://huggingface.co/plantwaterer/munku), [PKU-KCL-Meteor](https://docs.flide.org/models/meteor/), [Stealth Sheep](https://docs.flide.org/models/stealth_sheep/)와 더 빨라진 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 라이브 스트림을 지원해 각 릴리스보다 최대 8.5배 빠릅니다.
 - 🧩 **2026-12-10** Flide 0.2.4에서 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4), [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)를 지원해 각 릴리스보다 최대 9.4배 빠르고, [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)는 vLLM보다 최대 7.4배 빠릅니다.
 - 🧩 **2026-12-07** Flide 0.2.3에서 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb)와 FunAudioLLM의 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)를 지원해 vLLM보다 각각 최대 7.2배, 5.5배 빠릅니다.
-- 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
-- 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다.
-- 🚀 **2026-11-27** Flide 0.2.0에서 AMD Instinct GPU를 지원하며, MI210 한 장에서 vLLM보다 최대 6.9배 빠르게 답합니다.
 
 <details><summary>이전 뉴스</summary>
 
+- 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
+- 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다.
+- 🚀 **2026-11-27** Flide 0.2.0에서 AMD Instinct GPU를 지원하며, MI210 한 장에서 vLLM보다 최대 6.9배 빠르게 답합니다.
 - 💬 **2026-11-26** Flide 0.1.22에 [Qwen2.5](https://huggingface.co/collections/Qwen/qwen25-66e81a666513e518adb90d9e)와 [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) 채팅 모델, [kev-0.5b](https://huggingface.co/jaredpalmer/kev-0.5b), [kev-0.6b](https://huggingface.co/jaredpalmer/kev-0.6b), [Decision-2.0-Kai-0.6B](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B), [clef-omni](https://huggingface.co/Cloudflare/clef-omni)의 텍스트 부분과 밀집 Qwen3.5의 `--quantize int8`를 추가했습니다.
 - 🧩 **2026-11-24** Flide 0.1.21에 [kudhab](https://huggingface.co/plantwaterer/kudhab), [joey-1](https://huggingface.co/baselabs/joey-1), [KnowLine-4B-Gen5.5](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5), 작은 크기의 [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) 모델과 `flide serve` 요청 한도를 추가했습니다.
 - 🤖 **2026-11-23** Flide 0.1.20에 Gemma 4 에이전트 세션을 추가했습니다.
