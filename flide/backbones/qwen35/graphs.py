@@ -755,8 +755,8 @@ class RequestGraphs:
             return lambda: self._flat(shape[1], whole=True)
         if shape[0] == "sflat":
             return lambda: self._flat(shape[1], sess=True)
-        if shape[0] == "tree":
-            return lambda: self._tree_body(shape[1])
+        if shape[0] in ("tree", "mtree"):
+            return lambda: self._tree_body(shape[1], media=shape[0] == "mtree")
         return lambda: self._sequence(shape[1], media=shape[0] == "mseq")
 
     def _have(self, shape, lazy: bool) -> bool:
@@ -768,8 +768,8 @@ class RequestGraphs:
             return True
         if shape in self.failed:
             return False
-        if shape[0] == "tree":
-            return self.capture_tree_rung(shape[1])
+        if shape[0] in ("tree", "mtree"):
+            return self.capture_tree_rung(shape[1], media=shape[0] == "mtree")
         body = self._body(shape)
         try:
             self.P.fill_(64 if shape[0] in ("branch", "cont", "cont2", "cont3") else shape[1])
@@ -1659,13 +1659,13 @@ class RequestGraphs:
                     self._tree["v_pools"][i] = v_pools[i]
                 self._tree["using_arena_pools"] = True
                 self._tree["pool_ptrs"] = new_ptrs
-                for key in [k for k in self.graphs if k[0] == "tree"]:
+                for key in [k for k in self.graphs if k[0] in ("tree", "mtree")]:
                     del self.graphs[key]
-                for key in [k for k in self.failed if k[0] == "tree"]:
+                for key in [k for k in self.failed if k[0] in ("tree", "mtree")]:
                     self.failed.discard(key)
 
-    def _tree_buffers(self, arena=None) -> dict:
-        """Lazily allocate static device & pinned-host staging buffers for `("tree", T)` graphs.
+    def _tree_buffers(self, arena=None, need_emb: bool = False) -> dict:
+        """Lazily allocate static device & pinned-host staging buffers for `("tree", T)` / `("mtree", T)` graphs.
 
         Never called when `--experimental-prefix-tree` is OFF (0 extra HBM bytes on default path).
         """
@@ -1675,6 +1675,10 @@ class RequestGraphs:
         if self._tree is not None:
             if arena_use is not None:
                 self.attach_tree_arena(arena_use)
+            if need_emb and self._tree["tree_emb"] is None:
+                self._tree["tree_emb"] = torch.zeros(
+                    self._tree["T_max"], self.bb.config.hidden_size, device=self.device, dtype=self.dtype
+                )
             return self._tree
 
         bb, dev, dt = self.bb, self.device, self.dtype
@@ -1694,6 +1698,11 @@ class RequestGraphs:
             "T_max": T_max,
             "C_max": C_max,
             "tree_ids": torch.zeros(T_max, dtype=torch.long, device=dev),
+            "tree_emb": (
+                torch.zeros(T_max, bb.config.hidden_size, device=dev, dtype=dt)
+                if (need_emb or self.media)
+                else None
+            ),
             "tree_pos3": torch.zeros(3 * T_max, dtype=torch.long, device=dev),
             "tree_ranges": torch.zeros(TREE_SPAN_ROWS * T_max, dtype=torch.int32, device=dev),
             "tree_page_table": torch.zeros(TREE_MAX_PAGES, dtype=torch.int32, device=dev),
@@ -1898,11 +1907,11 @@ class RequestGraphs:
         v_pool.index_copy_(0, kv_w, v)
         return mm(gate_out(o, gate), w["o"])
 
-    def _tree_body(self, T: int):
-        """Captured body for `("tree", T)` static prefix-tree CUDA graphs."""
+    def _tree_body(self, T: int, media: bool = False):
+        """Captured body for `("tree", T)` and `("mtree", T)` static prefix-tree CUDA graphs."""
         bb, lm = self.bb, self.lm
         tb = self._tree
-        h = lm.embed_tokens(tb["tree_ids"][:T])
+        h = tb["tree_emb"][:T] if media else lm.embed_tokens(tb["tree_ids"][:T])
         pos3 = tb["tree_pos3"][: 3 * T].view(3, 1, T)
         cos, sin = lm.rotary_emb(h[None], pos3)
         cos, sin = cos[0], sin[0]
@@ -1928,6 +1937,8 @@ class RequestGraphs:
         """Stage a valid single-sequence dummy tree input for warmup & CUDA-graph capture (writes only to dump page 0)."""
         tb = self._tree
         tb["tree_ids"][:T].zero_()
+        if tb["tree_emb"] is not None:
+            tb["tree_emb"][:T].zero_()
         tb["tree_pos3"][: 3 * T].zero_()
         tb["tree_ranges"][: TREE_SPAN_ROWS * T].zero_()
         tb["tree_page_table"].zero_()
@@ -1958,9 +1969,9 @@ class RequestGraphs:
         tb["snap_conv_idx"].fill_(-1)
 
     @torch.inference_mode()
-    def capture_tree_rung(self, T: int, arena=None) -> bool:
-        """Capture one static prefix-tree CUDA graph `("tree", T)`."""
-        key = ("tree", int(T))
+    def capture_tree_rung(self, T: int, media: bool = False, arena=None) -> bool:
+        """Capture one static prefix-tree CUDA graph `("tree", T)` or `("mtree", T)`."""
+        key = ("mtree" if media else "tree", int(T))
         if key in self.graphs:
             return True
         if key in self.failed:
@@ -1969,8 +1980,8 @@ class RequestGraphs:
             return False
         if int(T) > max(self._tree_ladder):
             return False
-        self._tree_buffers(arena=arena)
-        body = lambda: self._tree_body(int(T))
+        self._tree_buffers(arena=arena, need_emb=media)
+        body = lambda: self._tree_body(int(T), media=media)
         try:
             self._stage_tree_dummy(int(T))
             torch.cuda.synchronize()
@@ -1990,7 +2001,7 @@ class RequestGraphs:
         return True
 
     def capture_tree(self, ladder=TREE_LADDER, max_tokens: int | None = None, arena=None,
-                     log_fn=None) -> None:
+                     media: bool | None = None, log_fn=None) -> None:
         """Register and capture static 3/4-span paged tree graphs (called ONLY when --experimental-prefix-tree is on)."""
         self._tree_ladder = tuple(ladder)
         self._tree_ready = True
@@ -2002,9 +2013,12 @@ class RequestGraphs:
         if not rungs:
             return
         t0 = time.perf_counter()
+        do_media = self.media if media is None else bool(media)
         n_ok = 0
         for T in rungs:
-            if self.capture_tree_rung(T, arena=arena):
+            if self.capture_tree_rung(T, media=False, arena=arena):
+                n_ok += 1
+            if do_media and self.capture_tree_rung(T, media=True, arena=arena):
                 n_ok += 1
         (log_fn or log.info)(f"captured {n_ok} prefix-tree graphs in {time.perf_counter() - t0:.1f}s")
 
@@ -2016,12 +2030,13 @@ class RequestGraphs:
         arena=None,
         resumes: dict | None = None,
         save_nodes=(),
+        embeds=None,
     ) -> dict | None:
         """Stage a TreePlan into pinned host buffers, commit VMM pages, and issue non-blocking H2D copies.
 
         Returns staging metadata for post-replay save extraction, or None if the plan exceeds static fallback capacity.
         """
-        tb = self._tree_buffers(arena=arena)
+        tb = self._tree_buffers(arena=arena, need_emb=embeds is not None)
         T_real = int(plan.packed_tokens)
         pg = int(plan.page_size)
         if pg != PAGE or T_real > T:
@@ -2430,6 +2445,11 @@ class RequestGraphs:
             if nb:
                 self.staged.record()
 
+            if embeds is not None:
+                tb["tree_emb"][:T_real].copy_(embeds.to(device=self.device, dtype=self.dtype))
+                if T_real < T:
+                    tb["tree_emb"][T_real:T].zero_()
+
             # Stage resumed GDN states into compact per-layer `h_resume[i]`, conv windows, and (compat mode) KV pages.
             if resume_items:
                 pairs = []
@@ -2577,26 +2597,27 @@ class RequestGraphs:
         return T
 
     @torch.inference_mode()
-    def run_tree(self, plan, arena=None, resumes=None, save_nodes=(), lazy: bool = True):
-        """Execute a TreePlan via static `("tree", T)` CUDA graph, falling back cleanly to eager."""
+    def run_tree(self, plan, arena=None, resumes=None, save_nodes=(), embeds=None, lazy: bool = True):
+        """Execute a TreePlan via static `("tree", T)` / `("mtree", T)` CUDA graph, falling back cleanly to eager."""
         T = self._tree_fits_graph(plan, resumes=resumes, save_nodes=save_nodes)
-        key = ("tree", T) if T is not None else None
+        media = embeds is not None
+        key = ("mtree" if media else "tree", T) if T is not None else None
         if T is None or self.device.type != "cuda":
             return self.bb.forward_tree(
-                plan, resumes=resumes, save_nodes=save_nodes, arena=arena
+                plan, resumes=resumes, save_nodes=save_nodes, inputs_embeds=embeds, arena=arena
             )
-        self._tree_buffers(arena=arena)
+        self._tree_buffers(arena=arena, need_emb=media)
         if key not in self.graphs:
-            if not (lazy and self.capture_tree_rung(T, arena=arena)):
+            if not (lazy and self.capture_tree_rung(T, media=media, arena=arena)):
                 return self.bb.forward_tree(
-                    plan, resumes=resumes, save_nodes=save_nodes, arena=arena
+                    plan, resumes=resumes, save_nodes=save_nodes, inputs_embeds=embeds, arena=arena
                 )
         stage_info = self._stage_tree_host(
-            plan, T, arena=arena, resumes=resumes, save_nodes=save_nodes
+            plan, T, arena=arena, resumes=resumes, save_nodes=save_nodes, embeds=embeds
         )
         if stage_info is None:
             return self.bb.forward_tree(
-                plan, resumes=resumes, save_nodes=save_nodes, arena=arena
+                plan, resumes=resumes, save_nodes=save_nodes, inputs_embeds=embeds, arena=arena
             )
         try:
             self.graphs[key].replay()

@@ -102,6 +102,7 @@ class Plan:
     segments: Any = None
     branch_media: Any = None
     stream: Any = None
+    media_keys: Any = None
 
     @property
     def tokens(self) -> int:

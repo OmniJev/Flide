@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import transformers
 
+from flide import settings
 from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import Answer, ChoiceQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import Format, Plan, Read, register
@@ -494,6 +495,7 @@ class OneJev(Format):
 
         items = mmedia.check_items(getattr(request, "media", None))
         vision = None
+        media_keys = None
         if items:
             if not self.has_vision:
                 raise ValueError("this checkpoint has no vision tower; the request carries media")
@@ -503,6 +505,8 @@ class OneJev(Format):
                 raise ValueError(f"the state spells the media token {spelled[0]} in its text")
             prefix_ids, suffixes, first_prompt, vision = self._prefix_and_suffix_media(request.state, rendered, items,
                                                                                        start_vision)
+            if settings.experimental_prefix_tree or getattr(self, "_prefix_tree_media_keys", False):
+                media_keys = self._attach_media_keys(prefix_ids, vision, items)
         else:
             prefix_ids, suffixes, first_prompt = self._prefix_and_suffix_ids(request.state, rendered)
         longest = len(prefix_ids) + max(len(s) for s in suffixes)
@@ -513,7 +517,40 @@ class OneJev(Format):
             raise ValueError(f"request is {total} tokens, limit is {self.max_request_tokens}")
         data = {"rendered": rendered, "owners": owners,
                 "prompt_sha256": hashlib.sha256(first_prompt.encode()).hexdigest()}
-        return Plan(prefix_ids, suffixes, (SLOTS,), data, vision=vision, attention=self.attention)
+        return Plan(prefix_ids, suffixes, (SLOTS,), data, vision=vision, attention=self.attention,
+                    media_keys=media_keys)
+
+    def _attach_media_keys(self, prefix_ids: list[int], vision: dict | None, items: list[dict]):
+        """Compute compressed-byte content digests & block salts so RadixKVArena never aliases distinct media."""
+        if not vision or not items:
+            return None
+        types = vision.get("mm_token_type_ids")
+        if types is None:
+            return None
+        arr = types.detach().cpu().reshape(-1).numpy() if hasattr(types, "detach") else np.asarray(types).reshape(-1)
+        if len(arr) != len(prefix_ids):
+            return None
+        cuts = np.flatnonzero(np.diff(arr)) + 1
+        starts = np.concatenate(([0], cuts))
+        ends = np.concatenate((cuts, [len(arr)]))
+        spans = [(int(a), int(e), int(arr[a])) for a, e in zip(starts.tolist(), ends.tolist()) if int(arr[a]) in (1, 2)]
+        if len(spans) != len(items):
+            return None
+        try:
+            # Decline caching remote http(s) URLs (allow_urls=False) so mutable URLs never reuse stale KV/ViT entries.
+            digests = [
+                mmedia.media_digest_bytes(
+                    m, root=self.media_root, allow_paths=self.allow_local_paths, allow_urls=False
+                )[0]
+                for m in items
+            ]
+        except Exception:
+            return None
+        vision["media_digests"] = tuple(digests)
+        vision["media_spans"] = tuple(spans)
+        return mmedia.compute_media_block_keys(
+            prefix_ids, [(lo, hi, dig) for (lo, hi, _), dig in zip(spans, digests)]
+        )
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs: list[list[Any]], debug: bool = False, **_):
         rendered: list[RenderedQuestion] = plan.data["rendered"]

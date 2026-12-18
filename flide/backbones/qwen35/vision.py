@@ -16,6 +16,9 @@ module.
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
+import threading
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -229,5 +232,306 @@ class VisionGraphs:
         buf.copy_(pixels)
         g.replay()
         return out.clone()
+
+
+class VisionEmbeddingCache:
+    """Bounded LRU cache of merged vision tower embeddings keyed by `(media_digest, grid_thw)`.
+
+    Supports:
+      1. Skipping the vision tower completely on cached screenshots (both causal and bidirectional backbones).
+      2. Exact mid-image tail slicing (`get_slice(key, offset, count)`) when a RadixKVArena page cut falls inside an
+         image span, avoiding re-running ViT or corrupting patch alignment.
+    """
+
+    def __init__(self, max_bytes: int = 256 * 2 ** 20):
+        self.max_bytes = max(0, int(max_bytes))
+        self.used_bytes = 0
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[bytes, tuple], torch.Tensor] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _nbytes(t: torch.Tensor) -> int:
+        return int(t.numel() * t.element_size())
+
+    def contains(self, media_digest: bytes, grid_thw: tuple) -> bool:
+        """Read-only membership check without mutating LRU order or hit/miss telemetry."""
+        key = (bytes(media_digest), tuple(grid_thw))
+        with self._lock:
+            return key in self._entries
+
+    def get(self, media_digest: bytes, grid_thw: tuple) -> torch.Tensor | None:
+        key = (bytes(media_digest), tuple(grid_thw))
+        with self._lock:
+            val = self._entries.get(key)
+            if val is None:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return val
+
+    def get_slice(
+        self,
+        media_digest: bytes,
+        grid_thw: tuple,
+        start_row: int,
+        end_row: int | None = None,
+    ) -> torch.Tensor | None:
+        """Return rows `[start_row : end_row]` of a cached vision embedding for mid-image resume tail slicing."""
+        emb = self.get(media_digest, grid_thw)
+        if emb is None:
+            return None
+        stop = emb.shape[0] if end_row is None else int(end_row)
+        if start_row < 0 or stop > emb.shape[0] or start_row > stop:
+            raise ValueError(f"mid-image slice [{start_row}, {stop}) outside embedding of {emb.shape[0]} rows")
+        return emb[start_row:stop]
+
+    def put(self, media_digest: bytes, grid_thw: tuple, embedding: torch.Tensor) -> None:
+        if self.max_bytes <= 0:
+            return
+        nb = self._nbytes(embedding)
+        if nb > self.max_bytes:
+            return
+        key = (bytes(media_digest), tuple(grid_thw))
+        # Clone so static CUDA-graph output buffers cannot overwrite cached embeddings on the next replay.
+        stored = embedding.detach().clone()
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self.used_bytes -= self._nbytes(old)
+            while self.used_bytes + nb > self.max_bytes and self._entries:
+                _, victim = self._entries.popitem(last=False)
+                self.used_bytes -= self._nbytes(victim)
+            self._entries[key] = stored
+            self.used_bytes += nb
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self.used_bytes = 0
+
+
+def slice_mrope_positions(pos3: torch.Tensor, start: int, end: int | None = None) -> torch.Tensor:
+    """Slice `[3, P]` M-RoPE positions for a multimodal prefix resuming at token `start` through `end`."""
+    if pos3.ndim != 2 or pos3.shape[0] != 3:
+        raise ValueError(f"expected [3, P] M-RoPE positions, got shape {tuple(pos3.shape)}")
+    stop = pos3.shape[1] if end is None else int(end)
+    if start < 0 or stop > pos3.shape[1] or start > stop:
+        raise ValueError(f"M-RoPE slice [{start}, {stop}) outside prefix length {pos3.shape[1]}")
+    return pos3[:, start:stop].contiguous()
+
+
+def safe_multimodal_resume_cut(
+    matched_tokens: int,
+    media_spans: Sequence[tuple[int, int]],
+    has_vit_cache: bool,
+    page_size: int = 64,
+) -> tuple[int, tuple[int, int] | None]:
+    """Resolve a radix match position when it lands inside a `(img_lo, img_hi)` span.
+
+    - With ViT embedding cache: keeps the exact `matched_tokens` cut and returns `(img_index, tail_row_offset)` so
+      only the uncached image tail rows `[tail_row_offset:]` are sliced from the cached ViT output.
+    - Without ViT cache: iterates rollback until `cut` falls strictly outside ALL image spans (preventing multi-image
+      cascades where rolling back past image 1 lands inside image 0).
+    """
+    cut = int(matched_tokens)
+    while True:
+        hit = None
+        for idx, (lo, hi) in enumerate(media_spans):
+            if lo < cut < hi:
+                hit = (idx, lo, hi)
+                break
+        if hit is None:
+            return cut, None
+        idx, lo, _ = hit
+        if has_vit_cache:
+            return cut, (idx, cut - lo)
+        cut = (lo // page_size) * page_size
+
+
+def extract_media_spans(
+    vision: dict | None,
+    prefix_ids: Sequence[int] | None = None,
+    *,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+) -> list[tuple[int, int, int]]:
+    """Extract ordered `(lo, hi, kind)` token spans for images (`kind=1`) and videos (`kind=2`) in a prefix."""
+    if not vision:
+        return []
+    explicit = vision.get("media_spans")
+    if explicit is not None:
+        out: list[tuple[int, int, int]] = []
+        for item in explicit:
+            if len(item) == 3:
+                out.append((int(item[0]), int(item[1]), int(item[2])))
+            else:
+                out.append((int(item[0]), int(item[1]), 1))
+        return out
+
+    types = vision.get("mm_token_type_ids")
+    if types is not None:
+        arr = types.detach().cpu().reshape(-1).numpy() if hasattr(types, "detach") else np.asarray(types).reshape(-1)
+    elif prefix_ids is not None and (image_token_id is not None or video_token_id is not None):
+        ids_arr = np.asarray(prefix_ids)
+        arr = np.zeros(len(ids_arr), dtype=np.int64)
+        if image_token_id is not None:
+            arr[ids_arr == int(image_token_id)] = 1
+        if video_token_id is not None:
+            arr[ids_arr == int(video_token_id)] = 2
+    else:
+        return []
+
+    n = len(arr)
+    if n == 0:
+        return []
+    cuts = np.flatnonzero(np.diff(arr)) + 1
+    starts = np.concatenate(([0], cuts))
+    ends = np.concatenate((cuts, [n]))
+    spans: list[tuple[int, int, int]] = []
+    for a, e in zip(starts.tolist(), ends.tolist()):
+        kind = int(arr[a])
+        if kind in (1, 2):
+            spans.append((int(a), int(e), kind))
+    return spans
+
+
+def media_span_grids(
+    spans: Sequence[tuple[int, int, int]],
+    vision: dict | None,
+) -> list[tuple[int, int, int] | None]:
+    """Match each `(lo, hi, kind)` span to its `(t, h, w)` grid tuple from `vision`, or None if unavailable."""
+    if not vision or not spans:
+        return [None] * len(spans)
+    img_raw = vision.get("image_grid_thw")
+    vid_raw = vision.get("video_grid_thw")
+    img_grids = (
+        [tuple(int(x) for x in row) for row in (img_raw.tolist() if hasattr(img_raw, "tolist") else img_raw)]
+        if img_raw is not None
+        else []
+    )
+    vid_grids_raw = (
+        [tuple(int(x) for x in row) for row in (vid_raw.tolist() if hasattr(vid_raw, "tolist") else vid_raw)]
+        if vid_raw is not None
+        else []
+    )
+    n_vid_spans = sum(1 for _, _, k in spans if k == 2)
+    if vid_grids_raw and n_vid_spans == sum(t for t, _, _ in vid_grids_raw):
+        vid_grids = [(1, h, w) for t, h, w in vid_grids_raw for _ in range(t)]
+    else:
+        vid_grids = vid_grids_raw
+
+    img_i = vid_i = 0
+    out: list[tuple[int, int, int] | None] = []
+    for _, _, kind in spans:
+        if kind == 1 and img_i < len(img_grids):
+            out.append(img_grids[img_i])
+            img_i += 1
+        elif kind == 2 and vid_i < len(vid_grids):
+            out.append(vid_grids[vid_i])
+            vid_i += 1
+        else:
+            out.append(None)
+    return out
+
+
+def media_span_digests(
+    spans: Sequence[tuple[int, int, int]],
+    vision: dict | None,
+    media_keys=None,
+    page_size: int = 64,
+) -> list[bytes | None]:
+    """Return one content digest per `(lo, hi, kind)` span from `vision['media_digests']` or overlapping `media_keys`."""
+    if not spans:
+        return []
+    explicit = vision.get("media_digests") if vision else None
+    if explicit is not None and len(explicit) == len(spans):
+        return [bytes(d) if d is not None else None for d in explicit]
+    if media_keys is None:
+        return [None] * len(spans)
+
+    is_dict = isinstance(media_keys, dict)
+    out: list[bytes | None] = []
+    for lo, hi, kind in spans:
+        if hi <= lo:
+            out.append(None)
+            continue
+        b_lo = max(0, lo // page_size)
+        b_hi = max(b_lo, (hi - 1) // page_size)
+        h = hashlib.blake2b(digest_size=16)
+        h.update(f"span:{kind}:{lo}:{hi}|".encode())
+        found = False
+        for b in range(b_lo, b_hi + 1):
+            salt = media_keys.get(b, b"") if is_dict else (media_keys[b] if b < len(media_keys) else b"")
+            if salt:
+                found = True
+                h.update(f"{b}:".encode())
+                h.update(bytes(salt))
+        out.append(h.digest() if found else None)
+    return out
+
+
+def resolve_multimodal_resume(
+    matched_pos: int,
+    entry,
+    vision: dict | None,
+    prefix_ids: Sequence[int],
+    *,
+    media_keys=None,
+    vit_cache: VisionEmbeddingCache | None = None,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+    page_size: int = 64,
+) -> tuple[object, int, tuple[int, int] | None]:
+    """Validate a RadixKVArena match for a multimodal plan against its media spans and VisionEmbeddingCache.
+
+    - If `matched_pos` lands cleanly outside all media spans, returns `(entry, matched_pos, None)`.
+    - If `matched_pos` lands mid-image AND that image's embedding is resident in `vit_cache`, keeps the exact
+      `matched_pos` and returns `(entry, matched_pos, (span_idx, tail_row_offset))` for exact tail slicing.
+    - If `matched_pos` lands mid-image and is NOT in `vit_cache`, rolls back to the deepest valid `entry.states` mark
+      strictly before all overlapping image spans (or `(None, 0, None)` if none exists).
+    """
+    if entry is None or matched_pos <= 0 or not vision:
+        return entry, int(matched_pos), None
+
+    spans = extract_media_spans(
+        vision, prefix_ids, image_token_id=image_token_id, video_token_id=video_token_id
+    )
+    if not spans:
+        return entry, int(matched_pos), None
+
+    span_ranges = [(lo, hi) for lo, hi, _ in spans]
+    hit_idx = None
+    for idx, (lo, hi) in enumerate(span_ranges):
+        if lo < matched_pos < hi:
+            hit_idx = idx
+            break
+    if hit_idx is None:
+        return entry, int(matched_pos), None
+
+    digests = media_span_digests(spans, vision, media_keys=media_keys, page_size=page_size)
+    grids = media_span_grids(spans, vision)
+    has_cached = (
+        vit_cache is not None
+        and digests[hit_idx] is not None
+        and grids[hit_idx] is not None
+        and vit_cache.contains(digests[hit_idx], grids[hit_idx])
+    )
+    cut, tail_info = safe_multimodal_resume_cut(
+        matched_pos, span_ranges, has_vit_cache=has_cached, page_size=page_size
+    )
+    if cut == matched_pos:
+        return entry, cut, tail_info
+
+    # Rolled back past image span(s): locate the deepest available mark <= cut that is also strictly outside all spans.
+    states = getattr(entry, "states", None) or {}
+    candidate_marks = sorted((m for m in states if 0 < m <= cut and m % page_size == 0), reverse=True)
+    for m in candidate_marks:
+        safe_m, _ = safe_multimodal_resume_cut(m, span_ranges, has_vit_cache=False, page_size=page_size)
+        if safe_m == m:
+            return entry, m, None
+    return None, 0, None
 
 # SPDX-License-Identifier: Apache-2.0
