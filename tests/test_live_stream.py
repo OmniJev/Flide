@@ -245,6 +245,64 @@ def test_one_plan_at_a_time_and_backbones_without_saved_states(model, monkeypatc
         engine(model).run_plans([eng.format.plan(ask(CLIPS[:1], "x"))])
 
 
+class RoundGraphs:
+    """Graphs that run a round of live parts in one replay (`live_shape`, `run_live`), LiveFold's fold from each part's
+    resumed state, in a graph of 16 or 32 tokens; `rounds` records every replay's parts as (start, tokens run)."""
+
+    def __init__(self, bb):
+        self.bb, self.rounds = bb, []
+
+    def live_shape(self, parts):
+        n = sum(len(p[0]) - p[1] for p in parts)
+        return 16 if n <= 16 else 32 if n <= 32 else None
+
+    def run_live(self, parts):
+        self.rounds.append([(p[1], len(p[0]) - p[1]) for p in parts])
+        out = []
+        for tokens, start, entry, mark, media, at in parts:
+            e = [float(x) for x in tokens]
+            if media is not None:
+                rows = [a + t for a, n in media[0] for t in range(n)]
+                for r, x in zip(rows, self.bb.embed_media([media[1]])[:, 0].tolist()):
+                    e[r] = x
+            s = float(entry.states[start]["s"]) if entry is not None else 0.0
+            h, saved = {}, None
+            for r in range(start, len(tokens)):
+                s = h[r] = s * 1.0001 + e[r]
+                if r + 1 == mark:
+                    saved = ({mark: {"s": torch.tensor([s], dtype=torch.float64)}}, {})
+            out.append((torch.tensor([[h[q], h[q]] for q in at]), saved))
+        return out
+
+
+def test_parts_of_streams_run_together_each_beside_its_own_graph_length(model):
+    """Parts of different streams in one round share a replay, only with parts that alone would take the same graph;
+    a stream's later part waits for the round after; every stream reads what it reads fed alone, packed."""
+    ref = engine(model)
+    feeds = {"a": [(CLIPS[:1], False), (CLIPS[1:2], True)], "b": [(CLIPS[2:3], False), (CLIPS[3:4], True)],
+             "c": [(CLIPS[:5], False), (CLIPS[5:], True)]}
+    alone = {k: [reads(ref.run_plans([ref.format.plan(ask(c, "x" + k, end=e))])[0][0]) for c, e in f]
+             for k, f in feeds.items()}
+    eng = engine(model)
+    fake = RoundGraphs(eng.backbone)
+    eng.backbone.request_graphs = lambda: fake
+    plans = [eng.format.plan(ask(c, k, end=e)) for i in range(2) for k, f in feeds.items() for c, e in f[i:i + 1]]
+    outs, paths = eng.forward(plans, "graphs")
+    assert [reads(o) for o in outs[:3]] == [alone[k][0] for k in "abc"]
+    assert [reads(o) for o in outs[3:]] == [alone[k][1] for k in "abc"]
+    # each first part alone takes 16 tokens: a's and b's 7 share one, c's 15 fill one; the second parts share one
+    assert fake.rounds == [[(0, 7), (0, 7)], [(0, 15)], [(6, 3), (6, 3), (14, 3)]]
+    assert paths == ["graph"] * 6 and eng.live_paths == {"graph": 6, "packed": 0}
+    # two parts of one stream in one call: one round each, in order
+    fake.rounds = []
+    outs, _ = eng.forward([eng.format.plan(ask(c, "d", end=e)) for c, e in feeds["a"]], "graphs")
+    assert [reads(o) for o in outs] == alone["a"] and fake.rounds == [[(0, 7)], [(6, 3)]]
+    # a part the graphs do not take runs packed, and reads the same
+    fake.live_shape = lambda parts: None
+    out, path = eng._run_one(eng.format.plan(ask(CLIPS[:1], "e")))
+    assert reads(out) == alone["a"][0] and path == "packed"
+
+
 def test_pack_places_prefix_media_and_checks_it():
     job = Job([5, 6, 0, 9, 0, 9], [[9]], [(Read(None),)], prefix_media=(((2, 1), (4, 1)), {"clip": [1.0, 2.0]}))
     batch = pack([job], "cpu")
