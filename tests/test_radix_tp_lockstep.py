@@ -32,7 +32,7 @@ def test_tp_lockstep_broadcast_keeps_free_pages_identical_under_eviction():
 
     budget_bytes = 8 * 100   # 8 physical pages (IDs 1..8; page 0 is dump page)
     page_bytes = 100
-    rank0 = RadixKVArena(budget_bytes=budget_bytes, page_size=64, page_bytes=page_bytes)
+    rank0 = RadixKVArena(budget_bytes=budget_bytes, page_size=64, page_bytes=page_bytes, record_steps=True)
 
     ctx = mp.get_context("spawn")
     conns, procs = [], []
@@ -112,6 +112,5 @@ def test_tp_plugin_launcher_prefix_tree_kwarg_compat(monkeypatch):
         experimental_prefix_tree=True, session_mark_dtype="bf16",
     ) == "aware_ok"
     assert aware_calls == [("qwen3_5", "cpu", 2, True, "bf16")]
-
 
 # SPDX-License-Identifier: Apache-2.0
