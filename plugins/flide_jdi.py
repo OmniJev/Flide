@@ -157,7 +157,8 @@ class JDI(Template):
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
         d = Path(model_dir)
-        if f"models--{REPO.lower().replace('/', '--')}" in str(d.resolve()).lower():
+        parts = {p.lower() for p in d.resolve().parts}   # the Hub cache's models--org--name, whole (not V1.6)
+        if f"models--{REPO.lower().replace('/', '--')}" in parts:
             return True
         return (decision_config is not None and all((d / f).is_file() for f in FILES)
                 and all(decision_config.get(k) == v for k, v in DECISION_CONFIG.items())

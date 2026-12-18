@@ -17,6 +17,15 @@ A checkpoint whose decider_config.json names the reader "flexdm" (apertixai/cern
 weights, served by its release's evals/decision_index/engine_fdm.py, an adaptation of the same reader) takes the reader's
 settings from there: read twice, its token cap, the reverse threshold, the temperatures and the yes bias, and prompts of
 up to the served context (vllm.max_model_len) less one.
+
+A checkpoint whose decision-inference.json names a flex_ prompt variant (agentscope-ai/Piccolo-27B, Qwen3.5 27B) is read
+as its release's piccolo_inference.py reads it: the flex_twice variant only, every question's prompt read whole in both
+directions in the full-attention layers (the recurrent layers stay causal), so the state is read again with each question
+and nothing is shared; read twice up to 3,000 tokens, never in reverse, the plain softmax of the output head's label
+rows (temperature 1), prompts of up to 65,535 tokens. A score question of 2 to 255 described levels is read as a choice
+of the levels keyed "0", "1", ...; a noul whose criteria are exactly "yes" and "no" has them as true and false; a
+question's "option_order" (every option once) reorders a choice's options; requests or questions that carry gold,
+answers, expected or labels, or ask for thinking, are refused.
 """
 from __future__ import annotations
 
@@ -35,7 +44,7 @@ import transformers
 from safetensors import safe_open
 
 from flide import lora
-from flide.api.answers import make_choice, make_noul
+from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
@@ -52,6 +61,8 @@ SENTINEL = "@@FLEXDM_USER_CONTENT@@"
 THINKING_BLOCKS = (("<think>\n", "</think>\n\n"), ("<think>", "</think>\n\n"), ("<|channel>thought\n", "<channel|>"))
 T_CHOICE, T_CHOICE_SLOPE, T_NOUL, NOUL_BIAS = 10.9757, -1.7016, 10.732, 0.0
 READER = "flexdm"
+INFERENCE = "decision-inference.json"   # Piccolo's contract: flex_twice, the whole prompt read both ways
+SUPERVISION = ("gold", "answers", "expected", "labels")
 READ = Read("labels")
 log = logging.getLogger(__name__)
 
@@ -102,6 +113,68 @@ def _decider(model_dir: str) -> dict | None:
     return dc if isinstance(dc, dict) and dc.get("reader") == READER else None
 
 
+def _inference(model_dir: str) -> dict | None:
+    """The checkpoint's decision-inference.json when it names a flex_ prompt variant, else None."""
+    p = Path(model_dir) / INFERENCE
+    try:
+        d = json.loads(p.read_text()) if p.is_file() else None
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) and str(d.get("prompt_variant", "")).startswith("flex_") else None
+
+
+def _raw(model) -> dict:
+    """A pydantic object's keys as the request wrote them, its extra keys included."""
+    return {**{k: getattr(model, k) for k in model.model_fields_set}, **(model.model_extra or {})}
+
+
+def _piccolo_question(q) -> tuple[str, list[str], list[str], list | None]:
+    """(question text, option texts, option keys, score levels or None) as Piccolo's prepare_question and the layout's
+    render_question write a question."""
+    extra = q.model_extra or {}
+    if any(k in extra for k in SUPERVISION):
+        raise ValueError("Supervision is not an inference input")
+    raw = q.instructions if "instructions" in q.model_fields_set else ""
+    order = extra.get("option_order")
+    if q.type == "score":
+        levels = q.criteria
+        if not 2 <= len(levels) <= MAX_OPTIONS:
+            raise ValueError(f"score requires an ordered list of 2..{MAX_OPTIONS} described levels")
+        if any(not isinstance(x, str) or not x.strip() for x in levels):
+            raise ValueError("score levels must be nonempty descriptions")
+        if order is not None:
+            raise ValueError("score level order must remain the original numeric order")
+        return _txt(raw), [f"{i}: {x}" for i, x in enumerate(levels)], [str(i) for i in range(len(levels))], levels
+    if q.type == "choice":
+        crit = q.criteria
+        if order is not None:
+            if not isinstance(order, list) or len(order) != len(set(map(_key, order))) or \
+                    set(map(_key, order)) != set(crit):
+                raise ValueError("option_order must contain every criteria key exactly once")
+            crit = {k: crit[k] for k in order}
+        if not 2 <= len(crit) <= MAX_OPTIONS:
+            raise ValueError(f"options per choice: a map of 2..{MAX_OPTIONS} options is required")
+        return _txt(raw), [k if d in (None, "") else f"{k}: {_txt(d)}" for k, d in crit.items()], list(crit), None
+    if q.type == "noul":
+        crit = _raw(q.criteria) if q.criteria is not None else None
+        if crit is not None and set(crit) == {"yes", "no"}:
+            crit = {"false": crit["no"], "true": crit["yes"]}
+        if order is not None and (not isinstance(crit, dict) or not isinstance(order, list)
+                                  or len(order) != len(set(map(_key, order))) or set(map(_key, order)) != set(crit)):
+            raise ValueError("option_order must contain every criteria key exactly once")
+        crit = crit or {}
+        no, yes = crit.get("false"), crit.get("true")
+        text = NOUL_WITHOUT_INSTRUCTIONS if raw in (None, "") else _txt(raw)
+        return text, ["no" if no in (None, "") else f"no: {_txt(no)}",
+                      "yes" if yes in (None, "") else f"yes: {_txt(yes)}"], ["false", "true"], None
+    raise ValueError("Only choice, noul and ordered score are supported")
+
+
+def _key(v: Any) -> Any:
+    """An option_order entry as a set member: lists and objects (unhashable) as their JSON."""
+    return json.dumps(v, sort_keys=True) if isinstance(v, (list, dict)) else v
+
+
 def _flag(v: Any) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
 
@@ -125,7 +198,8 @@ def _common(seqs: list[list[int]]) -> int:
 
 @register("flexdm")
 class FlexDM(Format):
-    backbones = ("gemma4", "gemma4_text")   # gemma4_text: Cerno 31B v1, its text decoder alone
+    backbones = ("gemma4", "gemma4_text", "qwen3_5", "qwen3_5_text")   # gemma4_text: Cerno 31B v1, its text decoder
+    # alone; qwen3_5: Piccolo 27B
 
     def __init__(self, model_dir: str, tokenizer=None, read_twice: bool = True, twice_max_tokens: int = 3000,
                  reverse_below: float = 0.6, max_tokens: int = 131071):
@@ -144,6 +218,14 @@ class FlexDM(Format):
             self.temps = tuple(float(dc[k]) for k in ("temperature_choice", "temperature_choice_log_slope",
                                                       "temperature_noul", "noul_bias"))
             self.limit = int(dc["vllm"]["max_model_len"]) - 1
+        inf = _inference(model_dir)
+        self.both_ways = inf is not None   # every prompt its own sequence, read both ways whole
+        if inf is not None:
+            if inf.get("attention_mode") != "bidirectional_prompt" or inf.get("prompt_variant") != "flex_twice":
+                raise ValueError(f"{model_dir}: {INFERENCE} asks for attention {inf.get('attention_mode')!r}, prompt "
+                                 f"{inf.get('prompt_variant')!r}; this family reads bidirectional_prompt, flex_twice")
+            self.read_twice, self.twice_max_tokens, self.reverse_below = True, 3000, 0.0
+            self.temps, self.limit = (1.0, 0.0, 1.0, 0.0), 65535
         if not getattr(tok, "chat_template", None):
             raise ValueError(f"{model_dir}: the tokenizer has no chat template")
         kw = {"enable_thinking": False} if "enable_thinking" in tok.chat_template else {}
@@ -166,10 +248,17 @@ class FlexDM(Format):
         if self._enc(tail + "Answer: (") != self.tail + self.answer:
             raise ValueError(f"{model_dir}: the chat template's tail merges with the answer slot")
 
+    @property
+    def attention(self) -> str:
+        """Its plans' attention, which the engine reads before any plan: "blocks" when every prompt is read whole both
+        ways."""
+        return "blocks" if self.both_ways else "causal"
+
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        path = str(Path(model_dir).resolve()).lower()
-        return any(f"models--{r.lower().replace('/', '--')}" in path for r in REPOS) or _decider(model_dir) is not None
+        parts = {p.lower() for p in Path(model_dir).resolve().parts}   # the Hub cache's models--org--name, whole
+        return (any(f"models--{r.lower().replace('/', '--')}" in parts for r in REPOS)
+                or _decider(model_dir) is not None or _inference(model_dir) is not None)
 
     @classmethod
     def run_dir(cls, model_dir: str) -> str:
@@ -269,7 +358,20 @@ class FlexDM(Format):
     def plan(self, request: SystemOneRequest, **_) -> Plan:
         if getattr(request, "images", None):
             raise ValueError("images: the flexdm family reads text only")
-        rendered = [(qid, q.type, *render_question(q)) for qid, q in request.questions.items()]
+        if self.both_ways:
+            extra = request.model_extra or {}
+            if any(k in extra for k in SUPERVISION):
+                raise ValueError("Supervision is not an inference input")
+            if extra.get("enable_thinking", False) is not False:
+                raise ValueError("FlexDM probability readout requires thinking=false")
+            if not request.questions:
+                raise ValueError("Expected a complete nonempty request, not a pre-split question")
+            if "state" not in request.model_fields_set:   # the release reads payload["state"]
+                raise ValueError("a request without a state")
+            asked = [(qid, q.type, *_piccolo_question(q)) for qid, q in request.questions.items()]
+        else:
+            asked = [(qid, q.type, *render_question(q), None) for qid, q in request.questions.items()]
+        rendered = [r[:5] for r in asked]
         texts = [text for _, _, text, _, _ in rendered]
         state = render_state(request.state)
         ctx = self.head + self._enc(self.listing(texts)) + self._enc("Context:\n" + state)
@@ -281,9 +383,11 @@ class FlexDM(Format):
         first = twice if whole else once
         for piece in first:
             self._check(ctx, piece)
-        questions = [{"qid": qid, "type": kind, "text": text, "options": options, "keys": keys, "n": len(keys)}
-                     for qid, kind, text, options, keys in rendered]
+        questions = [{"qid": qid, "type": kind, "text": text, "options": options, "keys": keys, "n": len(keys),
+                      "levels": levels} for qid, kind, text, options, keys, levels in asked]
         data = {"round": 1, "ctx": ctx, "again": again if whole else None, "whole": whole, "questions": questions}
+        if self.both_ways:   # nothing shared: the state reads each question
+            return Plan([], [ctx + p for p in first], (READ,), {**data, "pieces": first}, attention="blocks")
         return self._plan(ctx, first, data)
 
     def _plan(self, ctx: list[int], pieces: list[list[int]], data: dict) -> Plan:
@@ -327,7 +431,12 @@ class FlexDM(Format):
                 probs[i] = [(a + b) / 2 for a, b in zip(probs[i], back)]
         answers = {}
         for q, p in zip(qs, probs):
-            answers[q["qid"]] = make_noul(p[1]) if q["type"] == "noul" else make_choice(q["keys"], p)
+            if q["type"] == "noul":
+                answers[q["qid"]] = make_noul(p[1])
+            elif q["type"] == "score":
+                answers[q["qid"]] = make_score(q["levels"], p)
+            else:
+                answers[q["qid"]] = make_choice(q["keys"], p)
         reversed_ = len(d.get("low", ()))
         usage = Usage(input_tokens=d.get("first_tokens", 0) + plan.tokens, output_tokens=len(qs) + reversed_)
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "flexdm",
