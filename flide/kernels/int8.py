@@ -98,9 +98,9 @@ def _mm_kernel(X, W, SX, SW, Y, WS, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN
         tl.atomic_add(WS + rm[:, None].to(tl.int64) * N + rn[None, :], acc, mask=inside, sem="relaxed")
 
 
-@triton.jit(do_not_specialize=["M"])   # the rows follow the round
+@triton.jit(do_not_specialize=["M", "NUM_SMS"])   # the rows follow the round, the SM count the card
 def _mm_tma_kernel(X, W, SX, SW, Y, WS, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constexpr,
-                   BK: tl.constexpr, GROUP: tl.constexpr, NUM_SMS: tl.constexpr, SPLIT: tl.constexpr):
+                   BK: tl.constexpr, GROUP: tl.constexpr, NUM_SMS, SPLIT: tl.constexpr):
     x_desc = tl.make_tensor_descriptor(X, shape=[M, K], strides=[sxm, 1], block_shape=[BM, BK])
     w_desc = tl.make_tensor_descriptor(W, shape=[N, K], strides=[swn, 1], block_shape=[BN, BK])
     y_desc = tl.make_tensor_descriptor(Y, shape=[M, N], strides=[sym, 1], block_shape=[BM, BN])

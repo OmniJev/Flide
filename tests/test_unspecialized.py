@@ -20,6 +20,10 @@ WANT = {   # module: {kernel: the arguments that follow the round}
     "flide.kernels.attention_gl": {"_attention_gl": {"sqr_c"}},
     "flide.kernels.attention_gl120": {"_attention_gl120": {"sqr_c"}},
     "flide.backbones.qwen2.ops": {"_cached_kv": {"C"}},
+    # the SM count follows the card: one bundle serves every card of an architecture, whatever its SM count
+    "flide.kernels.invariant": {"_mm_tma_kernel": {"M", "NUM_SMS"}},
+    "flide.kernels.fp8_invariant": {"_mm_tma_kernel": {"M", "NUM_SMS"}},
+    "flide.kernels.int8": {"_mm_tma_kernel": {"M", "NUM_SMS"}},
 }
 
 

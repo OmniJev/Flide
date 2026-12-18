@@ -46,9 +46,9 @@ def _mm_kernel(X, W, SX, SW, Y, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl
     tl.store(Y + rm[:, None] * sym + rn[None, :], y.to(Y.dtype.element_ty), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
 
-@triton.jit(do_not_specialize=["M"])   # the rows follow the round
+@triton.jit(do_not_specialize=["M", "NUM_SMS"])   # the rows follow the round, the SM count the card
 def _mm_tma_kernel(X, W, SX, SW, Y, M, N, K, sxm, swn, sym, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                   GROUP: tl.constexpr, NUM_SMS: tl.constexpr):
+                   GROUP: tl.constexpr, NUM_SMS):
     x_desc = tl.make_tensor_descriptor(X, shape=[M, K], strides=[sxm, 1], block_shape=[BM, BK])
     w_desc = tl.make_tensor_descriptor(W, shape=[N, K], strides=[swn, 1], block_shape=[BN, BK])
     y_desc = tl.make_tensor_descriptor(Y, shape=[M, N], strides=[sym, 1], block_shape=[BM, BN])
