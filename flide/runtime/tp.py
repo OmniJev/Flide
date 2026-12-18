@@ -29,6 +29,7 @@ from ..backbones.parallel import RowParallel, capture_mode, split, world  # noqa
 from ..kernels import launcher
 from . import kcache
 from ..backbones.pack import pack
+from .radix_arena import StepPlan
 
 log = logging.getLogger("flide.tp")
 GROUP = "flide.tp"   # entry points: a device type's tensor-parallel launcher, from its backbone plugin
@@ -165,8 +166,6 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
                 if target == "bb" and name == "forward":
                     bb.forward(pack(args[0], bb.device), **kwargs)
                 elif target == "bb" and name == "radix_apply_step_plan":
-                    from .radix_arena import StepPlan
-
                     raw = args[0]
                     ops, pt, wp, ms = raw[:4]
                     step_id = int(raw[4]) if len(raw) > 4 else 0

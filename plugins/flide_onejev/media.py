@@ -20,7 +20,9 @@ import io
 import math
 import re
 import struct
+import threading
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -82,7 +84,7 @@ def check_items(media: Any) -> list[dict]:
     return out
 
 
-def _decode(raw: bytes):
+def decode(raw: bytes):
     try:
         with Image.open(io.BytesIO(raw)) as im:
             return im.convert("RGB")
@@ -90,12 +92,56 @@ def _decode(raw: bytes):
         raise MediaError(f"not a readable image ({type(exc).__name__})") from None
 
 
+def digest(raw: bytes) -> bytes:
+    """The 128-bit blake2b digest of a picture's bytes, as sent: the prefix tree's key for it (`media_digest_bytes`)."""
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+class Pictures:
+    """Pictures as the image processor reads them (`OneJev._rgb_image`: uint8 pixels, the size it resizes them to, the
+    grid), by the digest of the bytes they came as, so a burst of requests on one picture decodes it once. The least
+    recently used go first past `max_bytes` of pixels; one planner thread's lookup never sees another's half-made entry.
+    Read only: the backbone copies the pixels to the device (`vision.pixels`)."""
+
+    def __init__(self, max_bytes: int = 64 * 2 ** 20):
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._items: OrderedDict[bytes, tuple] = OrderedDict()
+        self._bytes = 0
+
+    def get(self, key: bytes):
+        with self._lock:
+            got = self._items.get(key)
+            if got is not None:
+                self._items.move_to_end(key)
+            return got
+
+    def put(self, key: bytes, value: tuple) -> None:
+        size = value[0].numel() * value[0].element_size()
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= old[0].numel() * old[0].element_size()
+            self._items[key] = value
+            self._bytes += size
+            while self._bytes > self.max_bytes:
+                _, gone = self._items.popitem(last=False)
+                self._bytes -= gone[0].numel() * gone[0].element_size()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
+
 def open_image(ref: Any, root: str | Path | None = None, allow_paths: bool = True, timeout: float = 20.0,
                allow_urls: bool = False):
     """One RGB PIL image from base64 data, a path, a URL or a PIL image (or a dict holding one of those)."""
     if isinstance(ref, dict):
         if "data" in ref:
-            return _decode(media_bytes(str(ref["data"])))
+            return decode(media_bytes(str(ref["data"])))
         for key in ("image", "url", "path"):
             if key in ref:
                 return open_image(ref[key], root, allow_paths, timeout, allow_urls)
@@ -106,7 +152,7 @@ def open_image(ref: Any, root: str | Path | None = None, allow_paths: bool = Tru
         raise MediaError(f"unsupported image reference of type {type(ref).__name__}")
     cap = settings.max_media_bytes
     if ref.startswith("data:"):
-        return _decode(media_bytes(ref))
+        return decode(media_bytes(ref))
     if ref.startswith(("http://", "https://")):
         if not allow_urls:
             raise MediaError("media URLs are not fetched by this server; send base64 data")
@@ -118,7 +164,7 @@ def open_image(ref: Any, root: str | Path | None = None, allow_paths: bool = Tru
             raise MediaError(f"could not fetch {ref!r}: {exc}") from None
         if len(raw) > cap:
             raise MediaError(f"{ref!r} is larger than {cap / 2 ** 20:g} MiB")
-        return _decode(raw)
+        return decode(raw)
     if not allow_paths:
         raise MediaError("local paths are not accepted by this server; send base64 data")
     p = Path(ref)
@@ -133,7 +179,7 @@ def open_image(ref: Any, root: str | Path | None = None, allow_paths: bool = Tru
         raw = p.read_bytes()
     except OSError as exc:
         raise MediaError(f"could not read {ref!r}: {exc.strerror or exc}") from None
-    return _decode(raw)
+    return decode(raw)
 
 
 def load(media: Sequence[dict], root: str | Path | None = None, allow_paths: bool = True, allow_urls: bool = False):
@@ -248,7 +294,7 @@ def media_digest_bytes(
             return h.digest(), first_sz
         if "data" in ref:
             raw = media_bytes(str(ref["data"]))
-            return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+            return digest(raw), lazy_image_size(raw)
         for key in ("image", "url", "path"):
             if key in ref:
                 return media_digest_bytes(ref[key], root=root, allow_paths=allow_paths, allow_urls=allow_urls)
@@ -266,12 +312,12 @@ def media_digest_bytes(
         if nbytes > cap:
             raise MediaError(f"media payload is larger than {cap / 2 ** 20:g} MiB")
         raw = bytes(ref)
-        return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+        return digest(raw), lazy_image_size(raw)
 
     if isinstance(ref, str):
         if ref.startswith("data:"):
             raw = media_bytes(ref)
-            return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+            return digest(raw), lazy_image_size(raw)
         if ref.startswith(("http://", "https://")):
             if not allow_urls:
                 raise MediaError("media URLs are not fetched by this server; send base64 data")
@@ -291,7 +337,7 @@ def media_digest_bytes(
             raw = p.read_bytes()
         except OSError as exc:
             raise MediaError(f"could not read {ref!r}: {exc.strerror or exc}") from None
-        return hashlib.blake2b(raw, digest_size=16).digest(), lazy_image_size(raw)
+        return digest(raw), lazy_image_size(raw)
 
     raise MediaError(f"cannot hash media reference of type {type(ref).__name__}")
 

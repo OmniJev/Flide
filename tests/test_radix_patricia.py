@@ -139,9 +139,8 @@ def test_patricia_5k_lookup_is_sub_millisecond():
         assert h.matched_tokens == 5120
         arena.unpin_on_event(h)
     us_per_lookup = (time.perf_counter() - t0) * 1e6 / iters
-    # Under coverage.py line tracing (sys.gettrace() != None), allow 1500 us; untraced runs at ~6-20 us.
+    # Under coverage.py line tracing (sys.gettrace() != None), allow 1500 us; untraced runs take about 6 to 20 us.
     ceiling = 1500.0 if sys.gettrace() is not None else 250.0
     assert us_per_lookup < ceiling, f"Patricia lookup too slow: {us_per_lookup:.1f} us (limit {ceiling})"
-
 
 # SPDX-License-Identifier: Apache-2.0
