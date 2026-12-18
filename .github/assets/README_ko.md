@@ -36,6 +36,7 @@
 
 ## 🔥 뉴스
 
+- ⚡ **2026-12-18** Flide 0.2.5에서 [d3 v3.1](https://huggingface.co/vllm-sr/d3), [APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2), [Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B), [oenogarum](https://huggingface.co/plantwaterer/oenogarum), [munku](https://huggingface.co/plantwaterer/munku), [PKU-KCL-Meteor](https://docs.flide.org/models/meteor/), [Stealth Sheep](https://docs.flide.org/models/stealth_sheep/)와 더 빨라진 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 라이브 스트림을 지원해 각 릴리스보다 최대 8.5배 빠릅니다.
 - 🧩 **2026-12-10** Flide 0.2.4에서 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4), [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)를 지원해 각 릴리스보다 최대 9.4배 빠르고, [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)는 vLLM보다 최대 7.4배 빠릅니다.
 - 🧩 **2026-12-07** Flide 0.2.3에서 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb)와 FunAudioLLM의 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)를 지원해 vLLM보다 각각 최대 7.2배, 5.5배 빠릅니다.
 - 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
@@ -106,6 +107,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 |---|---|---:|---:|---:|
 | [Ainvest-Decision](https://huggingface.co/Ainvest-World/Ainvest-Decision-27b-v1.0) | 텍스트 | 1.4× | 1.3× | 1.3× |
 | [AJev](https://huggingface.co/andyzhang232/ajev-gemma4-12b-lora7) | 텍스트 | 3.7× | 9.3× | 2.6× |
+| [APUS Reflex](https://huggingface.co/apus-ailab/APUS_Reflex2.2) | 텍스트 | 1.2× | 2.5× | 1.1× |
 | [AutoTrust](https://huggingface.co/collections/autotrust/autotrust-decision-models-6ada7050d1462de6733b7f98) | 텍스트, 이미지 | ~3.2× | ~7.6× | ~1.6× |
 | [Bespoke-Nimble](https://huggingface.co/bespokelabs/Nimble-v4-max) | 텍스트 | ~2.1× | ~1.8× | ~1.5× |
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | 텍스트 | ~3.3× | ~8.1× | ~1.1× |
@@ -113,11 +115,11 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | 텍스트, 이미지 | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | 텍스트 | 1.4× | 2.0× | 1.4× |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | 텍스트, 이미지, 오디오 | ~1.8× | ~1.3× | ~1.2× |
-| [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | 텍스트, 이미지 | ~5.1× | ~2.4× | ~1.8× |
+| [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | 텍스트, 이미지 | ~4.5× | ~2.2× | ~1.7× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | 텍스트 | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | 텍스트 | 4.5× | 5.9× | 2.8× |
 | [Drex](https://huggingface.co/nace-ai/drex-v2.0) | 텍스트, 이미지 | ~2.8× | ~6.2× | ~1.5× |
-| [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | 텍스트 | ~1.2× | ~1.7× | ~2.1× |
+| [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | 텍스트 | ~1.2× | ~1.6× | ~1.9× |
 | [Gemma 4](https://huggingface.co/collections/google/gemma-4-69ce8ad93186d46744cb42f1) | 텍스트, 이미지 | ~1.3× | ~1.7× | ~1.0× |
 | [GLiDE](https://huggingface.co/collections/fastino/glide-6ada5467fb7eb6ac014fcc4b) | 텍스트, 이미지 | ~4.1× | ~1.6× | ~1.6× |
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | 텍스트, 이미지 | 4.4× | | 1.5× |
@@ -132,14 +134,16 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [KnowLine](https://huggingface.co/PelaAI/KnowLine-35B-A3B-Gen1.5) | 텍스트, 이미지 | ~1.5× | ~4.3× | ~1.4× |
 | [kudhab](https://huggingface.co/plantwaterer/kudhab) | 텍스트 | 1.1× | 1.2× | 1.1× |
 | [Linne](https://huggingface.co/collections/PNPM244/decision-model-6ad363fb3351cecf1112a5a8) | 텍스트 | 2.3× | 8.6× | 1.2× |
-| [liquamen](https://huggingface.co/plantwaterer/liquamen) | 텍스트 | 1.7× | 1.9× | 1.7× |
+| [liquamen](https://huggingface.co/plantwaterer/liquamen) | 텍스트 | ~1.7× | ~1.9× | ~1.7× |
 | [Logits Sigma](https://huggingface.co/logitshq/Logits-Sigma-1) | 텍스트 | 1.1× | 1.4× | 1.0× |
 | [Lumma](https://huggingface.co/collections/FrontiersMind/lumma-decision-models-6ab6356434b3db6856ec7ae6) | 텍스트, 이미지 | 1.7× | 7.1× | 1.2× |
 | [Lychee](https://huggingface.co/LycheeAI/Lychee-27B) | 텍스트 | 1.4× | 1.5× | 1.4× |
 | [mammoth](https://huggingface.co/baselabs/mammoth-1) | 텍스트, 이미지 | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | 텍스트 | 1.6× | 8.5× | 1.8× |
+| [munku](https://huggingface.co/plantwaterer/munku) | 텍스트 | 1.8× | 1.9× | 1.7× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | 텍스트, 이미지, 동영상 | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | 텍스트 | 4.2× | 5.0× | ~1.5× |
+| [PKU-KCL-Meteor-v1.5-0.8B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B), [PKU-KCL-Meteor-v1.5-2B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-2B) | 텍스트 | ~5.5× | ~1.8× | ~1.8× |
 | [pplx-decider](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) | 텍스트, 이미지 | ~2.2× | ~1.4× | ~1.3× |
 | [Quyet](https://huggingface.co/collections/chinhnc/quyet-10-6ac1b597a9a6a6806bb01fa6) | 텍스트 | ~3.9× | ~7.1× | ~1.6× |
 | [Qwen-Audio-3.1-Jev](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev), [Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) | 오디오 | | | |
@@ -150,6 +154,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [Senova](https://huggingface.co/WangSenQWQ/Senova-4B) | 텍스트 | 3.1× | 28.1× | 1.2× |
 | [Sieve](https://huggingface.co/collections/sthanika-ai/sieve-6abb93a61dd495f69811c586) | 텍스트 | ~2.1× | ~6.0× | ~2.2× |
 | [StartLux](https://huggingface.co/collections/startlux-models/startlux-decision-v11-instant-6aca8158623e8e001724cc82) | 텍스트 | 2.6× | 1.1× | 1.2× |
+| [stealth-sheep-2b-release](https://huggingface.co/yabel/stealth-sheep-2b-release) | 텍스트, 이미지 | 4.7× | 2.3× | 1.7× |
 | [Strands Decider](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611) | 텍스트, 이미지 | ~3.3× | ~2.4× | ~1.9× |
 | [SynACK Decide](https://huggingface.co/SkyPanther/synack-decide-26b-a4b) | 텍스트 | 3.3× | 11.9× | 3.0× |
 | [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d) | 텍스트, 이미지 | ~6.2× | ~4.2× | ~2.5× |
@@ -164,6 +169,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | 옵션 | 설명 |
 |---|---|
 | `--session-cache-gb 40` | 이전 요청의 상태를 보관해, 에이전트의 다음 단계는 새로 추가된 부분만 읽습니다 |
+| `--prefix-tree` | Qwen3.5 요청이 함께 쓰는 접두부를 한 번만 계산해 접두 트리로 실행합니다(실험 기능) |
 | `--batch-invariant` | 어떤 요청과 함께 배치되어도 같은 요청은 비트 단위로 같은 결과를 냅니다. 속도는 조금 느려집니다 |
 | `--quantize fp8` | NVIDIA Ada, Hopper, Blackwell GPU에서 Qwen2.5, Qwen3, Qwen3.5, Gemma 4를 FP8로 실행합니다 |
 | `--quantize int8` | NVIDIA Ampere 이후 GPU와 AMD Instinct GPU에서 Qwen2.5, Qwen3, Qwen3.5, Gemma 4를 int8로 실행합니다. `--batch-invariant`를 함께 쓰면 어떤 부하에서도 비트 단위로 같은 결과를 냅니다 |

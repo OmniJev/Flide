@@ -36,6 +36,7 @@
 
 ## 🔥 News
 
+- ⚡ **2026-12-18** We added [d3 v3.1](https://huggingface.co/vllm-sr/d3), [APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2), [Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B), [oenogarum](https://huggingface.co/plantwaterer/oenogarum), [munku](https://huggingface.co/plantwaterer/munku), [PKU-KCL-Meteor](https://docs.flide.org/models/meteor/), [Stealth Sheep](https://docs.flide.org/models/stealth_sheep/) and faster [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) live streams in Flide 0.2.5, up to 8.5 times as fast as their releases.
 - 🧩 **2026-12-10** We added [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4) and [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3) in Flide 0.2.4, up to 9.4 times as fast as their releases, and [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), up to 7.4 times as fast as vLLM.
 - 🧩 **2026-12-07** We added [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) and FunAudioLLM's [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) in Flide 0.2.3, up to 7.2 and 5.5 times as fast as vLLM.
 - 🎧 **2026-12-01** We added audio in Flide 0.2.2 with LiquidAI's [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) and [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), and the [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) models.
@@ -106,6 +107,7 @@ The last three columns say how much faster Flide answers one request than the en
 |---|---|---:|---:|---:|
 | [Ainvest-Decision](https://huggingface.co/Ainvest-World/Ainvest-Decision-27b-v1.0) | text | 1.4× | 1.3× | 1.3× |
 | [AJev](https://huggingface.co/andyzhang232/ajev-gemma4-12b-lora7) | text | 3.7× | 9.3× | 2.6× |
+| [APUS Reflex](https://huggingface.co/apus-ailab/APUS_Reflex2.2) | text | 1.2× | 2.5× | 1.1× |
 | [AutoTrust](https://huggingface.co/collections/autotrust/autotrust-decision-models-6ada7050d1462de6733b7f98) | text, images | ~3.2× | ~7.6× | ~1.6× |
 | [Bespoke-Nimble](https://huggingface.co/bespokelabs/Nimble-v4-max) | text | ~2.1× | ~1.8× | ~1.5× |
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | text | ~3.3× | ~8.1× | ~1.1× |
@@ -113,11 +115,11 @@ The last three columns say how much faster Flide answers one request than the en
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | text, images | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | text | 1.4× | 2.0× | 1.4× |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | text, images, audio | ~1.8× | ~1.3× | ~1.2× |
-| [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | text, images | ~5.1× | ~2.4× | ~1.8× |
+| [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | text, images | ~4.5× | ~2.2× | ~1.7× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | text | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | text | 4.5× | 5.9× | 2.8× |
 | [Drex](https://huggingface.co/nace-ai/drex-v2.0) | text, images | ~2.8× | ~6.2× | ~1.5× |
-| [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | text | ~1.2× | ~1.7× | ~2.1× |
+| [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | text | ~1.2× | ~1.6× | ~1.9× |
 | [Gemma 4](https://huggingface.co/collections/google/gemma-4-69ce8ad93186d46744cb42f1) | text, images | ~1.3× | ~1.7× | ~1.0× |
 | [GLiDE](https://huggingface.co/collections/fastino/glide-6ada5467fb7eb6ac014fcc4b) | text, images | ~4.1× | ~1.6× | ~1.6× |
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | text, images | 4.4× | | 1.5× |
@@ -132,14 +134,16 @@ The last three columns say how much faster Flide answers one request than the en
 | [KnowLine](https://huggingface.co/PelaAI/KnowLine-35B-A3B-Gen1.5) | text, images | ~1.5× | ~4.3× | ~1.4× |
 | [kudhab](https://huggingface.co/plantwaterer/kudhab) | text | 1.1× | 1.2× | 1.1× |
 | [Linne](https://huggingface.co/collections/PNPM244/decision-model-6ad363fb3351cecf1112a5a8) | text | 2.3× | 8.6× | 1.2× |
-| [liquamen](https://huggingface.co/plantwaterer/liquamen) | text | 1.7× | 1.9× | 1.7× |
+| [liquamen](https://huggingface.co/plantwaterer/liquamen) | text | ~1.7× | ~1.9× | ~1.7× |
 | [Logits Sigma](https://huggingface.co/logitshq/Logits-Sigma-1) | text | 1.1× | 1.4× | 1.0× |
 | [Lumma](https://huggingface.co/collections/FrontiersMind/lumma-decision-models-6ab6356434b3db6856ec7ae6) | text, images | 1.7× | 7.1× | 1.2× |
 | [Lychee](https://huggingface.co/LycheeAI/Lychee-27B) | text | 1.4× | 1.5× | 1.4× |
 | [mammoth](https://huggingface.co/baselabs/mammoth-1) | text, images | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | text | 1.6× | 8.5× | 1.8× |
+| [munku](https://huggingface.co/plantwaterer/munku) | text | 1.8× | 1.9× | 1.7× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | text, images, video | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | text | 4.2× | 5.0× | ~1.5× |
+| [PKU-KCL-Meteor-v1.5-0.8B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B), [PKU-KCL-Meteor-v1.5-2B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-2B) | text | ~5.5× | ~1.8× | ~1.8× |
 | [pplx-decider](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) | text, images | ~2.2× | ~1.4× | ~1.3× |
 | [Quyet](https://huggingface.co/collections/chinhnc/quyet-10-6ac1b597a9a6a6806bb01fa6) | text | ~3.9× | ~7.1× | ~1.6× |
 | [Qwen-Audio-3.1-Jev](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev), [Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) | audio | | | |
@@ -150,6 +154,7 @@ The last three columns say how much faster Flide answers one request than the en
 | [Senova](https://huggingface.co/WangSenQWQ/Senova-4B) | text | 3.1× | 28.1× | 1.2× |
 | [Sieve](https://huggingface.co/collections/sthanika-ai/sieve-6abb93a61dd495f69811c586) | text | ~2.1× | ~6.0× | ~2.2× |
 | [StartLux](https://huggingface.co/collections/startlux-models/startlux-decision-v11-instant-6aca8158623e8e001724cc82) | text | 2.6× | 1.1× | 1.2× |
+| [stealth-sheep-2b-release](https://huggingface.co/yabel/stealth-sheep-2b-release) | text, images | 4.7× | 2.3× | 1.7× |
 | [Strands Decider](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611) | text, images | ~3.3× | ~2.4× | ~1.9× |
 | [SynACK Decide](https://huggingface.co/SkyPanther/synack-decide-26b-a4b) | text | 3.3× | 11.9× | 3.0× |
 | [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d) | text, images | ~6.2× | ~4.2× | ~2.5× |
@@ -164,31 +169,11 @@ The last three columns say how much faster Flide answers one request than the en
 | Option | What it does |
 |---|---|
 | `--session-cache-gb 40` | keeps the states of earlier requests, so an agent's next step reads only what is new |
-| `--experimental-prefix-tree` | `[experimental]` opt-in single-pass prefix-tree forking and Patricia `RadixKVArena` (default off; bit-exact FP32 checkpoints; leaves default 2-span kernels untouched) |
-| `--session-mark-dtype bf16` | `[experimental]` halves Gated DeltaNet checkpoint HBM under `--experimental-prefix-tree` (default `fp32` for bit-exactness; refused with `--batch-invariant`) |
+| `--prefix-tree` | runs a prefix that Qwen3.5 requests share once, as a tree (experimental) |
 | `--batch-invariant` | the same bits for a request whatever it is batched with, at some cost in speed |
 | `--quantize fp8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in FP8 on NVIDIA Ada, Hopper and Blackwell GPUs |
 | `--quantize int8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in int8 on NVIDIA Ampere and later GPUs and on AMD Instinct GPUs, with `--batch-invariant` the same bits at any load |
 | `--frontends 2` | HTTP, rendering and tokenizing in two processes of their own, for many clients |
-
-### Experimental: Prefix-Tree Forking & Patricia `RadixKVArena`
-
-Pass `--experimental-prefix-tree` (optionally with `--session-mark-dtype bf16`) to enable opt-in multi-level prefix-tree forking and a Patricia-compressed `RadixKVArena`:
-
-```bash
-flide serve OmniJev/OneJev1.6-4B --session-cache-gb 16 --experimental-prefix-tree
-flide serve OmniJev/OneJev1.6-4B --session-cache-gb 16 --experimental-prefix-tree --session-mark-dtype bf16
-```
-
-- **Default path untouched:** With the flag off, Flide runs its unchanged 2-span kernels and `/v1/models` omits any experimental metadata.
-- **Single-pass tree forking & CUDA graphs:** Shared system prompts, rubrics, and document trunks across concurrent requests execute once in static CUDA-graphed `("tree", T)` / `("mtree", T)` buckets backed by fixed paged KV buffers (`attention_tree.py` + `gdn.flat`; static fallback pools in default `Engine` compat mode, with lazy CUDA VMM pools via `LazyArenaBuffer` activated when `attach_layers()` is configured).
-- **Hybrid Patricia `RadixKVArena`:** Full-attention KV pages deduplicate per 64-token block while Gated DeltaNet recurrent checkpoints (`fp32` default; optional `bf16` halves mark HBM) sit at page boundaries and are evicted via scan-resistant SLRU.
-- **Multimodal prefix resume:** Images and videos salt every overlapping block hash via content digests (`media_keys`, skipping remote `http(s)` URLs to avoid stale caching of mutable URLs) and cache merged vision embeddings in `VisionEmbeddingCache`, skipping repeated ViT runs on cached screenshots with zero cross-image aliasing.
-- **Measured on NVIDIA H100 80GB (`BF16`, `DecisionX v0.4`):**
-  - `OneJev1.6-0.8B` W4 shared-rubric burst (`cuda_graphs=True`): cold `527.8` → `620.6 d/s` (`1.18×`, `1× tree` vs `8× sflat`), warm 8 new docs `715.4` → `870.1 d/s` (`1.22×`), warm same 8 docs `829.0` → `887.7 d/s` (`1.07×`, `0` flips in `fp32`); cache stays flat at `104.7 MB` `fp32` (`-88.3%` vs `893.2 MB` cold, `-94.1%` / `16.9×` smaller vs `1,767.0 MB` after warm new burst; `95.3 MB` in `bf16`).
-  - `OneJev1.6-4B` W4 shared-rubric burst (`cuda_graphs=True`): cold `179.8` → `186.1 d/s` (`1.04×`), warm 8 new docs `297.3` → `306.9 d/s` (`1.03×`, `0` flips), warm same 8 docs `383.4` → `306.6 d/s` (`0.80×` because only the shared rubric trunk is cached); cache stays flat at `278.4 MB` `fp32` (`-88.3%` vs `2,374.8 MB` cold, `-94.1%` / `16.9×` smaller vs `4,698.6 MB` after warm new burst; `253.2 MB` in `bf16`); W5 8-step agent HBM cut `3.0×` (`2,218 MB` → `1,012 MB` `fp32`, `735 MB` `bf16`, `0` flips); live multimodal W6 `0.000000` max diff (`0` flips).
-  - `kev-27b`: W5 8-step agent loop `1.42×` faster (`1,321 ms` → `929 ms`, `0.0000` max diff in `fp32`, `0` flips); W4 warm `365.1 d/s` (`41.99×` vs `8.7 d/s` cold eager; matches `369.6 d/s` warm flat cache).
-  - Live HTTP `DecisionX v0.4` (`OneJev1.6-4B`, `W1–W6`, 36 bundles / 330 questions): Gate 1 passed (`max TVD = 0.004985`, `0` flips), Gate 2 `100%` accuracy (`0.00121` Brier).
 
 ## License
 

@@ -36,6 +36,7 @@
 
 ## 🔥 ニュース
 
+- ⚡ **2026-12-18** Flide 0.2.5 で [d3 v3.1](https://huggingface.co/vllm-sr/d3)、[APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2)、[Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B)、[oenogarum](https://huggingface.co/plantwaterer/oenogarum)、[munku](https://huggingface.co/plantwaterer/munku)、[PKU-KCL-Meteor](https://docs.flide.org/models/meteor/)、[Stealth Sheep](https://docs.flide.org/models/stealth_sheep/) と、より速い [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) のライブストリームに対応し、それぞれのリリース版より最大 8.5 倍速くなりました。
 - 🧩 **2026-12-10** Flide 0.2.4 で [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d)、[cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304)、[Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4)、[Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3) に対応し、それぞれのリリース版より最大 9.4 倍速くなりました。[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) は vLLM より最大 7.4 倍速くなりました。
 - 🧩 **2026-12-07** Flide 0.2.3 で [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) と FunAudioLLM の [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) に対応し、vLLM よりそれぞれ最大 7.2 倍と 5.5 倍速くなりました。
 - 🎧 **2026-12-01** Flide 0.2.2 で音声に対応し、LiquidAI の [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) と [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)、そして [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) のモデルが使えるようになりました。
@@ -106,6 +107,7 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 |---|---|---:|---:|---:|
 | [Ainvest-Decision](https://huggingface.co/Ainvest-World/Ainvest-Decision-27b-v1.0) | テキスト | 1.4× | 1.3× | 1.3× |
 | [AJev](https://huggingface.co/andyzhang232/ajev-gemma4-12b-lora7) | テキスト | 3.7× | 9.3× | 2.6× |
+| [APUS Reflex](https://huggingface.co/apus-ailab/APUS_Reflex2.2) | テキスト | 1.2× | 2.5× | 1.1× |
 | [AutoTrust](https://huggingface.co/collections/autotrust/autotrust-decision-models-6ada7050d1462de6733b7f98) | テキスト、画像 | ~3.2× | ~7.6× | ~1.6× |
 | [Bespoke-Nimble](https://huggingface.co/bespokelabs/Nimble-v4-max) | テキスト | ~2.1× | ~1.8× | ~1.5× |
 | [cerno](https://huggingface.co/apertixai/cerno-27b) | テキスト | ~3.3× | ~8.1× | ~1.1× |
@@ -113,11 +115,11 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 | [Clef](https://huggingface.co/collections/Cloudflare/clef-6ac429cac15d70ee2af5d1c6) | テキスト、画像 | ~1.8× | ~1.3× | ~1.2× |
 | [Copernicus](https://huggingface.co/Poindexter-Labs/Copernicus-31B) | テキスト | 1.4× | 2.0× | 1.4× |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-3B](https://huggingface.co/LiquidAI/d1-3B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) | テキスト、画像、音声 | ~1.8× | ~1.3× | ~1.2× |
-| [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | テキスト、画像 | ~5.1× | ~2.4× | ~1.8× |
+| [d3](https://huggingface.co/collections/vllm-sr/decision-30-6aca5f47b0d942380f6e4a64) | テキスト、画像 | ~4.5× | ~2.2× | ~1.7× |
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | テキスト | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | テキスト | 4.5× | 5.9× | 2.8× |
 | [Drex](https://huggingface.co/nace-ai/drex-v2.0) | テキスト、画像 | ~2.8× | ~6.2× | ~1.5× |
-| [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | テキスト | ~1.2× | ~1.7× | ~2.1× |
+| [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | テキスト | ~1.2× | ~1.6× | ~1.9× |
 | [Gemma 4](https://huggingface.co/collections/google/gemma-4-69ce8ad93186d46744cb42f1) | テキスト、画像 | ~1.3× | ~1.7× | ~1.0× |
 | [GLiDE](https://huggingface.co/collections/fastino/glide-6ada5467fb7eb6ac014fcc4b) | テキスト、画像 | ~4.1× | ~1.6× | ~1.6× |
 | [Intern-Decision](https://huggingface.co/collections/internlm/intern-decision-6ab75776af19ca84df0bc004) | テキスト、画像 | 4.4× | | 1.5× |
@@ -132,14 +134,16 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 | [KnowLine](https://huggingface.co/PelaAI/KnowLine-35B-A3B-Gen1.5) | テキスト、画像 | ~1.5× | ~4.3× | ~1.4× |
 | [kudhab](https://huggingface.co/plantwaterer/kudhab) | テキスト | 1.1× | 1.2× | 1.1× |
 | [Linne](https://huggingface.co/collections/PNPM244/decision-model-6ad363fb3351cecf1112a5a8) | テキスト | 2.3× | 8.6× | 1.2× |
-| [liquamen](https://huggingface.co/plantwaterer/liquamen) | テキスト | 1.7× | 1.9× | 1.7× |
+| [liquamen](https://huggingface.co/plantwaterer/liquamen) | テキスト | ~1.7× | ~1.9× | ~1.7× |
 | [Logits Sigma](https://huggingface.co/logitshq/Logits-Sigma-1) | テキスト | 1.1× | 1.4× | 1.0× |
 | [Lumma](https://huggingface.co/collections/FrontiersMind/lumma-decision-models-6ab6356434b3db6856ec7ae6) | テキスト、画像 | 1.7× | 7.1× | 1.2× |
 | [Lychee](https://huggingface.co/LycheeAI/Lychee-27B) | テキスト | 1.4× | 1.5× | 1.4× |
 | [mammoth](https://huggingface.co/baselabs/mammoth-1) | テキスト、画像 | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | テキスト | 1.6× | 8.5× | 1.8× |
+| [munku](https://huggingface.co/plantwaterer/munku) | テキスト | 1.8× | 1.9× | 1.7× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | テキスト、画像、動画 | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | テキスト | 4.2× | 5.0× | ~1.5× |
+| [PKU-KCL-Meteor-v1.5-0.8B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B), [PKU-KCL-Meteor-v1.5-2B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-2B) | テキスト | ~5.5× | ~1.8× | ~1.8× |
 | [pplx-decider](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) | テキスト、画像 | ~2.2× | ~1.4× | ~1.3× |
 | [Quyet](https://huggingface.co/collections/chinhnc/quyet-10-6ac1b597a9a6a6806bb01fa6) | テキスト | ~3.9× | ~7.1× | ~1.6× |
 | [Qwen-Audio-3.1-Jev](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev), [Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) | 音声 | | | |
@@ -150,6 +154,7 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 | [Senova](https://huggingface.co/WangSenQWQ/Senova-4B) | テキスト | 3.1× | 28.1× | 1.2× |
 | [Sieve](https://huggingface.co/collections/sthanika-ai/sieve-6abb93a61dd495f69811c586) | テキスト | ~2.1× | ~6.0× | ~2.2× |
 | [StartLux](https://huggingface.co/collections/startlux-models/startlux-decision-v11-instant-6aca8158623e8e001724cc82) | テキスト | 2.6× | 1.1× | 1.2× |
+| [stealth-sheep-2b-release](https://huggingface.co/yabel/stealth-sheep-2b-release) | テキスト、画像 | 4.7× | 2.3× | 1.7× |
 | [Strands Decider](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611) | テキスト、画像 | ~3.3× | ~2.4× | ~1.9× |
 | [SynACK Decide](https://huggingface.co/SkyPanther/synack-decide-26b-a4b) | テキスト | 3.3× | 11.9× | 3.0× |
 | [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d) | テキスト、画像 | ~6.2× | ~4.2× | ~2.5× |
@@ -164,6 +169,7 @@ H200 1 枚と OneJev1.6-0.8B で、Flide は 1 通を 10.0 ms、1 万通を 28 �
 | オプション | 内容 |
 |---|---|
 | `--session-cache-gb 40` | 以前のリクエストの状態を保存し、エージェントの次のステップは新しい部分だけを読む |
+| `--prefix-tree` | Qwen3.5 のリクエストが共有する前置部分を一度だけ計算し、前置木として実行する（実験的機能） |
 | `--batch-invariant` | どのリクエストと同じバッチでも、同じリクエストはビット単位で同じ結果になる（少し遅くなる） |
 | `--quantize fp8` | NVIDIA の Ada、Hopper、Blackwell の GPU で Qwen2.5、Qwen3、Qwen3.5、Gemma 4 を FP8 で動かす |
 | `--quantize int8` | NVIDIA の Ampere 以降の GPU と AMD Instinct GPU で Qwen2.5、Qwen3、Qwen3.5、Gemma 4 を int8 で動かす（`--batch-invariant` と併用すると、どの負荷でもビット単位で同じ結果になる） |
