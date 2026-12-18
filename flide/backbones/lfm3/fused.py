@@ -21,6 +21,7 @@ from ...kernels import attention as attn_kernel
 from ...kernels import lfm as lk
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
+from ..base import by_rows
 from ..lfm2.fused import _merge
 
 
@@ -81,12 +82,13 @@ class FusedDecoder:
         return pw.rms_norm(h, module.weight, module.variance_epsilon, offset=False)
 
     def __call__(self, emb, pos, meta, prev, top: int | None = None, reads: dict | None = None, set_meta=None,
-                 sl_meta=None):
+                 sl_meta=None, rows: int = 0):
         """Hidden states after `top` layers (all by default) of the stream emb [T, hidden] (positions pos, the packed
         attention metadata `meta`, `set_meta` for the full-attention layers of a batch with "set" sequences, `sl_meta`
         for the sliding layers (ranges cut to the window), the convolution's gather indices `prev`), before the final
         norm; `reads` {layer: rows} collects the residual
-        stream after those layers (0: the embeddings)."""
+        stream after those layers (0: the embeddings). `rows`: the projections and the feed-forward `rows` tokens at a
+        time (base.by_rows), the attention and the convolution over the whole stream."""
         layers = self.lm.layers
         top = len(layers) if top is None else top
         T = emb.shape[0]
@@ -102,7 +104,7 @@ class FusedDecoder:
                 a = layer.self_attn
                 nh, nkv, hd = w["nh"], w["nkv"], w["hd"]
                 cos, sin = rope[w["type"]]
-                y = mm(x, w["qkvg"])
+                y = by_rows(lambda r: mm(r, w["qkvg"]), x, rows, w["qkvg"].shape[0])
                 q = pw.gemma_norm_rope(y[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_norm.weight,
                                        a.q_norm.variance_epsilon)
                 k = pw.gemma_norm_rope(y[:, nh * hd: (nh + nkv) * hd].view(T, nkv, hd), cos, sin, a.k_norm.weight,
@@ -120,17 +122,19 @@ class FusedDecoder:
                 else:
                     o = attn_kernel.attention(q, k, v, k, v, meta.tok, meta.k1, meta.tok, meta.R(ac), w["scale"], 0, ac)
                 lk.sigmoid_gate_(o, y[:, (nh + 2 * nkv) * hd:])
-                d = mm(o.reshape(T, nh * hd), w["o"])
+                d = by_rows(lambda r: mm(r, w["o"]), o.reshape(T, nh * hd), rows, w["o"].shape[0])
             else:
-                d = mm(lk.short_conv(mm(x, w["in"]), w["conv"], prev), w["out"])
+                bcx = by_rows(lambda r: mm(r, w["in"]), x, rows, w["in"].shape[0])
+                d = by_rows(lambda r: mm(r, w["out"]), lk.short_conv(bcx, w["conv"], prev), rows, w["out"].shape[0])
             nxt = layers[i + 1].operator_norm.weight if i + 1 < top else None
             if self.sandwich:   # h += post_norm(d), and the next pre-norm, in one pass each
                 h, x = pw.sandwich(d, h, layer.post_operator_norm.weight, self.eps, w2=layer.ffn_norm.weight)
-                f = swiglu_mm(mm(x, w["gate_up"]), w["inter"], w["down"])
+                f = by_rows(lambda r: swiglu_mm(mm(r, w["gate_up"]), w["inter"], w["down"]), x, rows, x.shape[1])
                 h, x = pw.sandwich(f, h, layer.post_ffn_norm.weight, self.eps, w2=nxt)
             else:
                 h = h + d
-                f = swiglu_mm(mm(self.norm(h, layer.ffn_norm), w["gate_up"]), w["inter"], w["down"])
+                f = by_rows(lambda r: swiglu_mm(mm(r, w["gate_up"]), w["inter"], w["down"]),
+                            self.norm(h, layer.ffn_norm), rows, h.shape[1])
                 h = h + f
                 x = self.norm(h, layers[i + 1].operator_norm) if nxt is not None else None
             if reads and i + 1 in reads:

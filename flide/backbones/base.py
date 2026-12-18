@@ -15,6 +15,11 @@ class Backbone:
     # a long prefix may run in chunks (Engine prefill_chunk), each resuming from the state the one before saved, with
     # the same bits as a whole prefill under the batch-invariant products; off unless a backbone says so
     chunked_prefill: ClassVar[bool] = False
+    # computes a forward's per-token work (projections, feed-forward) `prefill_rows` rows at a time (Engine
+    # prefill_chunk), so a long prefix's activations stay bounded whatever its attention reads (the prefix still runs
+    # whole), with a whole forward's bits under the batch-invariant products and int8's integer sums
+    chunked_rows: ClassVar[bool] = False
+    prefill_rows: int = 0
     # embeds media inside the branches (formats.base.Plan.branch_media) with `embed_media`
     branch_media: ClassVar[bool] = False
 
@@ -65,5 +70,17 @@ def norm_eps(m) -> float:
     if v is None:
         v = getattr(m, "eps", None)
     return float(v if isinstance(v, (int, float)) else m.variance_epsilon)
+
+
+def by_rows(f, x, rows: int, width: int):
+    """f(x) for an f that works row by row and gives `width` values a row, computed `rows` rows of x at a time when
+    rows is set and x has more (a backbone's `prefill_rows`), so each call's work space is a chunk's."""
+    T = x.shape[0]
+    if not rows or T <= rows:
+        return f(x)
+    out = x.new_empty((T, width))
+    for a in range(0, T, rows):
+        out[a: a + rows] = f(x[a: a + rows])
+    return out
 
 # SPDX-License-Identifier: Apache-2.0

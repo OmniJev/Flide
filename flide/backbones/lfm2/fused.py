@@ -20,7 +20,7 @@ from ... import lora
 from ...kernels import attention as attn_kernel
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
-from ..base import norm_eps
+from ..base import by_rows, norm_eps
 
 
 def _merge(linears):
@@ -128,10 +128,12 @@ class FusedDecoder:
         ways)."""
         return short_conv(bx, weight, prev)
 
-    def __call__(self, emb, pos, meta, prev, top: int | None = None, reads: dict | None = None):
+    def __call__(self, emb, pos, meta, prev, top: int | None = None, reads: dict | None = None, rows: int = 0):
         """Hidden states after `top` layers (all by default) of the stream emb [T, hidden] (positions pos, the packed
         attention metadata `meta`, the convolution's gather indices `prev`), before the final norm; `reads`
-        {layer: rows} collects the residual stream after those layers (0: the embeddings)."""
+        {layer: rows} collects the residual stream after those layers (0: the embeddings). `rows`: the projections and
+        the feed-forward `rows` tokens at a time (base.by_rows), the attention and the convolution over the whole
+        stream."""
         layers = self.lm.layers
         top = len(layers) if top is None else top
         T = emb.shape[0]
@@ -146,7 +148,7 @@ class FusedDecoder:
             if "qkv" in w:
                 a = layer.self_attn
                 nh, nkv, hd = w["nh"], w["nkv"], w["hd"]
-                qkv = mm(x, w["qkv"])
+                qkv = by_rows(lambda r: mm(r, w["qkv"]), x, rows, w["qkv"].shape[0])
                 q = pw.gemma_norm_rope(qkv[:, : nh * hd].view(T, nh, hd), cos, sin, a.q_layernorm.weight,
                                        norm_eps(a.q_layernorm))
                 k = pw.gemma_norm_rope(qkv[:, nh * hd: (nh + nkv) * hd].view(T, nkv, hd), cos, sin,
@@ -155,17 +157,17 @@ class FusedDecoder:
                 ac = attn_kernel.config(q.device, q.dtype, hd)
                 o = attn_kernel.attention(q, k, v, k, v, meta.tok, meta.k1, meta.tok, meta.R(ac), w["scale"], 0, ac,
                                           qranges=meta.ranges.T if self.exact_ranges else None)
-                d = mm(o.reshape(T, nh * hd), w["o"])
+                d = by_rows(lambda r: mm(r, w["o"]), o.reshape(T, nh * hd), rows, w["o"].shape[0])
             else:
                 C = w["C"]
-                bcx = mm(x, w["in"])
+                bcx = by_rows(lambda r: mm(r, w["in"]), x, rows, w["in"].shape[0])
                 bx = bcx[:, :C] * bcx[:, 2 * C:]
                 y = bcx[:, C: 2 * C] * self.conv(bx, w["conv"], prev)
-                d = mm(y, w["out"])
+                d = by_rows(lambda r: mm(r, w["out"]), y, rows, w["out"].shape[0])
             h = h + d
             x = self.norm(h, layer.ffn_norm)
             n = w["inter"]
-            h = h + swiglu_mm(mm(x, w["gate_up"]), n, w["down"])
+            h = h + by_rows(lambda r: swiglu_mm(mm(r, w["gate_up"]), n, w["down"]), x, rows, h.shape[1])
             if reads and i + 1 in reads:
                 out[i + 1] = h[reads[i + 1]]
         return h, out

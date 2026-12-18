@@ -161,7 +161,7 @@ def run(args) -> None:
         refused = [flag for on, flag in ((args.frontends > 0, "--frontends"), (args.replicas > 1, "--replicas"),
                                          (args.tp > 1, "--tp"),
                                          (args.vllm_kv, "--vllm-kv"), (args.quantize == "int8", "--quantize int8"),
-                                         (args.experimental_prefix_tree, "--experimental-prefix-tree"),
+                                         (args.experimental_prefix_tree, "--prefix-tree"),
                                          (args.session_cache_gb, "--session-cache-gb")) if on]
         if refused:
             raise SystemExit(f"--lora does not run with {', '.join(refused)} yet")
@@ -318,14 +318,14 @@ def add_parser(sub) -> None:
                    help="GPU memory for the states of live streams (stream_id); past it the streams fed least recently are let go")
     s.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
-    s.add_argument("--experimental-prefix-tree", action="store_true",
+    s.add_argument("--prefix-tree", dest="experimental_prefix_tree", action="store_true",
                    help="[experimental] enable single-pass prefix-tree forking and Patricia RadixKVArena (default off; "
                         "keeps default 2-span kernels untouched and stores bit-exact fp32 checkpoints)")
     s.add_argument("--session-mark-dtype", default="fp32", choices=["fp32", "bf16"],
-                   help="[experimental] Gated DeltaNet checkpoint precision for --experimental-prefix-tree: fp32 "
+                   help="[experimental] Gated DeltaNet checkpoint precision for --prefix-tree: fp32 "
                         "(default, bit-exact) or bf16 (opt-in, 2x smaller mark HBM; refused with --batch-invariant)")
     s.add_argument("--prefill-chunk", type=int, default=0,
-                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5 without --tp; with CUDA graphs on, the packed path takes prefixes past 16384 tokens")
+                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5 without --tp; with CUDA graphs on, the packed path takes prefixes past 16384 tokens. LFM2 and LFM3 run a prefix whole and its per-token work in chunks of it")
     s.add_argument("--vllm-kv", default=None, metavar="DIR",
                    help="the directory of a vLLM server's FlideConnector on this GPU: a request's vllm_ref asks its "
                         "questions after that vLLM request's conversation, from vLLM's keys and values; Qwen2.5 and "

@@ -669,7 +669,7 @@ def add_parser(sub) -> None:
     p.add_argument("--session-min-tokens", type=int, default=None,
                    help="shortest prefix the session cache saves (default: by model size, 2048 to 256)")
     p.add_argument("--prefill-chunk", type=int, default=0,
-                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5")
+                   help="run a prefix longer than this many tokens in chunks of it on the packed path, so a forward's activations stay bounded (a multiple of 64; 0, the default: whole). Qwen3.5; LFM2 and LFM3 run a prefix whole and its per-token work in chunks of it")
     p.add_argument("--workers", type=int, default=None,
                    help="processes that render and tokenize (default: usable CPUs less two, within free memory)")
     p.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16; float16 on a Mac with --quantize int8")

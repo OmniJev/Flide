@@ -22,7 +22,7 @@ from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
 from ..base import Backbone
 from ..gemma4 import _Meta, window_ranges
-from ..load import blank, build, load_into
+from ..load import blank, build, holds_vision, load_into
 from .model import Lfm3ForCausalLM, text_config
 from .. import quant
 from .fused import FusedDecoder
@@ -33,16 +33,18 @@ class Lfm3(Backbone):
     model_types = ("lfm3", "lfm3_vl", "lfm3_omni")   # lfm3_omni: its speech decoders go unread
     session_states = False   # a resumed prefix would need its saved convolution inputs
     set_attention = True
+    chunked_rows = True   # a long prefix runs whole ("set" reads a state both ways), its per-token work in chunks
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
              loader: str = "direct", merge_lora: bool = False, **options) -> "Lfm3":
         """The language model, and an lfm3_vl checkpoint's vision tower and projector (vision.py) and an lfm3_omni
-        one's audio encoder and projector (audio.py) unless `vision` is False. `loader` "direct" reads the safetensors
+        one's audio encoder and projector (audio.py) unless `vision` is False or its safetensors hold no tower (a
+        text-only checkpoint that kept its base model's vision_config). `loader` "direct" reads the safetensors
         straight onto the device (flide.backbones.load), "none" reads no weights (zeros)."""
         raw = json.loads((Path(model_dir) / "config.json").read_text())
         if vision is None:
-            vision = "vision_config" in raw
+            vision = "vision_config" in raw and holds_vision(model_dir, loader) is not False
         cfg = text_config(model_dir)
         model = build(Lfm3ForCausalLM, cfg, torch.device(device), getattr(torch, dtype))
         parts = sound = None
@@ -200,7 +202,7 @@ class Lfm3(Backbone):
         prev = conv_prev(T, b.n_prefix_tokens, b.cu_prefix, b.cu_suffix, b.branch, b.branch_job, dec.keep)
         top = self.num_layers if FINAL in b.reads else max(ints, default=0)
         h, res = dec(emb, b.positions, meta, prev, top=top, reads={k: b.reads[k] for k in ints}, set_meta=set_meta,
-                     sl_meta=sl_meta)
+                     sl_meta=sl_meta, rows=self.prefill_rows)
         if FINAL in b.reads:
             res[FINAL] = dec.final(h[b.reads[FINAL]])
         return res
