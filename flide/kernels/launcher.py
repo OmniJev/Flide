@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sys
 import sysconfig
@@ -57,6 +58,23 @@ def shipped() -> list[str]:
     """The Triton releases whose driver module the package carries, as their TRITON_VERSION files name them."""
     names = {f.read_text().strip() for f in STORE.glob("*/TRITON_VERSION")}
     return sorted(names, key=lambda v: tuple(map(int, v.split("."))))
+
+
+def older(version: str | None = None, releases: list[str] | None = None) -> str | None:
+    """`version` (Triton's own when None) when it is older than every release the package ships for, else None. The
+    kernels are built and tested on those releases; under Triton 3.7.1 some of them answer wrong."""
+    if version is None:
+        try:
+            import triton
+        except ImportError:
+            return None
+        version = triton.__version__
+    releases = shipped() if releases is None else releases
+    m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", version)
+    if not releases or m is None:
+        return None
+    have = tuple(int(x or 0) for x in m.groups())
+    return version if have < tuple(map(int, releases[0].split("."))) else None
 
 
 def install() -> None:

@@ -19,4 +19,22 @@ def test_an_unreadable_version_or_no_range_passes():
     assert not torch_outside("not-a-version", SPEC)
     assert not torch_outside("2.11.0", "torch")
 
+
+def test_a_triton_older_than_every_shipped_release_is_told_apart():
+    from flide.kernels.launcher import older
+
+    shipped = ["3.8.0", "3.9.0"]
+    for v in ("3.7.1", "3.6.0", "3.7.1+rocm7.1", "2.9.0"):
+        assert older(v, shipped) == v, v
+    for v in ("3.8.0", "3.8.1", "3.9.0+git1234", "3.10.0", "4.0.0"):
+        assert older(v, shipped) is None, v
+    assert older("not-a-version", shipped) is None
+    assert older("3.7.1", []) is None
+
+
+def test_the_package_ships_releases_to_compare_with():
+    from flide.kernels.launcher import shipped
+
+    assert shipped() and all(v.count(".") == 2 for v in shipped())
+
 # SPDX-License-Identifier: Apache-2.0

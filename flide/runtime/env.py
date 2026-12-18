@@ -153,10 +153,18 @@ def check_torch() -> str | None:
     spec = torch_spec()
     if spec == "torch" or not torch_outside(torch.__version__, spec):
         return None
-    fix = (f'pip install --force-reinstall "{spec}" --index-url {TORCH_INDEX}rocm7.2' if torch.version.hip
-           else torch_install(driver_cuda()))
     return (f"PyTorch {torch.__version__} is outside the range this release is built and tested for ({spec}): no "
-            f"kernels ship for it, so they compile on first use, and some may not run. Install a supported build: {fix}")
+            f"kernels ship for it, so they compile on first use, and some may not run. Install a supported build: "
+            f"{torch_fix()}")
+
+
+def torch_fix() -> str:
+    """The command that installs a PyTorch this package supports on this machine (ROCm or the CUDA the driver runs)."""
+    import torch
+
+    if torch.version.hip:
+        return f'pip install --force-reinstall "{torch_spec()}" --index-url {TORCH_INDEX}rocm7.2'
+    return torch_install(driver_cuda())
 
 
 def default_device() -> str:
