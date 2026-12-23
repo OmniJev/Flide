@@ -25,15 +25,18 @@ _streams: dict = {}   # device -> the stream captures take after one failed ther
 def capturing(g, pool=None, mode: str = "global"):
     """torch.cuda.graph(g, pool, mode), from which a capture that fails comes back: the stream current before it is
     current again, and later captures take a new stream. torch leaves its capture stream current after a capture that
-    ends in an error, and HIP leaves that stream capturing, so every later capture and copy from the host would fail."""
+    ends in an error, and HIP leaves that stream capturing, so every later capture and copy from the host would fail.
+    One that ran out of memory ends well and keeps its stream: what its pool took is that stream's, and serves the next,
+    smaller captures."""
     prev = torch.cuda.current_stream()
     dev = prev.device
     try:
         with torch.cuda.graph(g, pool=pool, stream=_streams.get(dev), capture_error_mode=mode):
             yield
-    except BaseException:
+    except BaseException as exc:
         torch.cuda.set_stream(prev)
-        _streams[dev] = torch.cuda.Stream(dev)
+        if not isinstance(exc, torch.OutOfMemoryError):
+            _streams[dev] = torch.cuda.Stream(dev)
         raise
 
 

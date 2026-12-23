@@ -1,5 +1,6 @@
-"""A CUDA graph capture that fails (a host sync inside it, through backbones/parallel.capturing) leaves what follows as
-it was: the stream current before it, copies from the host, eager work, and later captures, which replay right.
+"""A CUDA graph capture that fails (a host sync inside it, or no memory, through backbones/parallel.capturing) leaves what
+follows as it was: the stream current before it, copies from the host, eager work, and later captures, which replay
+right.
 
     PYTHONPATH=. python tests/test_capture_failed.py
 """
@@ -27,18 +28,21 @@ def main():
         return 0
     x = torch.ones(64, device="cuda")
     before = torch.cuda.current_stream()
-    for mode in ("global", "thread_local"):
+    sync = lambda: (x * 2).sum().item()   # noqa: E731  (a host sync: no graph holds it)
+    big = lambda: (x * 2, torch.empty(2 ** 50, dtype=torch.uint8, device="cuda"))   # noqa: E731
+    for mode, bad in (("global", sync), ("thread_local", sync), ("global", big), ("thread_local", big)):
         g = torch.cuda.CUDAGraph()
         try:
             with capturing(g, mode=mode):
-                (x * 2).sum().item()   # a host sync: no graph holds it
+                bad()
             failed = None
         except RuntimeError as exc:
             failed = exc
-        check(f"{mode}: the capture fails", failed is not None)
-        check(f"{mode}: the stream current before it is current again, not capturing",
+        name = f"{mode}, {'a host sync' if bad is sync else 'out of memory'}"
+        check(f"{name}: the capture fails", isinstance(failed, RuntimeError if bad is sync else torch.OutOfMemoryError))
+        check(f"{name}: the stream current before it is current again, not capturing",
               torch.cuda.current_stream() == before and not torch.cuda.is_current_stream_capturing())
-        check(f"{mode}: a copy from the host and eager work after it", torch.arange(4).to("cuda").sum().item() == 6
+        check(f"{name}: a copy from the host and eager work after it", torch.arange(4).to("cuda").sum().item() == 6
               and (x * 5).sum().item() == 5 * x.numel())
         g2 = torch.cuda.CUDAGraph()
         with capturing(g2, mode=mode):
@@ -46,7 +50,7 @@ def main():
         x.fill_(2)
         g2.replay()
         torch.cuda.synchronize()
-        check(f"{mode}: a later capture replays right", torch.equal(y, torch.full_like(x, 6)))
+        check(f"{name}: a later capture replays right", torch.equal(y, torch.full_like(x, 6)))
         x.fill_(1)
     print("ALL PASS" if fails == 0 else f"{fails} FAILED")
     return fails
