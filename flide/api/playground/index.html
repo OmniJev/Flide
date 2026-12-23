@@ -78,7 +78,9 @@ async function run() {
     for (const [id, a] of Object.entries(data.answers)) {
       if (a.type === "noul") html += `<div class="ans"><h3>${esc(id)}<span class="kind">noul</span></h3>${bars({ yes: a.noul, no: 1 - a.noul })}</div>`;
       else if (a.type === "choice") html += `<div class="ans"><h3>${esc(id)}<span class="kind">choice: <b>${esc(a.choice)}</b>, confidence ${a.confidence.toFixed(3)}</span></h3>${bars(a.probabilities)}</div>`;
-      else html += `<div class="ans"><h3>${esc(id)}<span class="kind">score: <b>${a.score.toFixed(3)}</b>, confidence ${a.confidence.toFixed(3)}</span></h3>${bars(Object.fromEntries(Object.entries(a.probabilities).map(([k, v]) => [`${k}: ${typeof a.legend[k] === "string" ? a.legend[k] : JSON.stringify(a.legend[k])}`, v])))}</div>`;
+      else if (a.type === "score") html += `<div class="ans"><h3>${esc(id)}<span class="kind">score: <b>${a.score.toFixed(3)}</b>, confidence ${a.confidence.toFixed(3)}</span></h3>${bars(Object.fromEntries(Object.entries(a.probabilities).map(([k, v]) => [`${k}: ${typeof a.legend[k] === "string" ? a.legend[k] : JSON.stringify(a.legend[k])}`, v])))}</div>`;
+      else if (a.type === "span") html += `<div class="ans"><h3>${esc(id)}<span class="kind">span: <b>${a.spans.length}</b> found</span></h3>${a.spans.map((s) => `<div>${esc(s.label)}: <b>${esc(s.text)}</b> <span class="meta">${s.start} to ${s.end}, ${s.score.toFixed(3)}</span></div>`).join("")}</div>`;
+      else html += `<div class="ans"><h3>${esc(id)}<span class="kind">${esc(a.type)}</span></h3><pre>${esc(JSON.stringify(a, null, 2))}</pre></div>`;
     }
     const m = data.onejev || data.meta || {};
     html += `<div class="meta">model ${esc(data.model)}, ${data.usage.input_tokens} input tokens, ${m.branches || "?"} branches, forward ${m.timing ? (m.timing.forward_s * 1000).toFixed(0) : "?"} ms, round trip ${(performance.now() - t0).toFixed(0)} ms</div>`;
