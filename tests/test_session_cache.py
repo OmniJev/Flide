@@ -1,13 +1,17 @@
 """The session cache's bookkeeping without a GPU: an agent's next step replaces the entry it resumed from, the least
-recently used entries are evicted under the budget, and both are counted.
+recently used entries are evicted under the budget, and both are counted; the cache gives way to work that finds no
+other memory.
 
     python tests/test_session_cache.py
 """
 import sys
 from pathlib import Path
 
+import torch
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from flide.runtime.engine import _giving_way
 from flide.runtime.session import Entry, SessionCache, auto_bytes, cache_size
 
 GIB = 2 ** 30
@@ -63,6 +67,72 @@ def test_lru_evictions_counted():
     assert s["entries"] == 2 and s["evictions"] == 3 and c.used <= c.budget, s
     hit, start = c.match(list(range(0, 2048)))   # the first agent's state is gone
     assert hit is None
+
+
+def test_no_room_saves_nothing():
+    c = SessionCache(budget_bytes=0, min_tokens=256, stride=256, margin=32)
+    assert c.mark(4096) is None and c.marks(4096) == ()
+
+
+def test_the_cache_gives_way():
+    """Work that finds no memory runs again with a quarter of the budget evicted, the least recently used first, until it
+    fits; with the cache empty, or its entries in a store, the error is the caller's."""
+    states = [list(range(k * 10000, k * 10000 + 2048)) for k in range(8)]
+    c = SessionCache(budget_bytes=8 * entry(states[0], 1792).bytes, min_tokens=256, stride=256, margin=32)
+    for s in states:
+        c.insert(entry(s, 1792))
+    c.match(states[0])
+    seen = []
+
+    class Engine:
+        sessions = c
+
+        @_giving_way
+        def run(self, room):
+            seen.append(len(c.entries))
+            if len(c.entries) > room:
+                raise torch.OutOfMemoryError("no memory")
+            return "done"
+
+        def fails(self, room=-1):
+            try:
+                self.run(room)
+            except torch.OutOfMemoryError:
+                return True
+
+    assert Engine().run(5) == "done" and seen == [8, 6, 4], seen
+    assert c.match(states[0])[1] == 1792 and c.match(states[1]) == (None, 0)
+    assert Engine().fails() and seen[3:] == [4, 2, 0] and c.used == 0, seen
+    c.insert(entry(states[0], 1792))
+    c.store = object()
+    assert Engine().fails() and len(c.entries) == 1
+
+
+def test_a_try_that_saves_before_it_fails_does_not_run_for_ever():
+    """What a try saved gives way with the rest: every try begins with less, the fifth at the latest with nothing."""
+    states = iter(list(range(k * 10000, k * 10000 + 2048)) for k in range(1000))
+    one = entry(next(states), 1792).bytes
+    for held, want in ((8, [8, 6, 4, 2, 0]), (5, [5, 3, 1, 0]), (0, [0])):
+        c, began = SessionCache(budget_bytes=8 * one, min_tokens=256, stride=256, margin=32), []
+        for _ in range(held):
+            c.insert(entry(next(states), 1792))
+
+        class Engine:
+            sessions = c
+
+            @_giving_way
+            def run(self):
+                began.append(c.used // one)
+                assert len(began) < 20, f"still at it: {began}"
+                for _ in range(3):
+                    c.insert(entry(next(states), 1792))
+                raise torch.OutOfMemoryError("no memory")
+
+        try:
+            Engine().run()
+            raise AssertionError("it never had the memory")
+        except torch.OutOfMemoryError:
+            assert began == want, began
 
 
 def test_cache_size_flag():

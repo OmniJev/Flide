@@ -14,7 +14,7 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from flide.backbones.gemma4.graphs import session_layout  # noqa: E402
+from flide.backbones.gemma4.graphs import GemmaGraphs, session_layout  # noqa: E402
 from flide.runtime.session import PAGE, ArenaRows, Entry, KVArena, SessionCache  # noqa: E402
 
 W = 48   # the sliding window of the made-up model
@@ -78,6 +78,50 @@ def test_store():
     check("unpin gives its rows back", parent.kv.rows == {} and not c.held and not c.pinned)
     c.clear()
     check("then every page back", {k: len(v) for k, v in a.free_pages.items()} == a.pages)
+
+
+def test_failed_round():
+    """A round that fails gives back the rows it reserved, wherever it fails: at the second request's rows, before the
+    replay or in it. One that runs keeps them, a save point each."""
+    a = arena(200, 100)
+    c = SessionCache(0, min_tokens=8, stride=64, margin=4)
+    c.attach(a)
+    g = GemmaGraphs.__new__(GemmaGraphs)
+    g.store, g.sessions, g.bb = a, c, type("bb", (), {"session_rows": staticmethod(rows_for)})()
+    g.sflat_shape, g._capture_s = lambda reqs: ("s", 1024, 4096, W), lambda shape: True
+    reqs = [(list(range(1000)), [[1, 2]], None, 0, 768), (list(range(700)), [[1]], None, 0, 512)]
+
+    def no_memory(*args):
+        raise torch.OutOfMemoryError("no memory")
+
+    reserve = c.reserve
+    second = iter([reserve, no_memory])
+    for name, more in (("at the second rows", {"reserve": lambda need, keep: next(second)(need, keep)}),
+                       ("staging", {"_stage_s": no_memory}),
+                       ("in the replay", {"sgraphs": {("s", 1024, 4096, W): type("graph", (), {"replay": no_memory})()}})):
+        c.reserve, g._stage_s = reserve, lambda *args: None
+        for k, v in more.items():
+            setattr(c if k == "reserve" else g, k, v)
+        try:
+            g.run_sflat(reqs)
+            check(f"a round that fails {name} raises", False)
+        except torch.OutOfMemoryError:
+            check(f"a round that fails {name} gives its rows back", {k: len(v) for k, v in a.free_pages.items()} == a.pages,
+                  str({k: len(v) for k, v in a.free_pages.items()}))
+    c.reserve, g.out = reserve, torch.arange(8.0)[:, None]
+    g.sgraphs = {("s", 1024, 4096, W): type("graph", (), {"replay": lambda self: None})()}
+    h, snaps = g.run_sflat(reqs)
+    check("a round that runs hands out its reads and rows", h[:, 0].tolist() == [0, 1] and [
+        [(m, list(state), len(rows.rows["full"])) for m, (state, rows) in s] for s in snaps] == [[(768, [768], 768)],
+                                                                                                 [(512, [512], 512)]])
+    for s in snaps:
+        s[0][1][1].free()
+    a.device = "no such device"   # the rows' indices find no room on the device
+    try:
+        c.reserve({"full": 300, "sliding": 100})
+        check("rows without their indices raise", False)
+    except RuntimeError:
+        check("rows without their indices go back", {k: len(v) for k, v in a.free_pages.items()} == a.pages)
 
 
 class _E:   # an entry as session_layout reads it
@@ -215,6 +259,7 @@ def test_layout(trials=200):
 
 if __name__ == "__main__":
     test_store()
+    test_failed_round()
     test_layout()
     print("ALL PASS" if not FAILS else f"{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

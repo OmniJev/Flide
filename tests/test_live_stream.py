@@ -2,6 +2,8 @@
 in order, with media rows from embed_media, and saves and resumes that state at marks, as the real ones do. A stream fed
 a part at a time reads what the whole stream read at once reads, each part computing its own tokens and the one before
 them; the engine holds the streams by key, refuses parts it cannot continue, and other plans run as before."""
+import threading
+
 import pytest
 import torch
 
@@ -11,7 +13,7 @@ from flide.backbones.pack import Job, pack
 from flide.formats.base import Format, Plan, Read, Stream
 from flide.formats.schema import SystemOneRequest
 from flide.runtime.engine import Engine
-from flide.runtime.session import Streams
+from flide.runtime.session import SessionCache, Streams
 from flide.states import Entry
 
 MARK = 9   # the token read after each clip row
@@ -234,6 +236,92 @@ def test_a_part_after_a_cancelled_one_still_waits_for_the_one_before(model):
     last = batcher.forward(plans[2])
     got = [r for f in (first, last) for r in reads(f.result(timeout=30)[0])]
     assert got == whole
+
+
+@pytest.fixture
+def short_of_memory(monkeypatch):
+    """LiveFold with no memory for a clip of 666, and none for one of 555 while a session cache in the list it gives holds
+    anything; one of 777 says that it runs, by the first event it gives, and waits for the second."""
+    caches, runs, go, forward = [], threading.Event(), threading.Event(), LiveFold.forward
+
+    def short(self, batch, pad_to=None):
+        clips = [x for m in batch.media or () for x in m["clip"]]
+        if 777 in clips:
+            runs.set()
+            assert go.wait(10)
+        if 666 in clips or 555 in clips and any(c.entries for c in caches):
+            raise torch.OutOfMemoryError("no memory")
+        return forward(self, batch, pad_to)
+
+    monkeypatch.setattr(LiveFold, "forward", short)
+    return caches, runs, go
+
+
+def full_cache():
+    """A session cache of four states of 8 bytes, full."""
+    cache = SessionCache(32, min_tokens=4)
+    for k in range(4):
+        cache.insert(Entry([k] * 8, {8: {"s": torch.zeros(1, dtype=torch.float64)}}, {}))
+    return cache
+
+
+def test_a_part_that_ran_is_answered_whatever_its_round_does(model, short_of_memory):
+    """The rest of its round fails: the part has its answer and its stream holds it once, and each of the others runs once
+    more in a round of its own, so only the one that cannot run fails."""
+    from flide.runtime.online import Batcher
+
+    eng, (_, runs, go) = engine(model), short_of_memory
+    whole = reads(eng.run_plans([eng.format.plan(ask(CLIPS[:2]))])[0][0])
+    batcher = Batcher(eng, planners=1)
+    first, part, big, other, last = (batcher.plan(r).result(timeout=30) for r in (
+        ask([777]), ask(CLIPS[:1], "s"), ask([666]), ask(CLIPS[:2]), ask(CLIPS[1:2], "s", end=True)))
+    futures = [batcher.forward(first)]
+    assert runs.wait(10)   # on the GPU, so that the others wait together
+    futures += [batcher.forward(p) for p in (part, big, other)]
+    go.set()
+    got = [f.exception(timeout=30) for f in futures]
+    assert [type(e) for e in got] == [type(None), type(None), torch.OutOfMemoryError, type(None)]
+    assert futures[1].result()[1]["round"] == 3 and reads(futures[3].result()[0]) == whole
+    assert reads(futures[1].result()[0]) + reads(batcher.forward(last).result(timeout=30)[0]) == whole
+
+
+def test_a_part_runs_once_however_often_its_round_does(model, short_of_memory):
+    """The rest of a round runs again as the session cache gives way, and the part beside it does not."""
+    eng, (caches, *_) = engine(model), short_of_memory
+    eng.sessions = full_cache()
+    caches.append(eng.sessions)
+    LiveFold.calls = []
+    outs, _ = eng.forward([eng.format.plan(ask(CLIPS[:1], "s")), eng.format.plan(ask([555]))], "batch")
+    assert not eng.sessions.entries and LiveFold.calls == [[(0, 7)], [(0, 5)]]
+    assert eng.streams.get("s")[1] == [3, 1, 4, 1, 5, 0, MARK] and outs[0][1] == 5
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+def test_the_session_cache_gives_way_to_a_part(model, short_of_memory, graphs):
+    """A part that finds no memory runs again as the cache gives way, on either path, and its stream holds it once; one that
+    finds none with the cache empty is refused, and the stream goes on without it."""
+    ref, eng, (caches, *_) = engine(model), engine(model), short_of_memory
+    want = reads(ref.run_plans([ref.format.plan(ask([555, *CLIPS[:1]]))])[0][0])
+    if graphs:
+        fake = RoundGraphs(eng.backbone)
+        run_live = fake.run_live
+
+        def short(parts):
+            if any(c.entries for c in caches):
+                raise torch.OutOfMemoryError("no memory")
+            return run_live(parts)
+
+        fake.run_live = short
+        eng.backbone.request_graphs = lambda: fake
+    eng.sessions = full_cache()
+    caches.append(eng.sessions)
+    outs, paths = eng.forward([eng.format.plan(ask([555], "s"))], "batch")
+    assert paths == ["graph" if graphs else "packed"] and not eng.sessions.entries
+    eng.backbone.request_graphs = lambda: None
+    refused, _ = eng.forward_collect(eng.forward_launch([eng.format.plan(ask([666], "s"))], "batch"))
+    assert isinstance(refused[0], torch.OutOfMemoryError)
+    more, _ = eng.forward([eng.format.plan(ask(CLIPS[:1], "s", end=True))], "batch")
+    assert reads(outs[0]) + reads(more[0]) == want and more[0][1] == 7
 
 
 def test_one_plan_at_a_time_and_backbones_without_saved_states(model, monkeypatch):

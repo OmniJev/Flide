@@ -23,7 +23,6 @@ the new ones from the stream, the save points written back to the store. Every i
 from __future__ import annotations
 
 import bisect
-import logging
 import time
 
 import numpy as np
@@ -31,15 +30,9 @@ import torch
 
 from ... import settings
 from ..base import capture_progress
-from ..parallel import capture_mode, capturing, world
+from ..flat import BMAX, LADDER, FlatGraphs, log
+from ..parallel import capture_mode, world
 from .meta import _Meta, vision_runs, window_ranges
-
-log = logging.getLogger("flide.graphs")
-
-# stream lengths: the padding at the end is under 32 tokens below 512, under 64 below 4096 and at most 1/32 of the
-# round from there on (every token of padding costs as much as a real one in the matrix products)
-LADDER = (tuple(range(64, 512, 32)) + tuple(range(512, 4096, 64)) + tuple(range(4096, 8192, 128))
-          + tuple(range(8192, 16385, 256)))
 
 
 def fine_ladder(step: int, up_to: int = 1024) -> tuple[int, ...]:
@@ -48,8 +41,6 @@ def fine_ladder(step: int, up_to: int = 1024) -> tuple[int, ...]:
     return tuple(range(LADDER[0], up_to, step)) + tuple(x for x in LADDER if x >= up_to)
 
 
-BMAX = 1024   # reads per replay (the branches of a round), at most an eighth of its length
-REQUESTS = 64   # requests per replay, at most one per 32 tokens of its length
 SESSION_REQUESTS = 16   # requests per session replay
 # stream lengths of session replays (a request's tokens from its resume point and its branches) and their context
 # lengths; with the flat lengths up to FS_MAX (rounds that only save), every session shape is captured with the store,
@@ -76,7 +67,7 @@ def session_layout(reqs, saves, T: int, C: int):
     idx = {(a, k): [] for a in ("r_ctx_", "r_store_", "w_ctx_", "w_store_") for k in ("full", "sliding")}
     parts, cstart, reads = [], [], [[] for _ in reqs]
     at = cs = 0
-    for j, ((pre, sufs, entry, start, _), (m, saved)) in enumerate(zip(reqs, saves)):
+    for j, ((pre, sufs, entry, start, *_), (m, saved)) in enumerate(zip(reqs, saves)):
         one = len(sufs) == 1
         seq = list(pre) + list(sufs[0]) if one else list(pre)
         n, k = len(seq), len(seq) - start
@@ -177,7 +168,7 @@ class _SessionCtx:
         return Kc, Vc
 
 
-class GemmaGraphs:
+class GemmaGraphs(FlatGraphs):
     block_attention = True   # rounds of block-attention requests replay the graphs in `bgraphs`
     prefix_attention = True   # and prefix-attention ones (fourth field "prefix": the branches one way)
     alone_reads = True   # a sequence read whole under block attention, as its own request read at its last token
@@ -186,34 +177,16 @@ class GemmaGraphs:
         """`pick`: capture_all times each graph below that many tokens, and a round then replays the fastest length
         within 64 tokens above its own (the matrix products' kernels change with the length, and at some lengths a
         longer one runs faster: on an H200 Gemma 4 31B replays 416 tokens 5 ms slower than 424)."""
-        self.bb = bb
-        self.media = bb.vlm is not None
-        self.ladder = tuple(ladder)
-        self.bmax = bmax
+        # meta: job, branch, position, image block; host: ids, pos, those four, 4 ranges, raw ids, global block, image end
+        super().__init__(bb, ladder, bmax, meta=4, host=13)
+        n, dev = self.flat_max, bb.device
         self.pick = int(pick or 0)
         self.cost: dict[int, float] = {}
         self.best: list[int] | None = None
-        dev = bb.device
-        n = self.ladder[-1]
-        self.ids = torch.zeros(n, dtype=torch.long, device=dev)       # placeholders as padding (per-layer inputs)
-        self.raw = torch.zeros(n, dtype=torch.long, device=dev)       # as the request has them (where features go)
-        self.pos = torch.zeros(n, dtype=torch.long, device=dev)
-        self.meta = torch.zeros(4, n, dtype=torch.int32, device=dev)  # job, branch, position, image block
-        self.ranges = torch.zeros(n, 4, dtype=torch.int32, device=dev)
+        # the ids as the request has them (where features go); `ids` has its placeholders as padding (per-layer inputs)
+        self.raw = torch.zeros(n, dtype=torch.long, device=dev)
         self.gblk = torch.zeros(n, dtype=torch.int32, device=dev)     # the global layers' block number (block attention)
         self.iend = torch.zeros(n, dtype=torch.int32, device=dev)     # an image token's image end (block attention)
-        self.reads = torch.zeros(bmax, dtype=torch.long, device=dev)
-        # embeddings of the round, vision features in place, filled before each replay
-        self.emb = torch.zeros(n, bb.config.hidden_size, device=dev, dtype=bb.dtype)
-        self.host = torch.zeros(13, n, dtype=torch.long, pin_memory=True)  # ids, pos, job, branch, pos, block,
-        # 4 ranges, raw ids, global block, image end
-        self.host_reads = torch.zeros(bmax, dtype=torch.long, pin_memory=True)
-        self.out = torch.zeros(bmax, bb.config.hidden_size, device=dev, dtype=bb.dtype)
-        self.staged = torch.cuda.Event()
-        self.staged.record()
-        self.pool = torch.cuda.graph_pool_handle()
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.failed: set[int] = set()
         self.bgraphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.bfailed: set[int] = set()
         self.igraphs: dict[int, torch.cuda.CUDAGraph] = {}   # block attention with images read both ways
@@ -225,25 +198,11 @@ class GemmaGraphs:
         self.sfailed: set[tuple] = set()
         self.sb: dict | None = None
 
-        self.flat_max = self.ladder[-1]
-
-    def nread(self, L: int) -> int:
-        """Read rows a replay of length L holds (its last layer runs at those rows only)."""
-        return min(self.bmax, max(8, L // 8))
-
-    @staticmethod
-    def nreq(L: int) -> int:
-        """Requests a replay of length L holds: each is a run of prefix rows and one of branch rows in the attention
-        tiles, so the tile table has room for 2 nreq + 1 runs (the padding one)."""
-        return min(REQUESTS, max(1, L // 32))
-
     def _rung(self, tokens: int, reads: int, requests: int = 1) -> int | None:
-        i = bisect.bisect_left(self.ladder, tokens)
-        while i < len(self.ladder) and (self.nread(self.ladder[i]) < reads or self.nreq(self.ladder[i]) < requests):
-            i += 1
-        if i < len(self.ladder) and self.best is not None:   # a longer length holds the round too, and replays faster
-            i = self.best[i]
-        return self.ladder[i] if i < len(self.ladder) else None
+        L = super()._rung(tokens, reads, requests)
+        if L is not None and self.best is not None:   # a longer length holds the round too, and replays faster
+            L = self.ladder[self.best[bisect.bisect_left(self.ladder, L)]]
+        return L
 
     def _time(self, L: int, g) -> None:
         """The replay time of the graph of length L, its dummy round staged (capture_all with `pick`)."""
@@ -271,28 +230,6 @@ class GemmaGraphs:
                         b = j
             best.append(b)
         self.best = best
-
-    def fits(self, prefix_len: int, suffix_lens: list[int]) -> bool:
-        return self._rung(prefix_len + sum(suffix_lens), max(1, len(suffix_lens))) is not None
-
-    def shapes(self):
-        return list(self.ladder)
-
-    def flat_shapes(self):
-        return [("flat", L) for L in self.ladder]
-
-    @staticmethod
-    def flat_cost(req) -> tuple[int, int, int]:
-        """(tokens, branch reads beyond one, 0) a (prefix, branches) request takes in a stream."""
-        pre, sufs = req[0], req[1]
-        return len(pre) + sum(map(len, sufs)), (len(sufs) - 1 if len(sufs) > 1 else 0), 0
-
-    def flat_rung(self, requests: int, tokens: int, branches: int, chunks: int = 0) -> int | None:
-        return self._rung(tokens, requests + branches, requests) if requests else None
-
-    def flat_shape(self, reqs) -> int | None:
-        cost = [self.flat_cost(r) for r in reqs]
-        return self.flat_rung(len(reqs), sum(c[0] for c in cost), sum(c[1] for c in cost))
 
     def _body(self, L: int, blocks: bool = False, save: int = 0, images: bool = False):
         """`save`: the session store's sliding rows the replay writes ("fs" shapes); 0 for none. `images`: under block
@@ -355,33 +292,12 @@ class GemmaGraphs:
                  return_dict=True)
         self.out.copy_(out.last_hidden_state[0].index_select(0, self.reads))
 
-    @torch.inference_mode()
     def capture(self, L: int, blocks: bool = False, images: bool = False) -> bool:
         graphs, failed = ((self.igraphs, self.ifailed) if images else (self.bgraphs, self.bfailed)) if blocks else \
             (self.graphs, self.failed)
-        if L in graphs:
-            return True
-        if L in failed:
-            return False
-        try:
-            self._stage_dummy(L)
-            self._body(L, blocks, images=images)
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with capturing(g, self.pool, capture_mode()):
-                self._body(L, blocks, images=images)
-            torch.cuda.synchronize()
-        except (RuntimeError, torch.OutOfMemoryError) as exc:
-            log.warning("CUDA graph (gemma4, %d tokens) not captured (%s: %s); that length runs eagerly", L,
-                        type(exc).__name__, str(exc)[:200])
-            failed.add(L)
-            torch.cuda.empty_cache()
-            return False
-        graphs[L] = g
-        return True
-
-    def capture_flat(self, log_fn=None, max_tokens: int | None = None) -> None:
-        self.capture_all(log_fn, max_tokens)
+        return self._record(graphs, failed, L, lambda: self._stage_dummy(L), lambda: self._body(L, blocks, images=images),
+                            "CUDA graph (gemma4, %d tokens) not captured (%s: %s); that length runs eagerly",
+                            capture_mode())
 
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         t0 = time.perf_counter()
@@ -402,30 +318,10 @@ class GemmaGraphs:
         (log_fn or log.info)(f"captured {len(self.graphs)} CUDA graphs (gemma4) in {time.perf_counter() - t0:.1f}s")
 
     def _stage_dummy(self, L: int) -> None:
-        ar = torch.arange(L, device=self.ids.device)
-        self.ids[:L].fill_(0)
-        self.pos[:L].copy_(ar)
-        self.meta[0, :L].copy_(-1 - ar)
-        self.meta[1, :L].fill_(-2)
-        self.meta[2, :L].zero_()
+        super()._stage_dummy(L)
         self.meta[3, :L].fill_(-1)
         self.gblk[:L].fill_(-1)
         self.iend[:L].zero_()
-        self.emb[:L].zero_()
-        self.ranges[:L, :2].zero_()
-        self.ranges[:L, 2].copy_(ar)
-        self.ranges[:L, 3].copy_(ar + 1)
-        self.reads.zero_()
-
-    @torch.inference_mode()
-    def run(self, prefix: list[int], suffixes: list[list[int]], lazy: bool = True):
-        """Final-norm hidden states [n_branches, hidden] at the last token of every branch, or None (with
-        `lazy=False` also when its graph was not captured already)."""
-        if not lazy:
-            L = self.flat_shape([(prefix, suffixes)])
-            if L is None or L not in self.graphs:
-                return None
-        return self.run_flat([(prefix, suffixes)])
 
     @torch.inference_mode()
     def run_flat(self, reqs):
@@ -605,7 +501,7 @@ class GemmaGraphs:
                 or any(r[2] is not None and not hasattr(r[2].kv, "rows") for r in reqs)):
             return None
         tokens = reads = ctx = nres = nsave = 0
-        for pre, sufs, entry, start, mark in reqs:
+        for pre, sufs, entry, start, mark, *_ in reqs:
             one = len(sufs) == 1
             n = len(pre) + (len(sufs[0]) if one else 0)
             tokens += n - start + (0 if one else sum(map(len, sufs)))
@@ -630,54 +526,36 @@ class GemmaGraphs:
         order) and per request its save points, [(mark, (states, rows))] or []: one replay; None when the round does not
         fit. The rows come from the cache's `reserve` (a save that finds no room is skipped)."""
         shape = self.sflat_shape(reqs)
-        if shape is None:
+        if shape is None or not self._capture_s(shape):
             return None
-        keep = [r[2] for r in reqs]
-        saves = []
-        for pre, sufs, entry, start, mark in reqs:
-            m = mark if mark and start < mark < len(pre) else None
-            rows = self.sessions.reserve(self.bb.session_rows(m), keep=keep) if m else None
-            saves.append((m, rows) if rows is not None else (None, None))
-        if not self._capture_s(shape):
-            for _, rows in saves:
-                if rows is not None:
-                    rows.free()
-            return None
-        if shape[0] == "fs":
-            self._stage_fs(reqs, saves, shape[1], shape[2])
-        else:
-            self._stage_s(reqs, saves, *shape[1:])
-        self.sgraphs[shape].replay()
-        n = sum(1 if len(r[1]) == 1 else len(r[1]) for r in reqs)
-        snaps = [[(m, ({m: {}}, rows))] if rows is not None else [] for m, rows in saves]
-        return self.out[:n].clone(), snaps
+        keep, saves = [r[2] for r in reqs], []
+        with self.store.filling(saves):
+            for pre, sufs, entry, start, mark, *_ in reqs:
+                m = mark if mark and start < mark < len(pre) else None
+                rows = self.sessions.reserve(self.bb.session_rows(m), keep=keep) if m else None
+                saves.append((m, rows) if rows is not None else (None, None))
+            if shape[0] == "fs":
+                self._stage_fs(reqs, saves, shape[1], shape[2])
+            else:
+                self._stage_s(reqs, saves, *shape[1:])
+            self.sgraphs[shape].replay()
+            hidden = self.out[: sum(1 if len(r[1]) == 1 else len(r[1]) for r in reqs)].clone()
+        return hidden, [[(m, ({m: {}}, rows))] if rows is not None else [] for m, rows in saves]
 
     @torch.inference_mode()
     def _capture_s(self, shape) -> bool:
-        if shape in self.sgraphs:
-            return True
-        if shape in self.sfailed or self.store is None:
+        if self.store is None:
             return False
         self._sbufs()
         body = ((lambda: self._body(shape[1], save=shape[2])) if shape[0] == "fs"
                 else (lambda: self._sbody(*shape[1:])))
-        try:
+
+        def stage():
             self._stage_dummy(shape[1])
             self._stage_sdummy(shape)
-            body()
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with capturing(g, self.pool, capture_mode()):
-                body()
-            torch.cuda.synchronize()
-        except (RuntimeError, torch.OutOfMemoryError) as exc:
-            log.warning("session graph (gemma4, %s) not captured (%s: %s); those rounds run packed", shape,
-                        type(exc).__name__, str(exc)[:200])
-            self.sfailed.add(shape)
-            torch.cuda.empty_cache()
-            return False
-        self.sgraphs[shape] = g
-        return True
+
+        return self._record(self.sgraphs, self.sfailed, shape, stage, body,
+                            "session graph (gemma4, %s) not captured (%s: %s); those rounds run packed", capture_mode())
 
     def _stage_sdummy(self, shape) -> None:
         """Every index of a session shape at its dump rows (a round of padding only)."""

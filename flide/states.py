@@ -1,9 +1,11 @@
-"""Saved backbone states: an entry of a prefix's states and keys (`Entry`), and the device store some backbones keep
-saved keys and values in (`KVArena`, `ArenaRows`). The session cache (runtime/session.py), the backbones and the vLLM
-hookup (integrations/vllm_kv.py) share them."""
+"""Saved backbone states: an entry of a prefix's states and keys (`Entry`), a request as the session graphs take it
+(`SessionItem`), and the device store some backbones keep saved keys and values in (`KVArena`, `ArenaRows`). The session
+cache (runtime/session.py), the backbones and the vLLM hookup (integrations/vllm_kv.py) share them."""
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from typing import Any, NamedTuple
 
 
 def _bytes(x) -> int:
@@ -16,7 +18,10 @@ def _bytes(x) -> int:
     return x.numel() * x.element_size() if hasattr(x, "numel") else 0
 
 
-PAGE = 64   # rows a KVArena hands out at a time
+BLOCK = 64          # tokens a prefix is hashed, cut and shared by: a chunk of Gated DeltaNet's recurrence
+MARK_STRIDE = 256   # tokens between the positions the session cache saves states at, a whole number of blocks
+PAGE = 64           # rows a KVArena hands out at a time
+ROUND_ROWS = 65536  # rows of prefixes a round of the session cache lays out in all, saved ones included
 
 
 class KVArena:
@@ -66,6 +71,18 @@ class KVArena:
         for k, r in rows.items():
             self.free_pages[k].extend(sorted(set((r // PAGE).tolist()), reverse=True))
 
+    @contextmanager
+    def filling(self, saves: list):
+        """Around what reserves and fills the rows of `saves`, pairs of a save point and its ArenaRows (None without
+        room), added to as they are reserved: when it fails, they all go back."""
+        try:
+            yield
+        except BaseException:
+            for _, rows in saves:
+                if rows is not None:
+                    rows.free()
+            raise
+
 
 class ArenaRows:
     """The rows of a KVArena an entry holds: per kind, row indices in the order of the positions they keep (a full
@@ -77,7 +94,8 @@ class ArenaRows:
 
         self.arena = arena
         self.rows = rows
-        self.dev = {k: torch.from_numpy(r).to(arena.device) for k, r in rows.items()}
+        with arena.filling([(None, self)]):   # the indices too may find no memory
+            self.dev = {k: torch.from_numpy(r).to(arena.device) for k, r in rows.items()}
         self.arena_bytes = sum(len(r) * arena.row_bytes[k] for k, r in rows.items())
 
     def __getitem__(self, layer: int):
@@ -110,12 +128,34 @@ class Views(dict):
 class Entry:
     """A prefix and the backbone state at some of its positions: states[pos] holds what the backbone needs to
     continue from pos (for qwen3_5: "S" and "conv" per linear-attention layer); kv[layer] the full-attention keys
-    and values of the whole prefix."""
+    and values of the whole prefix. `media`: the pictures and clips of the prefix (Plan.media_keys; those past
+    its tokens do not matter), and `blocks` the prefix's block hashes where they are at hand (runtime/session.py)."""
 
-    def __init__(self, tokens, states: dict, kv: dict):
+    shared = False   # holds a start that several requests of a round had in common
+
+    def __init__(self, tokens, states: dict, kv: dict, media: list | None = None, blocks: list | None = None):
         self.tokens = list(tokens)
         self.states = states
         self.kv = kv
+        self.media = media or []
+        self.blocks = blocks
         self.bytes = _bytes(states) + _bytes(kv)
+
+
+class SessionItem(NamedTuple):
+    """A request of a round of the session graphs (`run_sflat`). Its prefix runs from `start` on: from the state the
+    cache holds there (`entry`), or, on graphs with `shared_starts`, from the state request `trunk` of the same round,
+    an index before its own, reaches there. Its state is saved at `mark` and, on those graphs, at `earlier` before it;
+    another request may start at either. A replay cuts a prefix in two places at most, those on the way to its start
+    among them: a mark past that is not saved. `media`: its pictures and clips as (vision inputs, rotary positions of
+    the prefix, offset of the branches' positions), on graphs with `session_media`."""
+    prefix: list
+    suffixes: list
+    entry: Entry | None = None
+    start: int = 0
+    mark: int | None = None
+    earlier: int | None = None
+    trunk: int | None = None
+    media: Any = None
 
 # SPDX-License-Identifier: Apache-2.0

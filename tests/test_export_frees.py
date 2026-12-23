@@ -54,7 +54,7 @@ def main():
         tempfile.tempdir = d   # the export's own cache directory goes here
         try:
             args = Namespace(model=["own_a", "plain_b", "own_c", "own_d"], out=f"{d}/out/k.tar.xz", format=None,
-                             device="cpu", dtype=None, sessions=False, prefix_tree=False, no_weights=True, quantize=None,
+                             device="cpu", dtype=None, sessions=False, no_weights=True, quantize=None,
                              tuning=None)
             Path(d, "out").mkdir()
             kernels_cli.export(args)

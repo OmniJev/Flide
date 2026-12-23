@@ -25,6 +25,9 @@ class Engine:
     def cost(self, plan):
         return plan.cost
 
+    def shares_starts(self, plan):
+        return False
+
 
 def batcher(sessions, rate=0.0, max_tokens=8192):
     b = Batcher.__new__(Batcher)

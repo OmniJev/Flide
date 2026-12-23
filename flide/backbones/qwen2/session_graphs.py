@@ -26,7 +26,7 @@ class SessionGraphs:
         if not items:
             return None
         context = sum(len(pre) for pre, *_ in items)
-        active = sum(len(pre) - start + sum(map(len, suffixes)) for pre, suffixes, _, start, _ in items)
+        active = sum(len(pre) - start + sum(map(len, suffixes)) for pre, suffixes, _, start, *_ in items)
         reads = sum(len(item[1]) for item in items)
         size = self.graphs.flat_rung(len(items), active, reads, limit_padding=False)
         bucket = bisect.bisect_left(CONTEXT_LADDER, context)
@@ -43,7 +43,7 @@ class SessionGraphs:
         g.staged.synchronize()
         reads = (Read(None),)
         jobs = [Job(pre, suffixes, [reads] * len(suffixes), start=start, resume=entry, marks=(mark,) if mark else ())
-                for pre, suffixes, entry, start, mark in items]
+                for pre, suffixes, entry, start, mark, *_ in items]
         batch = pack(jobs, "cpu")
         ctx = batch.ctx
         # A warm session graph always has a resume or a requested save point. On a cold miss that has neither,
@@ -57,7 +57,7 @@ class SessionGraphs:
         source.fill(-1)
         destination.fill(-1)
         source[prefix_rows] = g.offsets[:batch.n_prefix_tokens]
-        for i, ((_, _, entry, start, _), (mark, save)) in enumerate(zip(items, saves)):
+        for i, ((_, _, entry, start, *_), (mark, save)) in enumerate(zip(items, saves)):
             at = starts[i]
             if start:
                 source[at:at + start] = -2 - entry.kv.rows["full"][:start]
@@ -100,29 +100,22 @@ class SessionGraphs:
         g = self.graphs
         with g.lock, torch.cuda.device(g.device):
             torch.cuda.current_stream().wait_event(g.done)
-            saves = []
-            submitted = False
             try:
                 key = (*shape, settings.batch_invariant)
                 captured = g._record(key, lambda: self._stage_dummy(*shape), lambda: self._body(*shape))
                 if captured is None:
                     return None
-                keep = [item[2] for item in items]
-                for pre, _, _, start, mark in items:
-                    rows = self.cache.reserve({"full": mark}, keep=keep) if mark and start < mark < len(pre) else None
-                    saves.append((mark, rows))
-                n = self._stage(items, saves, *shape)
-                graph, output = captured
-                graph.replay()
-                result = output[:n].clone()
-                snaps = [[(mark, ({mark: {}}, rows))] if rows is not None else [] for mark, rows in saves]
-                submitted = True
-                return result, snaps
+                keep, saves = [item[2] for item in items], []
+                with self.store.filling(saves):
+                    for pre, _, _, start, mark, *_ in items:
+                        rows = self.cache.reserve({"full": mark}, keep=keep) if mark and start < mark < len(pre) else None
+                        saves.append((mark, rows))
+                    n = self._stage(items, saves, *shape)
+                    graph, output = captured
+                    graph.replay()
+                    result = output[:n].clone()
+                return result, [[(mark, ({mark: {}}, rows))] if rows is not None else [] for mark, rows in saves]
             finally:
-                if not submitted:
-                    for _, rows in saves:
-                        if rows is not None:
-                            rows.free()
                 g.done.record()
 
 # SPDX-License-Identifier: Apache-2.0

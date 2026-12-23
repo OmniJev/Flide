@@ -50,8 +50,7 @@ def _export(args, tmp: str) -> None:
             opts["loader"] = "none"
         with _Calls() as calls:
             eng = Engine(model, format=args.format, device=args.device, dtype=args.dtype, capture=True,
-                         session_cache_gb=1.0 if args.sessions or args.prefix_tree else 0.0,
-                         experimental_prefix_tree=args.prefix_tree, backbone_options=opts)
+                         session_cache_gb=1.0 if args.sessions else 0.0, backbone_options=opts)
             warm_blocks(eng)
             warm_requests(eng)
         n = len(rec.seen)
@@ -84,9 +83,8 @@ def add_parser(sub) -> None:
     e.add_argument("--format", default=None)
     e.add_argument("--device", default="cuda:0")
     e.add_argument("--dtype", default=None, help="default: the family's own, else bfloat16")
-    e.add_argument("--sessions", action="store_true", help="also compile the session (save / resume) path")
-    e.add_argument("--prefix-tree", action="store_true",
-                   help="also compile the prefix tree's kernels (serve --prefix-tree, the session cache with it)")
+    e.add_argument("--sessions", "--prefix-tree", action="store_true",
+                   help="also compile the session (save / resume) path")
     e.add_argument("--no-weights", action="store_true", help="build each model from its config, weights unread")
     e.add_argument("--quantize", default=None, choices=["fp8", "int8"], help="the kernels of 8-bit serving")
     e.add_argument("--tuning", default=None, metavar="BUNDLES",

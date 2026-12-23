@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -119,7 +120,7 @@ def check_graphs(backbone, device):
     graph.set_store(cache.store, cache)
     engine = Engine.__new__(Engine)
     engine.backbone, engine.sessions = backbone, cache
-    engine._slots = None   # no LoRA adapters share this backbone (Engine.__init__ sets it)
+    engine._lock, engine._slots = threading.RLock(), None   # no LoRA adapters share this backbone (as Engine.__init__ does)
     engine.prefill_chunk = 0   # prefixes run whole (Engine.__init__ sets it)
     early_read = Plan(prefix, branches, (Read(None, layer=1),))
     assert engine._sessions_for([early_read]) == {}

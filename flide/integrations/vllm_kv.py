@@ -202,8 +202,9 @@ def lend(engine, src: VllmKV, ref: str) -> list[int]:
             rows = sessions.reserve(engine.backbone.session_rows(n))
             if rows is None:
                 raise ValueError(f"vllm_ref {ref}: {n} tokens do not fit the session cache")
-            for layer, (k, v) in kv.items():
-                rows.write(layer, k, v)
+            with sessions.store.filling([(n, rows)]):
+                for layer, (k, v) in kv.items():
+                    rows.write(layer, k, v)
             kv = rows
         else:   # the entry holds the tensors themselves
             kv = {layer: (k.contiguous(), v.contiguous()) for layer, (k, v) in kv.items()}

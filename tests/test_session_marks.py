@@ -2,6 +2,7 @@
 
     python tests/test_session_marks.py
 """
+import collections
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,8 +12,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flide.backbones.qwen35.graphs import RequestGraphs
+from flide.backbones.qwen35.session_round import SessionRound
 from flide.runtime.engine import session_saves
 from flide.runtime.session import SessionCache, Entry
+from flide.states import BLOCK, SessionItem
 
 
 def tensors(x):
@@ -35,7 +38,7 @@ def counted(x) -> int:
     return sum((t.numel() * t.element_size() + 255) // 256 * 256 for t in parts)
 
 
-def saving_graphs(marks=(256, 512)):
+def saving_graphs():
     """Request graphs on the CPU with only what their snapshots and a session flat round's saves read (a round of one
     request, its replay a no-op): two attention layers, one recurrent one."""
     plen, kd = 600, 16
@@ -53,11 +56,9 @@ def saving_graphs(marks=(256, 512)):
               "K": {i: torch.randn(1024, 2, 64) for i in (3, 7)}, "V": {i: torch.randn(1024, 2, 64) for i in (3, 7)},
               "S": {0: torch.randn(1, 4, 32, 32)}, "convT": {0: torch.randn(1, 3 * kd, 4)}}   # where a resume writes
     g.bb = SimpleNamespace(midloop=None)
-    g.sflat_shape = lambda reqs: 128
     g.capture = lambda key: True
-    g.graphs = {("sflat", 128): SimpleNamespace(replay=lambda: None)}
-    g._stage_sflat = lambda reqs, T: [(0, marks[1], marks[0])]
-    g._sflat_parts = lambda req: (None, None, plen)
+    g.graphs = collections.defaultdict(lambda: SimpleNamespace(replay=lambda: None))
+    g._stage_sflat = lambda rnd, T: None
     g.out_flat = torch.zeros(4, 8)
     return g, plen
 
@@ -103,14 +104,15 @@ def main():
         for start in (0, 256, 512, 768):
             if start >= n:
                 continue
-            req = (list(range(n)), [[1], [2]], None, start, low.mark(n, start))
-            _, _, _, _, _, m = RequestGraphs._sflat_parts(req)
-            m2 = RequestGraphs._sflat_m2(req)
-            if not start <= m2 <= m or any(b != n and b % 64 for b in (m2, m)):
-                off.append((n, start, req[4], m2, m))
+            marks = low.marks(n, start)
+            item = SessionItem(list(range(n)), [[1], [2]], object() if start else None, start, marks[-1] if marks else None,
+                               marks[0] if len(marks) > 1 else None)
+            (cuts,) = SessionRound([item]).cuts
+            if list(cuts) != sorted(cuts) or any(b != n and b % BLOCK for b in cuts):
+                off.append((n, start, marks, cuts))
     check("every level of a session flat round ends on a fresh request's chunk", not off, off[:4])
-    check("a prefix with no save point runs as one level", RequestGraphs._sflat_m2(
-        (list(range(270)), [[1], [2]], None, 0, low.mark(270))) == 270, low.mark(270))
+    check("a prefix with no save point runs as one level", low.marks(270) == ()
+          and SessionRound([SessionItem(list(range(270)), [[1], [2]])]).cuts == [(0, 270, 270, 270)], low.marks(270))
 
     # what the continuation graphs hand back, in each of their forms, as the list the engine saves from
     snap = ({0: "S"}, {})
@@ -129,9 +131,9 @@ def main():
     entry = Entry(list(range(512)), {**earlier, **states}, kv)
     check("a continuation graph entry holds what it counts", held(entry) <= counted(entry),
           (held(entry), counted(entry)))
-    for marks in ((256, 512), (None, 512), (256, None)):
-        g, plen = saving_graphs(marks)
-        _, snaps = g.run_sflat([(list(range(plen)), [[1, 2]], None, 0, marks[1])])
+    for marks in ((256, 512), (None, 512)):
+        g, plen = saving_graphs()
+        _, snaps = g.run_sflat([SessionItem(list(range(plen)), [[1, 2]], None, 0, marks[1], marks[0])])
         ((pos, (states, kv)),) = snaps[0]
         entry = Entry(list(range(pos)), states, kv)
         check(f"a session flat graph entry with marks {marks} holds what it counts", held(entry) <= counted(entry),

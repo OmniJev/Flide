@@ -11,9 +11,14 @@ For qwen3_5 a saved state is exact: the Gated DeltaNet recurrent state in float3
 at the position, plus the full-attention keys and values before it. Nothing is approximated, so a resumed
 request computes the same function as a fresh one (rounding differs as it does between any two packings).
 
-Lookup hashes the prefix in blocks of 64 tokens, so a probe costs one pass over the request's tokens; a hit is
-confirmed token by token. An entry saved by a request that resumed from another, over the same tokens and further,
-replaces that one: an agent's step holds every key and value its previous step held, so one agent keeps one entry.
+Lookup hashes the prefix in blocks of 64 tokens, chained, once per request (`chain`, on the thread that plans it); a
+hit is confirmed token by token. The placeholder tokens of any two pictures are the same, so a block that holds part of
+one is hashed with that picture's key too (Plan.media_keys), and a hit's pictures are compared as its tokens are. No
+state is saved inside a picture (`clear_of`): a request that resumes needs none of the pictures before it. An entry
+saved by a request that resumed from another, over the same tokens and further, replaces that one: an agent's step
+holds every key and value its previous step held, so one agent keeps one entry. A start several requests had in common
+(`Entry.shared`) stays, for the next ones that have it, and what each adds to it is a new entry; when none of them is
+long enough to look it up (`min_tokens`), it serves their round alone.
 
 The cache has two segments. A new entry goes to *probation*, a share of the budget; a hit promotes it to
 *protected*, and while protected is over its share the least recently used of it falls back to probation. Eviction
@@ -33,22 +38,31 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict
 
-from ..states import PAGE, ArenaRows, Entry, KVArena, _bytes  # noqa: F401  (the session cache's entries)
+from .. import settings
+from ..states import (BLOCK, MARK_STRIDE, PAGE, ArenaRows, Entry, KVArena,  # noqa: F401  (the session cache's entries)
+                      _bytes)
 
-
-BLOCK = 64
 PROTECTED = 0.75   # of the budget that entries a request has hit may hold; the rest is probation
 GHOSTS = 4096      # save points of evicted entries remembered
 STALE = 2          # a protected entry gives way to a returning session left unused this many times its return time
 
 
-def reserve(nbytes: int, device) -> None:
+def reserve(nbytes: int, device, pin: int = 2 ** 21):
     """Have the CUDA caching allocator hold `nbytes` as one block, so cache entries are carved from it: the cache
-    grows by an entry per request, and a fresh device allocation can stall for 100s of ms."""
+    grows by an entry per request, and a fresh device allocation can stall for 100s of ms. Returns a tensor of `pin`
+    bytes in that block, for the caller to keep: the allocator gives a block back to the device only when nothing in it
+    is in use, and it gives back every one it can whenever a CUDA graph is captured."""
     import torch
 
-    if nbytes > 0 and torch.device(device).type == "cuda":
-        torch.empty(nbytes, dtype=torch.uint8, device=device)
+    if nbytes < 4 * pin or torch.device(device).type != "cuda":
+        return None
+    block = torch.empty(nbytes, dtype=torch.uint8, device=device)
+    start = block.data_ptr()
+    del block
+    pins = [torch.empty(pin, dtype=torch.uint8, device=device)]
+    while not start <= pins[-1].data_ptr() < start + nbytes:   # the smaller free blocks there are fill up first
+        pins.append(torch.empty(pin, dtype=torch.uint8, device=device))
+    return pins[-1]
 
 
 KEEP = 0.10   # of the device's memory that an "auto" cache leaves free, for requests larger than the warm-up's
@@ -75,20 +89,82 @@ def auto_bytes(free: int, total: int, reserved: int, allocated: int, peak: int, 
     return room if room >= 2 ** 29 else 0
 
 
-class _Hashes:
-    """Chained block hashes of a token list: key(pos) identifies tokens[:pos]."""
+def _marks_of(media) -> dict[int, int]:
+    """What the pictures and clips of a prefix (Plan.media_keys) add to its hashes: block -> a number of those that lie
+    in it, where they start and end."""
+    out: dict[int, int] = {}
+    for lo, hi, key in media or ():
+        for k in range(lo // BLOCK, (hi - 1) // BLOCK + 1):
+            out[k] = hash((out.get(k, 0), lo, hi, key))
+    return out
 
-    def __init__(self, tokens):
+
+def _blocks(tokens, media=None) -> list[int]:
+    """Chained hashes of a prefix, one more than its whole blocks: the k-th stands for its first k * BLOCK tokens and
+    the pictures among them. Made of integers only, so every process computes the same."""
+    out, h, marks = [0], 0, _marks_of(media)
+    for k in range(len(tokens) // BLOCK):
+        h = hash((h, marks.get(k, 0), tuple(tokens[k * BLOCK: (k + 1) * BLOCK])))
+        out.append(h)
+    return out
+
+
+def chain(plan) -> list[int]:
+    """The block hashes of a plan's prefix, made once and kept on it (Plan.chain)."""
+    if plan.chain is None:
+        plan.chain = _blocks(plan.prefix, plan.media_keys)
+    return plan.chain
+
+
+def hashed(plan):
+    """`plan`, with its hashes (`chain`) when it has a prefix: the batcher and the front ends ask for them on the thread
+    that plans the request, so the GPU thread hashes no tokens. A plan without one gets its prefix from the engine
+    (formats.base.rooted), and its hashes with it."""
+    if getattr(plan, "prefix", None):
+        chain(plan)
+    return plan
+
+
+def prefix_key(plan) -> tuple:
+    """What stands for a plan's whole prefix, pictures included (`chain` ends with its last whole block)."""
+    return _Hashes(plan.prefix, plan.media_keys, chain(plan)).key(len(plan.prefix))
+
+
+def clear_of(media, pos: int, end: int) -> int:
+    """`pos`, a place to cut a prefix of `end` tokens, moved out of the picture or clip it falls in: to where that one
+    ends when the prefix goes on after it, else to the last whole block before it. With the batch-invariant products
+    always the latter: every cut then lies on a whole block, as those products need it."""
+    for lo, hi, _ in reversed(media or ()):   # from the last on: a step back may land in the one before
+        if lo < pos < hi:
+            pos = hi if hi < end and not settings.batch_invariant else lo // BLOCK * BLOCK
+    return pos
+
+
+class _Hashes:
+    """The index keys of a prefix: key(pos) identifies tokens[:pos] and the pictures that begin among them."""
+
+    def __init__(self, tokens, media=None, blocks: list | None = None):
         self.tokens = tokens
-        self.blocks = [0]
-        h = 0
-        for k in range(len(tokens) // BLOCK):
-            h = hash((h, tuple(tokens[k * BLOCK: (k + 1) * BLOCK])))
-            self.blocks.append(h)
+        self.media = media or ()
+        self.blocks = _blocks(tokens, media) if blocks is None else blocks
+
+    @classmethod
+    def of(cls, entry: Entry) -> "_Hashes":
+        if entry.blocks is None:
+            entry.blocks = _blocks(entry.tokens, entry.media)
+        return cls(entry.tokens, entry.media, entry.blocks)
 
     def key(self, pos: int):
-        k = pos // BLOCK
-        return pos, hash((self.blocks[k], tuple(self.tokens[k * BLOCK: pos])))
+        k = pos // BLOCK   # the hash up to this block holds the pictures that begin before it: its own follow, up to pos
+        begun = tuple((lo, hi, key) for lo, hi, key in self.media if k * BLOCK <= lo < pos)
+        return pos, hash((self.blocks[k], begun, tuple(self.tokens[k * BLOCK: pos])))
+
+
+def same_start(tokens, media, others, their_media, pos: int) -> bool:
+    """Whether two prefixes agree on their first `pos` tokens and the pictures among them (Plan.media_keys). Block
+    hashes (`chain`) only say where to look: they are short enough that two pictures can be made to have the same."""
+    upto = lambda spans: [s for s in spans or () if s[0] < pos]   # noqa: E731
+    return tokens[:pos] == others[:pos] and upto(media) == upto(their_media)
 
 
 def _free(entry) -> None:
@@ -99,7 +175,7 @@ def _free(entry) -> None:
 
 
 class SessionCache:
-    def __init__(self, budget_bytes: int, min_tokens: int = 2048, stride: int = 256, margin: int = 32):
+    def __init__(self, budget_bytes: int, min_tokens: int = 2048, stride: int = MARK_STRIDE, margin: int = 32):
         self.budget = budget_bytes
         self.min_tokens = min_tokens
         self.stride = stride
@@ -115,7 +191,7 @@ class SessionCache:
         self.pbytes = 0                    # bytes the probation entries hold
         self.store = None                  # a KVArena the entries keep their keys and values in (`attach`)
         self.pinned: set[int] = set()      # ids of entries a forward being set up reads: `reserve` leaves them
-        self.held: list = []               # entries removed while pinned: their rows go back at `unpin`
+        self.held: list = []               # entries out of the cache that a forward reads: their rows go back at `unpin`
         self.clock = 0                     # lookups so far
         self.seen: dict[int, int] = {}     # entry id -> the lookup that last used it
         self.ghosts: OrderedDict[tuple, int] = OrderedDict()   # save point of an evicted entry -> when it was used
@@ -148,36 +224,33 @@ class SessionCache:
         sets the budget after it builds the cache."""
         return int(self.budget * PROTECTED)
 
-    def mark(self, n_prefix: int, start: int = 0) -> int | None:
+    def mark(self, n_prefix: int, start: int = 0, media=None) -> int | None:
         """Where to save the state of a prefix of n tokens that starts computing at `start`: the last stride multiple
         a margin before its end, so an agent's next step (the same text with more after it) and a repeat of the same
-        prefix with other questions both find it."""
-        if n_prefix < self.min_tokens:
+        prefix with other questions both find it, clear of the prefix's pictures (`media`, Plan.media_keys). None for a
+        prefix too short, and in a cache with no room at all (an "auto" one on a full card)."""
+        if n_prefix < self.min_tokens or not self.budget:
             return None
-        m = (n_prefix - self.margin) // self.stride * self.stride
+        m = clear_of(media, (n_prefix - self.margin) // self.stride * self.stride, n_prefix)
         return m if start < m < n_prefix else None
 
-    def marks(self, n_prefix: int, start: int = 0) -> tuple[int, ...]:
+    def marks(self, n_prefix: int, start: int = 0, media=None) -> tuple[int, ...]:
         """The last stride mark and the one before it. The last is where a request that only extends this prefix
         resumes from; the earlier one is what a request that shares the prefix but diverges before the last mark
         still matches -- a shared preamble with a different tail, which otherwise hits nothing and recomputes the
         whole trunk. Both are stride multiples, so the graph path's ladder could carry them too."""
-        if n_prefix < self.min_tokens:
-            return ()
-        m = self.mark(n_prefix, start)
+        m = self.mark(n_prefix, start, media)
         if m is None:
             return ()
-        out = [m]
-        previous = m - self.stride
-        if previous > start:
-            out.insert(0, previous)
-        return tuple(out)
+        previous = clear_of(media, m - self.stride, m)
+        return (previous, m) if previous > start else (m,)
 
-    def match(self, tokens) -> tuple[Entry | None, int]:
+    def match(self, tokens, media = None, blocks: list | None = None) -> tuple[Entry | None, int]:
         """The entry and position to resume `tokens` (a prefix) from: the furthest saved position, at most one
-        token before the end, whose tokens all match."""
+        token before the end, whose tokens and pictures (`media`, Plan.media_keys) all match. `blocks`: the prefix's
+        block hashes when they are made already (`chain`)."""
         self.clock += 1
-        eid, pos = self._find(tokens)
+        eid, pos = self._find(tokens, media, blocks)
         if eid is None:
             self.misses += 1
             return None, 0
@@ -188,38 +261,41 @@ class SessionCache:
         self.saved_tokens += pos
         return self.entries[eid], pos
 
-    def peek(self, tokens) -> int:
+    def peek(self, tokens, media = None, blocks: list | None = None) -> int:
         """The position `match` would resume `tokens` from (0 for none), without counting a lookup or using an entry."""
-        return self._find(tokens)[1]
+        return self._find(tokens, media, blocks)[1]
 
-    def _find(self, tokens) -> tuple[int | None, int]:
+    def _find(self, tokens, media, blocks: list | None) -> tuple[int | None, int]:
         if len(tokens) < self.min_tokens or not self.entries:
             return None, 0
-        hashes = _Hashes(tokens)
+        hashes = _Hashes(tokens, media, blocks)
         for pos in sorted((p for p in self.positions if p < len(tokens)), reverse=True):
             eid = self.index.get(hashes.key(pos))
-            if eid is not None and self.entries[eid].tokens[:pos] == tokens[:pos]:
+            if eid is not None and same_start(self.entries[eid].tokens, self.entries[eid].media, tokens, media, pos):
                 return eid, pos
         return None, 0
 
     def insert(self, entry: Entry, parent: Entry | None = None) -> None:
         """Keep `entry`, evicting the least recently used ones it needs room from; `parent`, the entry the request
-        that saved it resumed from, goes first when `entry` covers its tokens.
+        that saved it resumed from, goes first when `entry` covers its tokens, unless it is a shared start.
 
-        A new entry enters probation unless the request resumed from a cached entry: that prefix has already been
-        reused once, so it goes to protected and one-off requests cannot push it out. A new entry that extends a
-        ghost goes to protected too when `_admit` says so. Protected is capped at `PROTECTED` of the budget, and the
-        least recently used of it falls back to probation when it is over. Eviction takes probation first."""
+        A new entry enters probation unless the request resumed from an entry of its own or `entry` is a shared start:
+        that prefix has already been reused, so it goes to protected and one-off requests cannot push it out. A new
+        entry that extends a ghost goes to protected too when `_admit` says so. Protected is capped at `PROTECTED` of
+        the budget, and the least recently used of it falls back to probation when it is over. Eviction takes
+        probation first."""
         if entry.bytes > self.budget or not entry.states:
             _free(entry)
             return
+        if parent is not None and parent.shared:
+            parent = None
         if parent is not None and len(parent.tokens) <= len(entry.tokens) \
-                and entry.tokens[:len(parent.tokens)] == parent.tokens:
+                and same_start(entry.tokens, entry.media, parent.tokens, parent.media, len(parent.tokens)):
             eid = next((k for k, e in self.entries.items() if e is parent), None)
             if eid is not None:
                 self._remove(eid)
                 self.replaced += 1
-        back = self._came_back(entry.tokens) if parent is None else None
+        back = self._came_back(entry) if parent is None else None
         while self.used + entry.bytes > self.budget and self.entries:
             self._evict(self._victim())
         eid = self._next
@@ -229,12 +305,12 @@ class SessionCache:
         self.seen[eid] = self.clock
         if back is not None:
             self.returning += 1
-        if parent is None and (back is None or not self._admit(eid, self.clock - back)):
+        if parent is None and not entry.shared and (back is None or not self._admit(eid, self.clock - back)):
             self.probation.add(eid)
             self.pbytes += entry.bytes
         else:
             self._demote_over_share(eid)
-        hashes = _Hashes(entry.tokens)
+        hashes = _Hashes.of(entry)
         for pos in entry.states:
             self.index[hashes.key(pos)] = eid
             self.positions[pos] = self.positions.get(pos, 0) + 1
@@ -248,10 +324,22 @@ class SessionCache:
         oldest = next((k for k in self.entries if k not in self.probation and k != eid), None)
         return oldest is not None and self.clock - self.seen.get(oldest, 0) > STALE * max(1, interval)
 
+    def give_way(self, began: int) -> bool:
+        """Evict for work that finds no other memory, down to a quarter of the budget under `began`, the bytes the cache
+        held when the work began: what it saved itself counts too, so when it runs again it begins with less, and the fifth
+        time at the latest with nothing. False when it began with nothing, or when the entries keep rows of a store, which
+        holds its memory whatever is in it."""
+        if self.store is not None or not began:
+            return False
+        rest = began - (self.budget + 3) // 4
+        while self.entries and self.used > rest:
+            self._evict(self._victim())
+        return True
+
     def _evict(self, eid: int) -> None:
         """Remove an entry the budget needs room from, its save points kept as ghosts."""
         entry = self.entries[eid]
-        hashes = _Hashes(entry.tokens)
+        hashes = _Hashes.of(entry)
         when = self.seen.get(eid, self.clock)
         for pos in entry.states:
             key = hashes.key(pos)
@@ -265,14 +353,14 @@ class SessionCache:
         self._remove(eid)
         self.evictions += 1
 
-    def _came_back(self, tokens) -> int | None:
-        """When an evicted entry whose save point `tokens` extends was last used (the latest of several), its ghosts
+    def _came_back(self, entry: Entry) -> int | None:
+        """When an evicted entry whose save point `entry` extends was last used (the latest of several), its ghosts
         dropped; None when there is none."""
         if not self.ghosts:
             return None
-        hashes = _Hashes(tokens)
+        hashes = _Hashes.of(entry)
         back = None
-        for pos in [p for p in self.gpos if p <= len(tokens)]:
+        for pos in [p for p in self.gpos if p <= len(entry.tokens)]:
             when = self.ghosts.pop(hashes.key(pos), None)
             if when is not None:
                 self._forget(pos)
@@ -323,8 +411,8 @@ class SessionCache:
             _free(entry)
 
     def unpin(self) -> None:
-        """The forward that pinned entries is done with them: the pins go, and so do the rows of the entries that
-        left the cache while pinned (a replaced parent, an eviction)."""
+        """The forward that pinned entries is done with them: the pins go, and so do the rows of the entries out of the
+        cache that it read: one that left while pinned (a replaced parent, an eviction), one saved for it alone."""
         self.pinned.clear()
         for entry in self.held:
             _free(entry)
@@ -338,7 +426,7 @@ class SessionCache:
         if eid in self.probation:
             self.probation.discard(eid)
             self.pbytes -= entry.bytes
-        hashes = _Hashes(entry.tokens)
+        hashes = _Hashes.of(entry)
         for pos in entry.states:
             key = hashes.key(pos)
             if self.index.get(key) == eid:
