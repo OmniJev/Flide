@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as cf
+import functools
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -32,6 +34,10 @@ log = logging.getLogger("flide.server")
 
 
 MAX_BATCH = 1024   # requests in one {"requests": [...]} body, as Nace's drex serve.py takes them
+SURROGATE = re.compile(rb"\\u[dD][89a-fA-F]")   # half of a character, as JSON writes it: only then is a body looked through
+# Seconds an idle connection stays open, as nginx keeps its clients'. A request sent just as the server closes is lost, so this
+# is longer than clients and proxies hold theirs: httpx 5 s (uvicorn's own default too), nginx and AWS's load balancers 60.
+KEEP_ALIVE = 75
 
 
 class _Overloaded(Exception):
@@ -85,6 +91,24 @@ async def _stage(future: cf.Future | asyncio.Future, cancel=None, discard=None):
             if discard is not None and result is not None:
                 discard(result)
         raise
+
+
+async def respond(batcher, request, plan, **options):
+    """A planned request to its answer: the plan's forward, the family's further rounds (`Format.follow_up`) and
+    `Format.finish`. The record names the last round's path and size and the seconds of them all."""
+    t0 = time.perf_counter()
+    branches, info = await _stage(batcher.forward(plan), cancel=batcher.cancel_forward)
+    queue_s, forward_s = info["queue_s"], info["forward_s"]
+    while (nxt := await _stage(batcher.follow_up(request, plan, branches, **options),
+                               discard=batcher.discard_plan)) is not None:
+        plan = nxt
+        branches, info = await _stage(batcher.forward(plan), cancel=batcher.cancel_forward)
+        queue_s, forward_s = queue_s + info["queue_s"], forward_s + info["forward_s"]
+    waited = time.perf_counter() - t0
+    response, meta = await _stage(batcher.finish(request, plan, branches, **options))
+    meta["timing"] = {"queue_s": queue_s, "forward_s": forward_s, "gpu_wait_s": waited}
+    meta.update({k: info[k] for k in ("path", "round", "replica") if k in info})
+    return response, meta
 
 
 def _validation_error(exc: ValidationError, loc: tuple = ("body",)) -> JSONResponse:
@@ -195,21 +219,8 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         t0 = time.perf_counter()
         plan = await _stage(batcher.plan(req, **options), discard=batcher.discard_plan)
         t1 = time.perf_counter()
-        branches, info = await _stage(batcher.forward(plan), cancel=batcher.cancel_forward)
-        queue_s, forward_s = info["queue_s"], info["forward_s"]
-        while (nxt := await _stage(batcher.follow_up(req, plan, branches, **options),
-                                  discard=batcher.discard_plan)) is not None:
-            plan = nxt
-            branches, info = await _stage(batcher.forward(plan), cancel=batcher.cancel_forward)
-            queue_s, forward_s = queue_s + info["queue_s"], forward_s + info["forward_s"]
-        t2 = time.perf_counter()
-        response, meta = await _stage(batcher.finish(req, plan, branches, **options))
-        meta["timing"] = {"plan_s": t1 - t0, "queue_s": queue_s, "forward_s": forward_s,
-                          "gpu_wait_s": t2 - t1, "total_s": time.perf_counter() - t0}
-        meta["path"] = info["path"]
-        meta["round"] = info["round"]
-        if "replica" in info:
-            meta["replica"] = info["replica"]
+        response, meta = await getattr(batcher, "respond", functools.partial(respond, batcher))(req, plan, **options)
+        meta["timing"] = {"plan_s": t1 - t0, **meta["timing"], "total_s": time.perf_counter() - t0}
         return response, meta
 
     async def answer_many(reqs, options):
@@ -245,7 +256,7 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
             payload[use[1].format.meta_key] = info
         return payload
 
-    async def batch(request: Request, body: dict) -> JSONResponse:
+    async def batch(request: Request, body: dict, halves: bool) -> JSONResponse:
         """Several requests in one body, `{"requests": [...]}` with an optional `model`, as Nace's drex serve.py takes
         them: every item is checked before any runs, the items share GPU rounds as concurrent requests do, and one
         that fails fails the whole batch. `results` holds each item's answer as a single request gets it, without
@@ -269,7 +280,7 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         for i, item in enumerate(items):
             loc = ["body", "requests", i]
             try:
-                req = SystemOneRequest.model_validate(item)
+                req = SystemOneRequest.model_validate(item, context=halves)
             except ValidationError as exc:
                 return _validation_error(exc, tuple(loc))
             mine = pick(req.model) if "model" in item else use
@@ -313,21 +324,14 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         return {"status": "ok", "model": model_name, "format": family.name, "engine": "flide",
                 "version": __version__}
 
-    @app.get("/v1/models", response_model=ModelMetadataList, response_model_exclude_none=True)
+    @app.get("/v1/models")
     async def models() -> ModelMetadataList:
-        exp_fn = getattr(engine, "experimental_features", None)
-        exp = exp_fn() if callable(exp_fn) else None
-        exp = exp or None
         items = [ModelMetadata(name=model_name, description=description or f"{family.name} decision model",
-                               release_date=released, experimental=exp)]
-        items += [ModelMetadata(name=a, description=f"alias for {model_name}", release_date=released,
-                                experimental=exp)
+                               release_date=released)]
+        items += [ModelMetadata(name=a, description=f"alias for {model_name}", release_date=released)
                   for a in sorted(aliases)]
         items += [ModelMetadata(name=n, description=f"{e.format.name} decision model, a LoRA adapter on {model_name}",
-                                release_date=released,
-                                experimental=(e.experimental_features() or None)
-                                if callable(getattr(e, "experimental_features", None)) else None)
-                  for n, (e, _) in (others or {}).items()]
+                                release_date=released) for n, (e, _) in (others or {}).items()]
         return ModelMetadataList(models=items)
 
     @app.post("/v1/systemone")
@@ -339,10 +343,11 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         except Exception:
             return JSONResponse(status_code=422,
                                 content={"detail": [{"loc": ["body"], "msg": "invalid JSON", "type": "json_invalid"}]})
+        halves = SURROGATE.search(await request.body()) is not None
         if isinstance(body, dict) and "requests" in body:
-            return await batch(request, body)
+            return await batch(request, body, halves)
         try:
-            req = SystemOneRequest.model_validate(body)
+            req = SystemOneRequest.model_validate(body, context=halves)
         except ValidationError as exc:
             return _validation_error(exc)
         requested = req.model or "jev-latest"
@@ -373,14 +378,15 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
 
     @app.api_route("/flush_cache", methods=["GET", "POST"])
     async def flush_cache():
-        """Empty the session cache (nothing to do without one) and let live streams go, as SGLang's /flush_cache; for
-        when no request is in flight, e.g. between benchmark runs. A front end asks the GPU process to."""
+        """Empty the session cache (nothing to do without one) and let live streams go, as SGLang's /flush_cache, e.g.
+        between benchmark runs. A front end asks the GPU process to. An engine at work flushes between two rounds, so the
+        wait is a thread's."""
         remote = getattr(batcher, "flush_sessions", None)
         if remote is not None:
             return {"status": "ok", "sessions": await asyncio.wrap_future(remote())}
         sessions = getattr(engine, "sessions", None)
         for eng, _ in models_.values():
-            eng.flush_caches()
+            await asyncio.to_thread(eng.flush_caches)
         return {"status": "ok", "sessions": sessions.stats() if sessions is not None else None}
 
     @app.get("/stats")
@@ -398,11 +404,6 @@ def create_app(engine, model_name: str, description: str = "", release_date: str
         if "sessions" not in payload and "replicas" not in payload:
             sessions = getattr(engine, "sessions", None)
             payload["sessions"] = sessions.stats() if sessions is not None else None
-        exp_fn = getattr(engine, "experimental_features", None)
-        if callable(exp_fn):
-            exp = exp_fn()
-            if exp:
-                payload["experimental"] = exp
         payload.update(model=model_name, format=family.name, engine="flide", version=__version__,
                        uptime_s=round(time.perf_counter() - t_start, 3))
         if others:

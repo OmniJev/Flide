@@ -7,13 +7,16 @@ the family alone (tokenizer, prompt rendering, answer rules) and no model, serve
 spreads connections over them, SO_REUSEPORT). A front end plans a request, sends the plan to the GPU process, gets the
 head outputs back and finishes the answer. Requests still being planned are counted in the GPU process too, so a
 round can wait for them as it does in one process. The front ends start before the model loads (they need the
-tokenizer only) and answer /health with "loading" until the GPU process is ready.
+tokenizer only) and answer /health with "loading" until the GPU process is ready. A family that reads its head outputs on
+the device (`Format.on_device`) has them there alone: the request goes along with its plan, and the GPU process makes the
+answer too.
 
 With several replicas one GPU process per GPU holds a copy of the model, and the front ends pick a replica for every
 request (`route.Router`): an agent's next step goes where its saved state is, unless that replica is much busier.
 """
 from __future__ import annotations
 
+import asyncio
 import atexit
 import concurrent.futures as cf
 import dataclasses
@@ -34,10 +37,10 @@ from fastapi import HTTPException
 
 from ..runtime.env import device_mask
 from ..runtime.online import PlannerPool
+from ..runtime.session import hashed
 from .. import formats
 from .route import Router, drop, shared
-from .server import create_app
-from ..runtime.tree_plan import precompute_prefix_hashes
+from .server import KEEP_ALIVE, _stage, create_app, respond
 
 log = logging.getLogger("flide.frontend")
 POLL = 0.05   # seconds between looks at the other replicas' counts while slots of an exited front end are held
@@ -103,13 +106,13 @@ class RemoteBatcher:
     process (`requests` holds one queue per replica, `router` picks among them)."""
 
     def __init__(self, family, fid: int, requests, replies, planners: int, router=None, on_disconnect=None,
-                 experimental: bool = False):
+                 sessions: bool = False):
         self.family = family
         self.fid = fid
         self.requests = requests
         self.replies = replies
         self.router = router
-        self._experimental = bool(experimental)
+        self._sessions = sessions   # the GPU process has a session cache
         self._replica: dict[int, int] = {}   # id(plan) -> its replica, from plan to forward
         self._sent: dict[cf.Future, tuple[int, int]] = {}
         self._reserved: dict[cf.Future, int] = {}
@@ -147,9 +150,16 @@ class RemoteBatcher:
 
     def _init_planner(self):
         self._local.format = self.family.for_thread()
+        self._local.format.prepare()
 
     def _format(self):
         return getattr(self._local, "format", None) or self.family
+
+    def _hash(self, plan) -> None:
+        """With a session cache, the prefix's block hashes are made here, on the planner's thread, and go to the GPU
+        process with the plan."""
+        if self._sessions:
+            hashed(plan)
 
     def plan(self, request, **options) -> cf.Future:
         self._check_connected()
@@ -158,8 +168,7 @@ class RemoteBatcher:
 
         def run():
             plan = self._format().plan(request, **options)
-            if self._experimental and getattr(plan, "prefix", None):
-                plan._radix_hashes = precompute_prefix_hashes(plan.prefix, media_keys=getattr(plan, "media_keys", None))
+            self._hash(plan)
             with self._lock:
                 self._replica[id(plan)] = r
             return plan
@@ -178,8 +187,7 @@ class RemoteBatcher:
         def run():
             nxt = self._format().follow_up(request, plan, branches, **options)
             if nxt is not None:
-                if self._experimental and getattr(nxt, "prefix", None):
-                    nxt._radix_hashes = precompute_prefix_hashes(nxt.prefix, media_keys=getattr(nxt, "media_keys", None))
+                self._hash(nxt)
                 r = self.router.pick(request.state, _stream_of(request)) if self.router is not None else 0
                 self.requests[r].put(("begin", self.fid))
                 with self._lock:
@@ -197,6 +205,17 @@ class RemoteBatcher:
         self._failed(r)
 
     def forward(self, plan) -> cf.Future:
+        return self._send(plan)
+
+    async def respond(self, request, plan, **options):
+        """`server.respond` for a request planned here: stage by stage, or all of it in the GPU process for a family that
+        reads its outputs on the device."""
+        if not getattr(self.family, "on_device", False):
+            return await respond(self, request, plan, **options)
+        return await _stage(self._send(plan, request, options), cancel=self.cancel_forward)
+
+    def _send(self, plan, *asked) -> cf.Future:
+        """A plan to its GPU process, for its head outputs, or with `asked` (its request and options) for the answer."""
         rid = next(self._ids)
         fut: cf.Future = cf.Future()
         with self._lock:
@@ -204,11 +223,8 @@ class RemoteBatcher:
             self._check_connected()
             self._waiting[rid] = fut
             self._sent[fut] = (rid, r)
-        sent = dataclasses.replace(plan, data=None)
-        hashes = getattr(plan, "_radix_hashes", None)
-        if hashes is not None:
-            sent._radix_hashes = hashes
-        self.requests[r].put(("plan", self.fid, rid, sent))
+        self.requests[r].put(("answer", self.fid, rid, plan, *asked) if asked else
+                             ("plan", self.fid, rid, dataclasses.replace(plan, data=None)))
         return fut
 
     def cancel_forward(self, future: cf.Future) -> None:
@@ -333,12 +349,11 @@ def _error_of(line: str) -> BaseException:
 
 def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dict, model_name: str, requests, replies,
                  host: str, port: int, planners: int, access_log: bool, ready=(), route=None, admission=False,
-                 experimental: dict | None = None) -> None:
+                 sessions: bool = False) -> None:
     import uvicorn
 
-    family = formats.get(family_name)(model_dir, **family_options)
-    if experimental and experimental.get("prefix_tree"):
-        family._prefix_tree_media_keys = True
+    cls = formats.get(family_name)
+    family = cls(cls.run_dir(model_dir), **family_options)
     router = Router(*route[:2], fid, len(requests), *route[2:]) if route is not None else None
     server = None
 
@@ -347,15 +362,15 @@ def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dic
             server.should_exit = True
 
     bridge = RemoteBatcher(family, fid, [_PipeOutbox(writer) for writer in requests], _ReplyInbox(replies), planners,
-                           router, on_disconnect=stop_accepting, experimental=bool(experimental))
-    exp = dict(experimental) if experimental else {}
-    engine_proxy = types.SimpleNamespace(format=family, experimental_features=lambda e=exp: dict(e))
-    app = create_app(engine_proxy, model_name=model_name, batcher=bridge,
+                           router, on_disconnect=stop_accepting, sessions=sessions)
+    app = create_app(types.SimpleNamespace(format=family), model_name=model_name, batcher=bridge,
                      ready=lambda: bridge.connected() and all(e.is_set() for e in ready),
                      admission=bridge if admission else None)
-    config = uvicorn.Config(app, log_level="warning", access_log=access_log, backlog=2048)
+    config = uvicorn.Config(app, log_level="warning", access_log=access_log, backlog=2048, timeout_keep_alive=KEEP_ALIVE)
     server = uvicorn.Server(config)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    # with the protocol named: asyncio turns Nagle's algorithm off only on such sockets, and with it on an answer's body
+    # waits for the client to acknowledge its headers, 40 ms on a kept connection
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         sock.bind((host, port))
@@ -363,8 +378,43 @@ def run_frontend(fid: int, model_dir: str, family_name: str, family_options: dic
             server.run(sockets=[sock])
 
 
+class _Here(cf.Future):
+    """A coroutine on an event loop of another thread, as a future: `cancel` asks it to stop, and the future is done when
+    it has (a round on the GPU runs to its end), as the batcher's own are."""
+
+    def __init__(self, loop, work):
+        super().__init__()
+        self._loop = loop
+        loop.call_soon_threadsafe(self._start, work)
+
+    def _start(self, work) -> None:
+        self._task = self._loop.create_task(work)
+        self._task.add_done_callback(self._settle)
+
+    def cancel(self) -> bool:
+        """One more turn of the loop puts it behind the task's first step: a coroutine stopped before that would neither
+        hand its plan on nor drop it."""
+        self._loop.call_soon_threadsafe(self._loop.call_soon, lambda: self._task.cancel())
+        return False
+
+    def _settle(self, task) -> None:
+        if task.cancelled():
+            super().cancel()
+        elif task.exception() is not None:
+            self.set_exception(task.exception())
+        else:
+            self.set_result(task.result())
+
+
+def _event_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, name="flide-rounds", daemon=True).start()
+    return loop
+
+
 def dispatch(batcher, requests, replies, admission=None, left=None) -> None:
-    """GPU process: plans from the front ends into the batcher, head outputs back to the front end that asked.
+    """GPU process: plans from the front ends into the batcher, head outputs back to the front end that asked ("answer":
+    a plan with its request, for the answer).
     `left` (counts, this replica, replicas) with several replicas: counts[fid * replicas + r] the forwards of the exited
     front end fid still running on replica r, -1 until r has seen it exit. The replica with the admission slots holds a
     slot of an exited front end for each of its forwards running on any replica, and looks at the others' counts every
@@ -414,6 +464,7 @@ def dispatch(batcher, requests, replies, admission=None, left=None) -> None:
         exc = f.exception()
         send(fid, (rid, None, _error_line(exc)) if exc is not None else (rid, f.result(), None))
 
+    loop = None   # where the rounds of an "answer" run, from the first on
     held = set()   # exited front ends whose slots wait on the other replicas' counts
     flushes: dict[int, list] = {}   # a flush: [front end that asked, its call, front ends still emptying theirs, stats]
     tokens = itertools.count()
@@ -492,9 +543,6 @@ def dispatch(batcher, requests, replies, admission=None, left=None) -> None:
             if admission is not None:
                 payload.update(admission.stats())
             payload["sessions"] = sessions.stats() if sessions is not None else None
-            exp = batcher.engine.experimental_features() if hasattr(batcher.engine, "experimental_features") else {}
-            if exp:
-                payload["experimental"] = exp
             replies[fid].put((rid, payload, None))
         elif command == "flush":   # the engine's caches, then every other front end's (they answer "flushed")
             _, fid, rid = msg
@@ -509,16 +557,26 @@ def dispatch(batcher, requests, replies, admission=None, left=None) -> None:
         elif command == "flushed":
             _, fid, token = msg
             flushed(token, fid)
-        elif command == "plan":
-            _, fid, rid, plan = msg
+        elif command in ("plan", "answer"):
+            _, fid, rid, plan, *asked = msg
             planning[fid] -= 1
-            fut = batcher.forward(plan)
+            if command == "plan":
+                fut = batcher.forward(plan)
+            else:
+                request, options = asked
+                loop = loop or _event_loop()
+                fut = _Here(loop, respond(batcher, request, plan, **options))
             with pending_lock:
                 pending[fid][rid] = fut
             fut.add_done_callback(lambda f, fid=fid, rid=rid: answer(f, fid, rid))
 
 
 def _dispatch_channels(batcher, channels, admission=None, left=None) -> None:
+    engine = getattr(batcher, "engine", None)
+    family, heads = getattr(engine, "format", None), getattr(engine, "heads", {})
+    if not getattr(family, "on_device", False) and any(getattr(h, "on_device", False) for h in heads.values()):
+        raise SystemExit(f"--frontends and --replicas: the {family.name} family reads head outputs on the device, so its "
+                         "class has to say on_device = True (flide.formats.base.Format)")
     requests = queue.SimpleQueue()
     replies = [_PipeOutbox(writer) for _, writer in channels]
 
@@ -540,7 +598,7 @@ def _dispatch_channels(batcher, channels, admission=None, left=None) -> None:
 
 def start(n: int, model_dir: str, family_name: str, family_options: dict, model_name: str, host: str, port: int,
           planners: int, access_log: bool, replicas: int = 1, slack: int = 8, admission: bool = False,
-          experimental: dict | None = None):
+          sessions: bool = False):
     """Start n front ends for `replicas` GPU processes (they serve /health as "loading" until every replica is up);
     returns what `serve` or `serve_replicas` needs (the routing arrays last, None with one replica)."""
     ctx = mp.get_context("spawn")
@@ -559,7 +617,7 @@ def start(n: int, model_dir: str, family_name: str, family_options: dict, model_
             replica_channels.append((request_reader, reply_writer))
         proc = ctx.Process(target=run_frontend, name=f"flide-front-{fid}", daemon=True,
                            args=(fid, model_dir, family_name, family_options, model_name, requests, replies, host, port,
-                                 planners, access_log, ready, route, admission, experimental))
+                                 planners, access_log, ready, route, admission, sessions))
         proc.start()
         procs.append(proc)
         for connection in requests + replies:

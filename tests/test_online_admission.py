@@ -2,6 +2,7 @@
 import asyncio
 import concurrent.futures as cf
 import http.client
+import itertools
 import json
 import multiprocessing as mp
 import os
@@ -17,8 +18,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from flide.api import frontend
 from flide.api.admission import Admission
-from flide.api.frontend import RemoteBatcher, _dispatch_channels, dispatch, run_frontend, serve
+from flide.api.frontend import (RemoteBatcher, _dispatch_channels, _PipeOutbox, _ReplyInbox, dispatch,
+                                     run_frontend, serve)
 from flide.api.schema import SystemOneResponse, Usage
 from flide.api.server import _stage, create_app
 from flide.runtime.online import Batcher
@@ -48,6 +51,9 @@ class _Engine:
     def for_thread(self):
         return self
 
+    def prepare(self):
+        pass
+
     def plan(self, request, **options):
         self.planned.append(request.state)
         return _Plan(request.state, 1)
@@ -66,6 +72,13 @@ class _Engine:
 
     def forward_collect(self, plans):
         return [None] * len(plans), ["packed"] * len(plans)
+
+
+class _Family(_Engine):
+    run_dir = staticmethod(str)
+
+    def __init__(self, model_dir):
+        super().__init__()
 
 
 class _TracingBatcher(Batcher):
@@ -173,6 +186,135 @@ def test_batch_token_budget_preserves_oversized_requests(monkeypatch):
         assert engine.launched == [["hold"], ["4", "5"], ["6"], ["14"], ["2"]]
     finally:
         engine.unblock.set()
+
+
+def test_a_request_that_cannot_run_fails_alone(monkeypatch):
+    """A round with a request the device has no memory for: the others run again, each in a round of its own, but for a
+    live stream's part, which may have run already. The error keeps none of the failed round's memory."""
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+
+    class Memory:
+        pass
+
+    class Engine(_Engine):
+        def forward_launch(self, plans, *, mode):
+            held = Memory()
+            self.held = weakref.ref(held)
+            if any(plan.state == "big" for plan in super().forward_launch(plans, mode=mode)):
+                raise torch.OutOfMemoryError("no memory")
+            return plans
+
+        def forward_collect(self, plans):
+            return [plan.state for plan in plans], ["graph"] * len(plans)
+
+    engine = Engine()
+    batcher = Batcher(engine, planners=1, max_round_tokens=10, gather_ms=0)
+    batcher._planned(6)
+    futures = [batcher.forward(_Plan("hold", 10))]
+    try:
+        part = _Plan("part", 1)
+        part.stream = SimpleNamespace(key="a stream")
+        futures += [batcher.forward(p) for p in (_Plan("one", 1), _Plan("big", 1), part, _Plan("two", 1))]
+        engine.unblock.set()
+        cf.wait(futures, timeout=5)
+        assert [f.exception() and str(f.exception()) for f in futures] == [None, None, "no memory", "no memory", None]
+        assert [f.result()[0] for f in futures if not f.exception()] == ["hold", "one", "two"]
+        assert engine.launched == [["hold"], ["one", "big", "part", "two"], ["one"], ["big"], ["two"]]
+        assert futures[2].exception() is not None and engine.held() is None
+        assert batcher.forward(_Plan("next", 1)).result(timeout=2)[0] == "next"
+    finally:
+        engine.unblock.set()
+
+
+def test_a_request_the_engine_cannot_cost_fails_alone(monkeypatch):
+    """With a session cache the GPU thread asks what a request costs before it takes it into a round: an error there is
+    that request's, and the thread goes on."""
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+
+    class Engine(_Engine):
+        sessions = object()
+
+        def cost(self, plan):
+            if plan.state == "odd":
+                raise KeyError("no cost")
+            return plan.tokens
+
+        def shares_starts(self, plan):
+            return False
+
+    batcher = Batcher(Engine(), planners=1, gather_ms=0)
+    futures = [batcher.forward(_Plan(state, 1)) for state in ("one", "odd", "two")]
+    with pytest.raises(KeyError, match="no cost"):
+        futures[1].result(timeout=5)
+    assert futures[0].result(timeout=5) and futures[2].result(timeout=5)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("where, error", [("plan", SystemExit), *itertools.product(
+    ("plan", "cost", "forward_launch", "forward_collect"), (StopIteration, cf.CancelledError))])
+def test_an_error_no_await_takes_is_answered(monkeypatch, where, error, remote):
+    """Raised where a request is planned or run: a 500 that names it, and its slot is free for the next. (0.2.5: after a
+    StopIteration the request never ended, and kept its slot when its client had left.)"""
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    engine = _Engine()
+    engine.sessions, engine.cost, engine.shares_starts = object(), lambda plan: plan.tokens, lambda plan: False
+    does = getattr(engine, where)
+
+    def fails(got, **options):
+        if got.state == "odd" if hasattr(got, "state") else any(p.state == "odd" for p in got):
+            raise error("odd")
+        return does(got, **options)
+
+    setattr(engine, where, fails)
+    batcher, admission = Batcher(engine, planners=1, gather_ms=0), Admission(1, 0)
+    if remote:
+        requests, replies = queue.Queue(), queue.Queue()
+        threading.Thread(target=dispatch, args=(batcher, requests, [replies], admission), daemon=True).start()
+        bridge = RemoteBatcher(engine, 0, [requests], replies, planners=1)
+        app = create_app(engine, "fake", batcher=bridge, admission=bridge)
+    else:
+        app = create_app(engine, "fake", batcher=batcher, admission=admission)
+
+    async def check():
+        odd, _ = _request(app, _body("odd"))
+        await asyncio.wait({odd}, timeout=5)
+        assert odd.done(), "never answered"
+        with pytest.raises(RuntimeError, match=f"{error.__name__}: odd"):   # which the server answers with a 500
+            odd.result()
+        await _wait_for(lambda: admission.stats()["running_requests"] == batcher.stats()["planning"] == 0)
+        assert await _request(app, _body("next"))[0] == 200
+
+    asyncio.new_event_loop().run_until_complete(check())   # asyncio.run would wait at its end for one that never ends
+
+
+@pytest.mark.parametrize("body, loc", [
+    ({"state": "cut \ud83d", "questions": {"q": {"type": "noul"}}}, ["body"]),
+    ({"state": "s", "questions": {"\ud83d": {"type": "noul"}}}, ["body"]),
+    ({"state": "s", "questions": {"q": {"type": "choice", "criteria": {"a": {"x": ["\ude00"]}, "b": None}}}}, ["body"]),
+    ({"requests": [_body("whole \U0001f600"), _body("cut \ud83d"), _body("s")]}, ["body", "requests", 1])])
+def test_a_text_cut_inside_a_character_is_refused(body, loc):
+    """Half of a surrogate pair, as JavaScript's slice leaves of an emoji: a 422 that says so and where, before anything is
+    planned. A whole pair is an emoji."""
+    engine = _Engine()
+    app = create_app(engine, "fake", batcher=Batcher(engine, planners=1, gather_ms=0))
+    sent = []
+
+    async def ask(what):
+        messages = asyncio.Queue()
+        messages.put_nowait({"type": "http.request", "body": json.dumps(what).encode()})
+
+        async def send(message):
+            sent.append(message)
+
+        await app({"type": "http", "method": "POST", "path": "/v1/systemone", "headers": (), "query_string": b""},
+                  messages.get, send)
+
+    asyncio.run(ask(body))
+    detail, = json.loads(sent[1]["body"])["detail"]
+    assert sent[0]["status"] == 422 and detail["loc"] == loc and "half of a character" in detail["msg"]
+    assert not engine.planned
+    asyncio.run(asyncio.wait_for(ask({**_body("whole \U0001f600"), "note": "\\ud83d"}), timeout=5))
+    assert sent[2]["status"] == 200 and engine.planned == ["whole \U0001f600"]
 
 
 def test_limited_frontend_rejects_requests_before_model_ready():
@@ -339,7 +481,7 @@ def test_cancelled_planning_releases_input_before_worker_is_free(monkeypatch, re
 def _stub_http_frontend(requests, replies, ready, port):
     from flide import formats
 
-    formats.get = lambda name: lambda model_dir: _Engine()
+    formats.get = lambda name: _Family
     run_frontend(0, "unused", "fake", {}, "fake", [requests], [replies], "127.0.0.1", port, 1, False, [ready])
 
 
@@ -620,7 +762,7 @@ def test_accepted_batch_uses_slots_per_state(monkeypatch, remote, with_meta):
 def _stub_limited_frontend(requests, replies, ready, port):
     from flide import formats
 
-    formats.get = lambda name: lambda model_dir: _Engine()
+    formats.get = lambda name: _Family
     run_frontend(0, "unused", "fake", {}, "fake", [requests], [replies], "127.0.0.1", port,
                  1, False, [ready], admission=True)
 
@@ -685,6 +827,45 @@ def test_frontend_inherits_upstream_auth_and_metadata(monkeypatch):
             proc.kill()
             proc.join(timeout=3)
         dispatcher.join(timeout=3)
+
+
+def test_a_front_end_answers_a_kept_connection_at_once_and_keeps_it():
+    """An answer goes out in two writes, headers and body. With Nagle's algorithm on, the second waits for the client to
+    acknowledge the first, which it puts off for 40 ms (0.2.5: 41 ms added to every request through front ends). The
+    connection is still there past uvicorn's own 5 s, at which a request on its way would be lost."""
+    context = mp.get_context("spawn")
+    _requests, request_writer = context.Pipe(duplex=False)
+    reply_reader, _replies = context.Pipe(duplex=False)
+    ready = context.Event()
+    ready.set()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    proc = context.Process(target=_stub_http_frontend, args=(request_writer, reply_reader, ready, port))
+    proc.start()
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                assert _http_status(port, "/health") == 200
+                break
+            except ConnectionRefusedError:
+                assert proc.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+        kept, took = http.client.HTTPConnection("127.0.0.1", port, timeout=3), []
+        for _ in range(40):   # the first answers of a connection are acknowledged at once
+            start = time.perf_counter()
+            kept.request("GET", "/health")
+            kept.getresponse().read()
+            took.append(time.perf_counter() - start)
+        assert min(took[20:]) < 0.03, took[20:]
+        time.sleep(5.5)
+        kept.request("GET", "/health")
+        assert kept.getresponse().status == 200
+        kept.close()
+    finally:
+        proc.terminate()
+        proc.join(timeout=3)
 
 
 def _front_end_stand_in(*ends):
@@ -812,6 +993,133 @@ def test_front_ends_answer_the_errors_one_process_answers(remote):
     assert lacks == 500 and "torchvision" in lacks_body, (lacks, lacks_body)
 
 
+class _OnDevice(_Engine):
+    """A family that reads its head outputs on the device (`Format.on_device`), with what only the process that loads the
+    model has: a front end's copy (`weight` None) can plan, no more."""
+    on_device = True
+
+    def __init__(self, weight=None):
+        super().__init__()
+        self.weight = weight
+
+    def plan(self, request, **options):
+        return _Plan(request.state, 1, data=[request.state])
+
+    def forward_collect(self, plans):
+        return [[[torch.tensor([float(len(plan.state))])]] for plan in plans], ["graph"] * len(plans)
+
+    def follow_up(self, request, plan, branches, **options):
+        if request.state == "twice" and len(plan.data) == 1:
+            return _Plan("twice more", 1, data=[*plan.data, float(branches[0][0] @ self.weight)])
+        return None
+
+    def finish(self, request, plan, branches, **options):
+        if request.state == "refused":
+            raise ValueError("no answer to this one")
+        seen = [*plan.data[1:], float(branches[0][0] @ self.weight)]
+        return (SystemOneResponse(model="fake", answers={"flag": {"type": "noul", "noul": sum(seen) / 100}},
+                                  usage=Usage(input_tokens=1, output_tokens=1)), {"seen": seen, "asked": request.state})
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_a_family_that_reads_on_the_device_answers_through_front_ends(monkeypatch, remote):
+    """The further rounds and the answer of such a family are made in the GPU process: the same answers, errors and slots
+    as in one process, over real pipes. (0.2.5: every request a 500, the front end lacking the readout.)"""
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    engine = _OnDevice(torch.tensor([2.0]))
+    batcher = Batcher(engine, planners=1, gather_ms=0)
+    admission = Admission(2, 4)
+    if remote:
+        request_reader, request_writer = mp.Pipe(duplex=False)
+        reply_reader, reply_writer = mp.Pipe(duplex=False)
+        threading.Thread(target=_dispatch_channels, args=(batcher, [(request_reader, reply_writer)], admission),
+                         daemon=True).start()
+        front = _OnDevice()
+        bridge = RemoteBatcher(front, 0, [_PipeOutbox(request_writer)], _ReplyInbox([reply_reader]), planners=1)
+        app = create_app(front, "fake", batcher=bridge, admission=bridge)
+    else:
+        app = create_app(engine, "fake", batcher=batcher, admission=admission)
+
+    async def ask(state):
+        messages, sent = asyncio.Queue(), []
+        messages.put_nowait({"type": "http.request", "body": json.dumps(_body(state)).encode()})
+
+        async def send(message):
+            sent.append(message)
+
+        await app({"type": "http", "method": "POST", "path": "/v1/systemone", "headers": (), "query_string": b""},
+                  messages.get, send)
+        return sent[0]["status"], json.loads(b"".join(m.get("body", b"") for m in sent[1:]))
+
+    async def check():
+        engine.unblock.set()
+        status, once = await ask("once")
+        assert status == 200 and once["answers"]["flag"]["noul"] == 0.08, once   # 2 x the length of the state
+        assert once["meta"]["seen"] == [8.0] and once["meta"]["path"] == "graph" and once["meta"]["round"] == 1
+        assert set(once["meta"]["timing"]) == {"plan_s", "queue_s", "forward_s", "gpu_wait_s", "total_s"}
+        status, twice = await ask("twice")
+        assert status == 200 and twice["meta"]["seen"] == [10.0, 20.0] and twice["meta"]["asked"] == "twice", twice
+        status, refused = await ask("refused")
+        assert status == 422 and "no answer to this one" in json.dumps(refused), refused
+        assert engine.launched == [["once"], ["twice"], ["twice more"], ["refused"]]
+
+        engine.unblock.clear()   # a client that leaves while its round is on the GPU keeps its slot until the round ends
+        held, leave = _request(app, _body("hold"))
+        await _wait_for(lambda: engine.launched[-1] == ["hold"])
+        leave()
+        await asyncio.sleep(0.05)
+        assert not held.done() and admission.stats()["running_requests"] == 1
+        engine.unblock.set()
+        assert await held == 499
+        await _wait_for(lambda: admission.stats()["running_requests"] == batcher.stats()["planning"] == 0)
+        assert (await ask("once"))[0] == 200
+
+    try:
+        asyncio.run(asyncio.wait_for(check(), timeout=10))
+    finally:
+        engine.unblock.set()
+
+
+def test_a_cancel_right_behind_its_request_drops_the_plan(monkeypatch):
+    """A client gone at once: the request and its cancel are both there before the event loop has run a step of either.
+    The request is cancelled, and no longer counted as one being planned, which every later round would wait for."""
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    go, event_loop = threading.Event(), frontend._event_loop
+
+    def busy():
+        loop = event_loop()
+        loop.call_soon_threadsafe(go.wait, 5)
+        return loop
+
+    monkeypatch.setattr(frontend, "_event_loop", busy)
+    engine = _OnDevice(torch.tensor([2.0]))
+    batcher = Batcher(engine, planners=1, gather_ms=0)
+    requests, replies = queue.Queue(), queue.Queue()
+    threading.Thread(target=dispatch, args=(batcher, requests, [replies]), daemon=True).start()
+    try:
+        for message in (("begin", 0), ("answer", 0, 1, _Plan("hold", 1, data=["hold"]), SimpleNamespace(state="hold"), {}),
+                        ("cancel", 0, 1), ("stats", 0, 2)):
+            requests.put(message)
+        rid, stats, _ = replies.get(timeout=5)   # sent once the cancel is on its way
+        assert rid == 2 and stats["planning"] == 1
+        go.set()
+        engine.unblock.set()   # whether the GPU thread had taken it already or not
+        assert replies.get(timeout=5) == (1, None, "request cancelled")
+        assert batcher.stats()["planning"] == 0
+    finally:
+        go.set()
+        engine.unblock.set()
+        requests.put(("frontend_exit", 0))
+
+
+def test_front_ends_need_a_family_to_say_that_it_reads_on_the_device():
+    engine = SimpleNamespace(format=SimpleNamespace(name="mine"), heads={"h": SimpleNamespace(on_device=True)})
+    (request_reader, gone), (_, reply_writer) = mp.Pipe(duplex=False), mp.Pipe(duplex=False)
+    gone.close()   # the front end has exited: without the check the GPU process stops here
+    with pytest.raises(SystemExit, match="mine family .* on_device = True"):
+        _dispatch_channels(SimpleNamespace(engine=engine, _planned=lambda n: None), [(request_reader, reply_writer)])
+
+
 class _Keeper:
     """A family's planners keeping pictures between requests: how often /flush_cache emptied them."""
 
@@ -823,6 +1131,9 @@ class _Keeper:
 
     def for_thread(self):
         return self
+
+    def prepare(self):
+        pass
 
 
 @pytest.mark.parametrize("exits", [False, True])

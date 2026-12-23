@@ -10,11 +10,8 @@ from flide import formats
 from flide.runtime import engine, online
 
 
-class _Family:
+class _Family(formats.Format):
     name = "fake"
-
-    def __init__(self):
-        pass
 
 
 def parse(*options):
@@ -48,7 +45,7 @@ def test_controls_reach_http_and_keep_tensor_parallel(deployment, frontends):
     assert deployment["Engine"].call_args.kwargs["backbone_options"]["tp"] == 2
     if frontends:
         options = deployment["start"].call_args.kwargs
-        assert options == {"admission": True}
+        assert options == {"admission": True, "sessions": False}
         admission = deployment["serve"].call_args.args[2]
         deployment["create_app"].assert_not_called()
         deployment["run"].assert_not_called()
@@ -68,6 +65,14 @@ def test_default_controls_remain_optional(deployment):
     options = deployment["create_app"].call_args.kwargs
     assert options["admission"] is None
     assert "api_key" not in options and "with_meta" not in options
+
+
+def test_an_idle_connection_outlives_those_clients_and_proxies_hold(deployment):
+    """uvicorn closes an idle connection after 5 s unless told otherwise, when httpx lets go of its own too; nginx and AWS's load
+    balancers do at 60 s. A request sent just as the server closes is lost (0.2.5: one in some 50,000 at 32 at once). The front
+    ends' side is in test_online_admission.py."""
+    serve.run(parse())
+    assert deployment["run"].call_args.kwargs["timeout_keep_alive"] > 60
 
 
 def test_running_limit_can_have_unlimited_queue(deployment):
