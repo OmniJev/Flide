@@ -36,12 +36,13 @@
 
 ## 🔥 News
 
+- 🧩 **2026-12-24** We added information extraction with [Vela 3](https://docs.flide.org/models/vela3/), up to 10.3 times as fast as its release, and NVIDIA's [Nemotron 3.5 Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) in Flide 0.2.6.
 - ⚡ **2026-12-18** We added [d3 v3.1](https://huggingface.co/vllm-sr/d3), [APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2), [Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B), [oenogarum](https://huggingface.co/plantwaterer/oenogarum), [munku](https://huggingface.co/plantwaterer/munku), [PKU-KCL-Meteor](https://docs.flide.org/models/meteor/), [Stealth Sheep](https://docs.flide.org/models/stealth_sheep/) and faster [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) live streams in Flide 0.2.5, up to 8.5 times as fast as their releases.
 - 🧩 **2026-12-10** We added [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4) and [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3) in Flide 0.2.4, up to 9.4 times as fast as their releases, and [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), up to 7.4 times as fast as vLLM.
-- 🧩 **2026-12-07** We added [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) and FunAudioLLM's [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) in Flide 0.2.3, up to 7.2 and 5.5 times as fast as vLLM.
 
 <details><summary>Earlier news</summary>
 
+- 🧩 **2026-12-07** We added [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) and FunAudioLLM's [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) in Flide 0.2.3, up to 7.2 and 5.5 times as fast as vLLM.
 - 🎧 **2026-12-01** We added audio in Flide 0.2.2 with LiquidAI's [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) and [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), and the [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) models.
 - 🍎 **2026-11-29** We added [Macs with Apple silicon](https://docs.flide.org/install/#macs) in Flide 0.2.1, through MLX.
 - 🚀 **2026-11-27** We added AMD Instinct GPUs in Flide 0.2.0, where Flide answers up to 6.9 times as fast as vLLM on one MI210.
@@ -101,7 +102,7 @@ On one H200 with OneJev1.6-0.8B, Flide answers one email in 10.0 ms and all 10,0
 
 ## Models
 
-The last three columns say how much faster Flide answers one request than the engine its release ships, as the median latency over the requests of each workload on one H200, where DI is the Decision Index. The chat models run against the faster of vLLM and SGLang (Qwen2.5 against SGLang, as vLLM refuses it, and Qwen4 against vLLM), and OneJev against qev, the engine it used before Flide. KnowLine 4B, KnowLine 35B and Turion run with `--quantize fp8`, as their releases serve them in FP8. T-Decision's are its FP8 checkpoints, and cerno v1 was timed on an A40, so its page gives its speed. GLiDE, Nimble-v4-max and d1's typed questions come with `uv pip install flide-contrib`. A value marked ~ is the average over the sizes tested. Qwen-Audio-Jev takes audio only, and on its official test sets and FLEURS Flide answers it 3.8 to 5.5 times as fast as its vLLM backend.
+The last three columns say how much faster Flide answers one request than the engine its release ships, as the median latency over the requests of each workload on one H200, where DI is the Decision Index. The chat models and Nemotron Decision run against the faster of vLLM and SGLang (Qwen2.5 against SGLang, as vLLM refuses it, and Qwen4 against vLLM), and OneJev against qev, the engine it used before Flide. KnowLine 4B, KnowLine 35B and Turion run with `--quantize fp8`, as their releases serve them in FP8. T-Decision's are its FP8 checkpoints, and cerno v1 was timed on an A40, so its page gives its speed. GLiDE, Nimble-v4-max and d1's typed questions come with `uv pip install flide-contrib`. A value marked ~ is the average over the sizes tested. Qwen-Audio-Jev takes audio only, and on its official test sets and FLEURS Flide answers it 3.8 to 5.5 times as fast as its vLLM backend. Vela 3 finds spans, and on such questions Flide is 2.2 to 10.3 times faster than its release.
 
 | Model | Inputs | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -141,6 +142,7 @@ The last three columns say how much faster Flide answers one request than the en
 | [mammoth](https://huggingface.co/baselabs/mammoth-1) | text, images | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | text | 1.6× | 8.5× | 1.8× |
 | [munku](https://huggingface.co/plantwaterer/munku) | text | 1.8× | 1.9× | 1.7× |
+| [Nemotron Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) | text | 1.1× | 1.0× | 1.0× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | text, images, video | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | text | 4.2× | 5.0× | ~1.5× |
 | [PKU-KCL-Meteor-v1.5-0.8B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B), [PKU-KCL-Meteor-v1.5-2B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-2B) | text | ~5.5× | ~1.8× | ~1.8× |
@@ -161,6 +163,7 @@ The last three columns say how much faster Flide answers one request than the en
 | [this-that](https://huggingface.co/flock-io/this-that-model-1.0) | text | 4.3× | 1.5× | 2.0× |
 | [torchcast](https://huggingface.co/torchcast-ai/torchcast-decision-27b) | text, images | 1.6× | 8.4× | 1.5× |
 | [Turion](https://huggingface.co/turion-ai/turion-jev-31b) | text | 1.1× | 1.1× | 1.0× |
+| [vela3-flash](https://huggingface.co/vllm-sr/vela3-flash), [vela3-mini](https://huggingface.co/vllm-sr/vela3-mini), [vela3-lite](https://huggingface.co/vllm-sr/vela3-lite) | text, images |  |  |  |
 | [Wald](https://huggingface.co/collections/org2ai/wald) | text | 1.6× | 12.7× | 1.5× |
 | [Xor](https://huggingface.co/juspay/Xor-26B-A4B) | text, images, video | 2.5× | 6.2× | 2.8× |
 
@@ -168,8 +171,7 @@ The last three columns say how much faster Flide answers one request than the en
 
 | Option | What it does |
 |---|---|
-| `--session-cache-gb 40` | keeps the states of earlier requests, so an agent's next step reads only what is new |
-| `--prefix-tree` | runs a prefix that Qwen3.5 requests share once, as a tree (experimental) |
+| `--session-cache-gb 40` | keeps the states of earlier requests, so an agent's next step reads only what is new, and computes a start that several requests share once |
 | `--batch-invariant` | the same bits for a request whatever it is batched with, at some cost in speed |
 | `--quantize fp8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in FP8 on NVIDIA Ada, Hopper and Blackwell GPUs |
 | `--quantize int8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in int8 on NVIDIA Ampere and later GPUs and on AMD Instinct GPUs, with `--batch-invariant` the same bits at any load |

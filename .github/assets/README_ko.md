@@ -36,12 +36,13 @@
 
 ## 🔥 뉴스
 
+- 🧩 **2026-12-24** Flide 0.2.6에서 정보 추출 모델 [Vela 3](https://docs.flide.org/models/vela3/)(릴리스보다 최대 10.3배 빠름)와 NVIDIA의 [Nemotron 3.5 Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)을 지원합니다.
 - ⚡ **2026-12-18** Flide 0.2.5에서 [d3 v3.1](https://huggingface.co/vllm-sr/d3), [APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2), [Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B), [oenogarum](https://huggingface.co/plantwaterer/oenogarum), [munku](https://huggingface.co/plantwaterer/munku), [PKU-KCL-Meteor](https://docs.flide.org/models/meteor/), [Stealth Sheep](https://docs.flide.org/models/stealth_sheep/)와 더 빨라진 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 라이브 스트림을 지원해 각 릴리스보다 최대 8.5배 빠릅니다.
 - 🧩 **2026-12-10** Flide 0.2.4에서 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4), [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)를 지원해 각 릴리스보다 최대 9.4배 빠르고, [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)는 vLLM보다 최대 7.4배 빠릅니다.
-- 🧩 **2026-12-07** Flide 0.2.3에서 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb)와 FunAudioLLM의 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)를 지원해 vLLM보다 각각 최대 7.2배, 5.5배 빠릅니다.
 
 <details><summary>이전 뉴스</summary>
 
+- 🧩 **2026-12-07** Flide 0.2.3에서 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb)와 FunAudioLLM의 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)를 지원해 vLLM보다 각각 최대 7.2배, 5.5배 빠릅니다.
 - 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
 - 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다.
 - 🚀 **2026-11-27** Flide 0.2.0에서 AMD Instinct GPU를 지원하며, MI210 한 장에서 vLLM보다 최대 6.9배 빠르게 답합니다.
@@ -101,7 +102,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 
 ## 모델
 
-마지막 세 열은 Flide가 각 모델의 릴리스에 포함된 엔진보다 한 요청에 몇 배 빨리 답하는지를 보여 줍니다. H200 한 장에서 각 워크로드 요청들의 중앙값 지연 시간으로 측정했으며, DI는 Decision Index입니다. 채팅 모델은 vLLM과 SGLang 중 더 빠른 쪽과(vLLM이 받지 않는 Qwen2.5는 SGLang과, Qwen4는 vLLM과), OneJev는 Flide 이전에 쓰던 엔진인 qev와 비교했습니다. KnowLine 4B, KnowLine 35B와 Turion은 릴리스가 FP8로 서빙하므로 `--quantize fp8`로 실행했습니다. T-Decision은 FP8 체크포인트로 측정했고, cerno v1은 A40에서 측정해 속도는 해당 문서 페이지에 있습니다. GLiDE, Nimble-v4-max와 d1의 타입 질문은 `uv pip install flide-contrib`로 설치합니다. ~가 붙은 값은 테스트한 크기들의 평균입니다. Qwen-Audio-Jev는 오디오만 받으며, 공식 테스트 세트와 FLEURS에서 Flide가 vLLM 백엔드보다 3.8배에서 5.5배 빠르게 답합니다.
+마지막 세 열은 Flide가 각 모델의 릴리스에 포함된 엔진보다 한 요청에 몇 배 빨리 답하는지를 보여 줍니다. H200 한 장에서 각 워크로드 요청들의 중앙값 지연 시간으로 측정했으며, DI는 Decision Index입니다. 채팅 모델과 Nemotron Decision은 vLLM과 SGLang 중 더 빠른 쪽과(vLLM이 받지 않는 Qwen2.5는 SGLang과, Qwen4는 vLLM과), OneJev는 Flide 이전에 쓰던 엔진인 qev와 비교했습니다. KnowLine 4B, KnowLine 35B와 Turion은 릴리스가 FP8로 서빙하므로 `--quantize fp8`로 실행했습니다. T-Decision은 FP8 체크포인트로 측정했고, cerno v1은 A40에서 측정해 속도는 해당 문서 페이지에 있습니다. GLiDE, Nimble-v4-max와 d1의 타입 질문은 `uv pip install flide-contrib`로 설치합니다. ~가 붙은 값은 테스트한 크기들의 평균입니다. Qwen-Audio-Jev는 오디오만 받으며, 공식 테스트 세트와 FLEURS에서 Flide가 vLLM 백엔드보다 3.8배에서 5.5배 빠르게 답합니다. Vela 3는 추출을 하며, 이런 질문에서 Flide가 해당 릴리스보다 2.2~10.3배 빠릅니다.
 
 | 모델 | 입력 | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -141,6 +142,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [mammoth](https://huggingface.co/baselabs/mammoth-1) | 텍스트, 이미지 | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | 텍스트 | 1.6× | 8.5× | 1.8× |
 | [munku](https://huggingface.co/plantwaterer/munku) | 텍스트 | 1.8× | 1.9× | 1.7× |
+| [Nemotron Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) | 텍스트 | 1.1× | 1.0× | 1.0× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | 텍스트, 이미지, 동영상 | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | 텍스트 | 4.2× | 5.0× | ~1.5× |
 | [PKU-KCL-Meteor-v1.5-0.8B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B), [PKU-KCL-Meteor-v1.5-2B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-2B) | 텍스트 | ~5.5× | ~1.8× | ~1.8× |
@@ -161,6 +163,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [this-that](https://huggingface.co/flock-io/this-that-model-1.0) | 텍스트 | 4.3× | 1.5× | 2.0× |
 | [torchcast](https://huggingface.co/torchcast-ai/torchcast-decision-27b) | 텍스트, 이미지 | 1.6× | 8.4× | 1.5× |
 | [Turion](https://huggingface.co/turion-ai/turion-jev-31b) | 텍스트 | 1.1× | 1.1× | 1.0× |
+| [vela3-flash](https://huggingface.co/vllm-sr/vela3-flash), [vela3-mini](https://huggingface.co/vllm-sr/vela3-mini), [vela3-lite](https://huggingface.co/vllm-sr/vela3-lite) | 텍스트, 이미지 |  |  |  |
 | [Wald](https://huggingface.co/collections/org2ai/wald) | 텍스트 | 1.6× | 12.7× | 1.5× |
 | [Xor](https://huggingface.co/juspay/Xor-26B-A4B) | 텍스트, 이미지, 동영상 | 2.5× | 6.2× | 2.8× |
 
@@ -168,8 +171,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 
 | 옵션 | 설명 |
 |---|---|
-| `--session-cache-gb 40` | 이전 요청의 상태를 보관해, 에이전트의 다음 단계는 새로 추가된 부분만 읽습니다 |
-| `--prefix-tree` | Qwen3.5 요청이 함께 쓰는 접두부를 한 번만 계산해 접두 트리로 실행합니다(실험 기능) |
+| `--session-cache-gb 40` | 이전 요청의 상태를 유지해 에이전트의 다음 단계는 새 부분만 읽고, 시작이 같은 요청은 그 부분을 한 번만 계산합니다 |
 | `--batch-invariant` | 어떤 요청과 함께 배치되어도 같은 요청은 비트 단위로 같은 결과를 냅니다. 속도는 조금 느려집니다 |
 | `--quantize fp8` | NVIDIA Ada, Hopper, Blackwell GPU에서 Qwen2.5, Qwen3, Qwen3.5, Gemma 4를 FP8로 실행합니다 |
 | `--quantize int8` | NVIDIA Ampere 이후 GPU와 AMD Instinct GPU에서 Qwen2.5, Qwen3, Qwen3.5, Gemma 4를 int8로 실행합니다. `--batch-invariant`를 함께 쓰면 어떤 부하에서도 비트 단위로 같은 결과를 냅니다 |

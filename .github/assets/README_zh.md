@@ -36,12 +36,13 @@
 
 ## 🔥 动态
 
+- 🧩 **2026-12-24** Flide 0.2.6 新增信息抽取模型 [Vela 3](https://docs.flide.org/models/vela3/)（最高比它的发布版快 10.3 倍）和 NVIDIA 的 [Nemotron 3.5 Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)。
 - ⚡ **2026-12-18** Flide 0.2.5 新增 [d3 v3.1](https://huggingface.co/vllm-sr/d3)、[APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2)、[Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B)、[oenogarum](https://huggingface.co/plantwaterer/oenogarum)、[munku](https://huggingface.co/plantwaterer/munku)、[PKU-KCL-Meteor](https://docs.flide.org/models/meteor/)、[Stealth Sheep](https://docs.flide.org/models/stealth_sheep/) 和更快的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 实时流，最高比它们的发布版快 8.5 倍。
 - 🧩 **2026-12-10** Flide 0.2.4 新增 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d)、[cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304)、[Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4) 和 [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)，最高比它们的发布版快 9.4 倍；[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) 最高比 vLLM 快 7.4 倍。
-- 🧩 **2026-12-07** Flide 0.2.3 新增 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) 和 FunAudioLLM 的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)，最高分别比 vLLM 快 7.2 倍和 5.5 倍。
 
 <details><summary>更早的动态</summary>
 
+- 🧩 **2026-12-07** Flide 0.2.3 新增 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) 和 FunAudioLLM 的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)，最高分别比 vLLM 快 7.2 倍和 5.5 倍。
 - 🎧 **2026-12-01** Flide 0.2.2 支持音频，新增 LiquidAI 的 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) 和 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)，以及 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 模型。
 - 🍎 **2026-11-29** Flide 0.2.1 支持 Apple 芯片的 [Mac](https://docs.flide.org/install/#macs)（通过 MLX）。
 - 🚀 **2026-11-27** Flide 0.2.0 支持 AMD Instinct 显卡，在一张 MI210 上最高比 vLLM 快 6.9 倍。
@@ -101,7 +102,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 
 ## 模型
 
-后三列是 Flide 回答单个请求比该模型发布版自带的引擎快多少倍，取每个数据集上请求的中位延迟，在一张 H200 上测，DI 指 Decision Index。聊天模型对比的是 vLLM 和 SGLang 中更快的那个（vLLM 不接 Qwen2.5，它只和 SGLang 比；Qwen4 只和 vLLM 比），OneJev 对比的是它换用 Flide 之前的 qev，KnowLine 4B、KnowLine 35B 与 Turion 和各自的发布版一样用 FP8 跑（`--quantize fp8`）。T-Decision 测的是它的 FP8 检查点；cerno v1 是在 A40 上测的，速度见它的文档页。GLiDE、Nimble-v4-max 和 d1 的类型化问题要另装 `uv pip install flide-contrib`。带 ~ 的是测过的几个尺寸的平均值。Qwen-Audio-Jev 只收音频，在它的官方测试集和 FLEURS 上，Flide 比它的 vLLM 后端快 3.8 到 5.5 倍。
+后三列是 Flide 回答单个请求比该模型发布版自带的引擎快多少倍，取每个数据集上请求的中位延迟，在一张 H200 上测，DI 指 Decision Index。聊天模型和 Nemotron Decision 对比的是 vLLM 和 SGLang 中更快的那个（vLLM 不接 Qwen2.5，它只和 SGLang 比；Qwen4 只和 vLLM 比），OneJev 对比的是它换用 Flide 之前的 qev，KnowLine 4B、KnowLine 35B 与 Turion 和各自的发布版一样用 FP8 跑（`--quantize fp8`）。T-Decision 测的是它的 FP8 检查点；cerno v1 是在 A40 上测的，速度见它的文档页。GLiDE、Nimble-v4-max 和 d1 的类型化问题要另装 `uv pip install flide-contrib`。带 ~ 的是测过的几个尺寸的平均值。Qwen-Audio-Jev 只收音频，在它的官方测试集和 FLEURS 上，Flide 比它的 vLLM 后端快 3.8 到 5.5 倍。Vela 3 做的是抽取，在这类问题上 Flide 比它的发布版快 2.2 到 10.3 倍。
 
 | 模型 | 输入 | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -141,6 +142,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 | [mammoth](https://huggingface.co/baselabs/mammoth-1) | 文本、图片 | ~5.4× | ~4.2× | ~2.7× |
 | [mogan](https://huggingface.co/moganai/mogan-decision-31B-it) | 文本 | 1.6× | 8.5× | 1.8× |
 | [munku](https://huggingface.co/plantwaterer/munku) | 文本 | 1.8× | 1.9× | 1.7× |
+| [Nemotron Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) | 文本 | 1.1× | 1.0× | 1.0× |
 | [OneJev](https://huggingface.co/collections/OmniJev/onejev16-6ad27669cb868abe0516486d) | 文本、图片、视频 | ~6.8× | 7.3× | 4.7× |
 | [Open-Jev](https://huggingface.co/collections/ZefanCai/open-jev-6ab049b9d43a267bae4dedc8) | 文本 | 4.2× | 5.0× | ~1.5× |
 | [PKU-KCL-Meteor-v1.5-0.8B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-0.8B), [PKU-KCL-Meteor-v1.5-2B](https://huggingface.co/chiranko/PKU-KCL-Meteor-v1.5-2B) | 文本 | ~5.5× | ~1.8× | ~1.8× |
@@ -161,6 +163,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 | [this-that](https://huggingface.co/flock-io/this-that-model-1.0) | 文本 | 4.3× | 1.5× | 2.0× |
 | [torchcast](https://huggingface.co/torchcast-ai/torchcast-decision-27b) | 文本、图片 | 1.6× | 8.4× | 1.5× |
 | [Turion](https://huggingface.co/turion-ai/turion-jev-31b) | 文本 | 1.1× | 1.1× | 1.0× |
+| [vela3-flash](https://huggingface.co/vllm-sr/vela3-flash), [vela3-mini](https://huggingface.co/vllm-sr/vela3-mini), [vela3-lite](https://huggingface.co/vllm-sr/vela3-lite) | 文本、图片 |  |  |  |
 | [Wald](https://huggingface.co/collections/org2ai/wald) | 文本 | 1.6× | 12.7× | 1.5× |
 | [Xor](https://huggingface.co/juspay/Xor-26B-A4B) | 文本、图片、视频 | 2.5× | 6.2× | 2.8× |
 
@@ -168,8 +171,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 
 | 选项 | 作用 |
 |---|---|
-| `--session-cache-gb 40` | 保存之前请求的状态，智能体的下一步只读新增的部分 |
-| `--prefix-tree` | Qwen3.5 的请求共用的前缀只算一次，按前缀树运行（实验功能） |
+| `--session-cache-gb 40` | 保存之前请求的状态，智能体的下一步只读新增的部分；多个请求开头相同时，开头只算一次 |
 | `--batch-invariant` | 无论和哪些请求同批，同一个请求的结果逐位相同，速度略慢 |
 | `--quantize fp8` | 在 NVIDIA Ada、Hopper、Blackwell 显卡上以 FP8 运行 Qwen2.5、Qwen3、Qwen3.5 和 Gemma 4 |
 | `--quantize int8` | 在 NVIDIA Ampere 及更新的显卡和 AMD Instinct 显卡上以 int8 运行 Qwen2.5、Qwen3、Qwen3.5 和 Gemma 4，加上 `--batch-invariant` 后任何负载下结果都逐位相同 |
