@@ -11,21 +11,6 @@ from ..base import norm_eps
 from ...kernels.fp8 import mm, swiglu_mm
 
 
-def merge(linears) -> torch.Tensor:
-    """One weight matrix for several nn.Linear that read the same input; each module's weight
-    becomes a row slice of it, so the HF modules keep working and no memory is added."""
-    for m in linears:
-        if m.bias is not None:
-            raise ValueError("fused projections assume bias-free linear layers")
-    w = torch.cat([m.weight.data for m in linears], 0)
-    at = 0
-    for m in linears:
-        n = m.weight.shape[0]
-        m.weight.data = w[at: at + n]
-        at += n
-    return w
-
-
 def rms(x, w, eps: float, dtype=None):
     """`dtype`: the output's (x's by default), the products' input when x is a float32 residual stream."""
     return pw.rms_norm(x, w, eps, dtype=dtype)

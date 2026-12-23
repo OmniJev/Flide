@@ -20,24 +20,7 @@ from ... import lora
 from ...kernels import attention as attn_kernel
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import mm, swiglu_mm
-from ..base import by_rows, norm_eps
-
-
-def _merge(linears):
-    """One weight for several bias-free nn.Linear that read the same input; each module's weight becomes a row slice
-    of it."""
-    if len(linears) == 1:
-        return linears[0].weight
-    for m in linears:
-        if m.bias is not None:
-            raise ValueError("fused projections assume bias-free linear layers")
-    w = torch.cat([m.weight.data for m in linears], 0)
-    at = 0
-    for m in linears:
-        n = m.weight.shape[0]
-        m.weight.data = w[at: at + n]
-        at += n
-    return w
+from ..base import by_rows, merge, norm_eps
 
 
 def conv_prev(T: int, Tp: int, cu_prefix: torch.Tensor, cu_suffix: torch.Tensor, branch: torch.Tensor,
@@ -92,12 +75,12 @@ class FusedDecoder:
         for layer in lm.layers:
             ff = layer.feed_forward
             gu = [ff.w1, ff.w3]
-            w = {"gate_up": lora.attached(_merge(gu), gu), "down": lora.attached(ff.w2.weight, [ff.w2]),
+            w = {"gate_up": lora.attached(merge(gu), gu), "down": lora.attached(ff.w2.weight, [ff.w2]),
                  "inter": ff.w1.weight.shape[0]}
             if layer.is_attention_layer:
                 a = layer.self_attn
                 mods = [a.q_proj, a.k_proj, a.v_proj]
-                w.update({"qkv": lora.attached(_merge(mods), mods), "o": lora.attached(a.out_proj.weight, [a.out_proj]),
+                w.update({"qkv": lora.attached(merge(mods), mods), "o": lora.attached(a.out_proj.weight, [a.out_proj]),
                           "hd": a.head_dim, "nh": a.q_proj.weight.shape[0] // a.head_dim,
                           "nkv": a.k_proj.weight.shape[0] // a.head_dim, "scale": a.scaling})
             else:

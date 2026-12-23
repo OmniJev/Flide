@@ -16,24 +16,22 @@ from pathlib import Path
 
 import torch
 
-from ... import lora
 from ...formats.base import FINAL
 from ...kernels import attention as attn_kernel
 from ..pack import PackedBatch
-from ..base import Backbone
 from ..gemma4 import _Meta, window_ranges
 from ..load import blank, build, holds_vision, load_into
 from .model import Lfm3ForCausalLM, text_config
 from .. import quant
 from .fused import FusedDecoder
+from ..lfm2 import Lfm2
 from ..lfm2.fused import conv_prev
 
 
-class Lfm3(Backbone):
+class Lfm3(Lfm2):
     model_types = ("lfm3", "lfm3_vl", "lfm3_omni")   # lfm3_omni: its speech decoders go unread
-    session_states = False   # a resumed prefix would need its saved convolution inputs
     set_attention = True
-    chunked_rows = True   # a long prefix runs whole ("set" reads a state both ways), its per-token work in chunks
+    decoder_class = FusedDecoder
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
@@ -122,16 +120,6 @@ class Lfm3(Backbone):
                 s.tail = weights[s.key[0]]["nh"]   # a gate row per query head (the modules' weights may be freed)
         return slots
 
-    def quantize_fp8(self) -> int:
-        return quant.fp8(self._slots())
-
-    def calibrate_int8(self, run, alpha: float = 0.75) -> int:
-        return quant.calibrate_int8(self._slots(), run, alpha)
-
-    def vision_positions(self, ids, vision):
-        """LFM3-VL places every token at its index (no multimodal rotary positions)."""
-        return None, 0
-
     def encode_vision(self, ids: torch.Tensor, h: torch.Tensor, visions: list) -> torch.Tensor:
         """Embeddings with the pictures' and the clips' features in their placeholders; `visions` are the jobs'
         processor outputs (pixel_values, image_grid_thw; input_features, feature_attention_mask), in the order their
@@ -153,11 +141,6 @@ class Lfm3(Backbone):
             raise ValueError(f"{int(mask.sum())} {what} tokens for {feats.shape[0]} {what} features")
         return h.masked_scatter(mask[:, None], feats.to(h.dtype))
 
-    def decoder(self):
-        if self._fused is None or self._fused.dtype != self.lm.layers[0].feed_forward.w1.weight.dtype:
-            self._fused = FusedDecoder(self.lm)
-        return self._fused
-
     def request_graphs(self):
         """CUDA graphs for rounds of requests and for "set" plans (graphs.py), built on first use; None without CUDA
         graphs."""
@@ -168,9 +151,6 @@ class Lfm3(Backbone):
 
             self._graphs = Lfm3Graphs(self)
         return self._graphs
-
-    def output_head(self):
-        return lora.output_head(self.model.get_output_embeddings())
 
     @torch.inference_mode()
     def forward(self, b: PackedBatch, pad_to: int | None = None) -> dict:

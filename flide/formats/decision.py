@@ -8,11 +8,12 @@ temperature before the softmax; the answers take the same formulas (answers.py).
 share that start, as every family's do.
 
 A checkpoint with a decision head of its own (head.safetensors or readout.safetensors: JEV, vLLM's decision models)
-belongs to that family's plugin, not here; so does one whose config names a LoRA subfolder, and requests with images
-are refused, until they are needed."""
+belongs to that family's plugin, not here, and so does one that reads its prompts both ways (config.json's is_causal
+false), which this family's causal reading would answer wrongly; one whose config names a LoRA subfolder, and requests
+with images, are refused, until they are needed."""
 from __future__ import annotations
 
-import math
+import json
 import string
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from typing import Any
 import transformers
 
 from .checkpoint import load_tokenizer
-from .answers import make_choice, make_noul, make_score
+from .answers import make_choice, make_noul, make_score, softmax
 from .base import Format, Plan, Read
 from .registry import register
 from .schema import SystemOneRequest, SystemOneResponse, Usage
@@ -45,7 +46,14 @@ class Decision(Format):
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
         d = Path(model_dir)
-        return (d / "decision.json").is_file() and not any((d / f).is_file() for f in HEADS)
+        if not (d / "decision.json").is_file() or any((d / f).is_file() for f in HEADS):
+            return False
+        try:
+            cfg = json.loads((d / "config.json").read_text())
+        except (OSError, ValueError):
+            return True
+        text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        return text.get("is_causal", cfg.get("is_causal", True)) is not False
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 65536):
         DecisionConfig, label_token_ids, _ = _api()
@@ -103,10 +111,7 @@ class Decision(Format):
         for group, out in zip(plan.data, outputs):
             for (name, kind, options), row in zip(group, out[0]):
                 t = float(self.config.temperature.get(kind, 1.0))
-                z = [row[r] / t for r in self.rows[kind][: len(options)]]
-                top = max(z)
-                w = [math.exp(x - top) for x in z]
-                probs = [x / sum(w) for x in w]
+                probs = softmax([row[r] / t for r in self.rows[kind][: len(options)]])
                 if kind == "noul":
                     answers[name] = make_noul(probs[options.index("true")])
                 elif kind == "choice":

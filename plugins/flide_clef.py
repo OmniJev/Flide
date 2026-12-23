@@ -32,6 +32,7 @@ from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
+from flide.formats.pictures import family_processor
 
 CONFIG = "joint_head_config.json"
 WEIGHTS = "joint_head.safetensors"
@@ -126,6 +127,7 @@ class _Normed:
 @register("clef")
 class Clef(Format):
     backbones = ("qwen3_5", OMNI)
+    on_device = True
     max_choice_options = 256
     max_score_levels = 256
 
@@ -145,20 +147,7 @@ class Clef(Format):
         d = Path(model_dir)
         return (d / CONFIG).is_file() and (d / WEIGHTS).is_file()
 
-    @property
-    def processor(self):
-        """The checkpoint's processor with this family's tokenizer (images only)."""
-        p = getattr(self, "_processor", None)
-        if p is None:
-            try:
-                p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images need torchvision: pip install torchvision") from e
-            p.tokenizer = self.tokenizer
-            self._processor = p
-        return p
+    processor = family_processor
 
     def load_heads(self, backbone) -> dict[str, Any]:
         head = _head_module(self.config)

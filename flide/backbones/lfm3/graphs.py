@@ -14,8 +14,7 @@ import numpy as np
 import torch
 
 from ..gemma4 import _Meta, window_ranges
-from ..lfm2.graphs import Lfm2Graphs, log
-from ..parallel import capturing
+from ..lfm2.graphs import Lfm2Graphs
 
 
 class Lfm3Graphs(Lfm2Graphs):
@@ -57,32 +56,18 @@ class Lfm3Graphs(Lfm2Graphs):
     @torch.inference_mode()
     def capture_wide(self, L: int) -> bool:
         """The wide set graph of rung `L`, read at up to `L` rows."""
-        if L in self.wide:
-            return True
-        if L in self.wide_failed:
-            return False
         if self.wout is None:
             n, dev = self.ladder[-1], self.bb.device
             self.wout = torch.zeros(n, self.bb.config.hidden_size, device=dev, dtype=self.bb.dtype)
             self.wreads = torch.zeros(n, dtype=torch.long, device=dev)
             self.host_wreads = torch.zeros(n, dtype=torch.long, pin_memory=True)
-        try:
+
+        def stage():
             self._stage_dummy(L)
             self.wreads.zero_()
-            self._body(L, wide=True)
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with capturing(g, self.pool):
-                self._body(L, wide=True)
-            torch.cuda.synchronize()
-        except (RuntimeError, torch.OutOfMemoryError) as exc:
-            log.warning("wide CUDA graph (lfm3, %d tokens) not captured (%s: %s); such plans run eagerly", L,
-                        type(exc).__name__, str(exc)[:200])
-            self.wide_failed.add(L)
-            torch.cuda.empty_cache()
-            return False
-        self.wide[L] = g
-        return True
+
+        return self._record(self.wide, self.wide_failed, L, stage, lambda: self._body(L, wide=True),
+                            "wide CUDA graph (lfm3, %d tokens) not captured (%s: %s); such plans run eagerly")
 
     def _stage_dummy(self, L: int) -> None:
         super()._stage_dummy(L)

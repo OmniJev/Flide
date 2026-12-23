@@ -15,13 +15,12 @@ and the questions of a request fork from the tokens their prompts share. Prompts
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any
 
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
@@ -80,14 +79,6 @@ def render_user(kind: str, state: str, instructions: str, options: list[tuple[st
             f"{HINT.get(kind, HINT['choice'])}\n\n"
             "Options:\n" + "\n".join(lines) + "\n\n"
             f"Answer with the code of one option ({codes[0]} to {codes[len(options) - 1]}).")
-
-
-def _softmax(xs: list[float], t: float) -> list[float]:
-    z = [x / t for x in xs]
-    m = max(z)
-    w = [math.exp(x - m) for x in z]
-    s = sum(w)
-    return [x / s for x in w]
 
 
 @register("turion")
@@ -200,7 +191,8 @@ class Turion(Format):
             q = qs[i]
             if q["n"] == 1:
                 continue
-            p = _softmax(list(out[0][0][: q["n"]]), self.temperature.get(q["type"], 1.0))
+            t = self.temperature.get(q["type"], 1.0)
+            p = softmax([x / t for x in out[0][0][: q["n"]]])
             if rev:
                 probs[i] = [0.5 * (a + b) for a, b in zip(probs[i], p[::-1])]
             else:

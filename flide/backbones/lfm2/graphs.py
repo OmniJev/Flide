@@ -1,6 +1,6 @@
 """Requests from CUDA graphs (lfm2), one or several per replay.
 
-LFM2 keeps no recurrent state either, so a round is one packed stream as on gemma4 (graphs.py there): every prefix,
+LFM2 keeps no recurrent state either, so a round is one packed stream as on gemma4 (backbones/flat.py): every prefix,
 then every branch, then padding, with the attention metadata (job, branch, position, key ranges) and the
 convolution's gather indices (each token's earlier inputs in its own sequence: a branch's first tokens read the end
 of its prefix) staged next to the tokens. One graph per length rung serves every round; a one-branch request runs as
@@ -10,87 +10,26 @@ computed before the replay and written into the round's embeddings.
 """
 from __future__ import annotations
 
-import bisect
-import logging
 import time
 
 import numpy as np
 import torch
 
 from ..base import capture_progress
-from ..parallel import capturing
+from ..flat import BMAX, LADDER, FlatGraphs, log
 from .meta import _Meta
 
-log = logging.getLogger("flide.graphs")
 
-LADDER = (tuple(range(64, 512, 32)) + tuple(range(512, 4096, 64)) + tuple(range(4096, 8192, 128))
-          + tuple(range(8192, 16385, 256)))
-BMAX = 1024
-REQUESTS = 64
-
-
-class Lfm2Graphs:
+class Lfm2Graphs(FlatGraphs):
     block_attention = False
     prefix_attention = False
 
     def __init__(self, bb, ladder=LADDER, bmax: int = BMAX):
-        self.bb = bb
-        self.media = bb.vlm is not None
-        self.ladder = tuple(ladder)
-        self.bmax = bmax
         self.keep = bb.decoder().keep
-        dev = bb.device
-        n = self.ladder[-1]
-        self.ids = torch.zeros(n, dtype=torch.long, device=dev)
-        self.pos = torch.zeros(n, dtype=torch.long, device=dev)
-        self.meta = torch.zeros(3, n, dtype=torch.int32, device=dev)   # job, branch, position
-        self.ranges = torch.zeros(n, 4, dtype=torch.int32, device=dev)
-        self.prev = torch.zeros(n, max(1, self.keep), dtype=torch.long, device=dev)
-        self.reads = torch.zeros(bmax, dtype=torch.long, device=dev)
-        self.emb = torch.zeros(n, bb.config.hidden_size, device=dev, dtype=bb.dtype)
-        self.host = torch.zeros(9 + max(1, self.keep), n, dtype=torch.long, pin_memory=True)
-        self.host_reads = torch.zeros(bmax, dtype=torch.long, pin_memory=True)
-        self.out = torch.zeros(bmax, bb.config.hidden_size, device=dev, dtype=bb.dtype)
-        self.staged = torch.cuda.Event()
-        self.staged.record()
-        self.pool = torch.cuda.graph_pool_handle()
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.failed: set[int] = set()
-        self.flat_max = self.ladder[-1]
-
-    def nread(self, L: int) -> int:
-        return min(self.bmax, max(8, L // 8))
-
-    @staticmethod
-    def nreq(L: int) -> int:
-        return min(REQUESTS, max(1, L // 32))
-
-    def _rung(self, tokens: int, reads: int, requests: int = 1) -> int | None:
-        i = bisect.bisect_left(self.ladder, tokens)
-        while i < len(self.ladder) and (self.nread(self.ladder[i]) < reads or self.nreq(self.ladder[i]) < requests):
-            i += 1
-        return self.ladder[i] if i < len(self.ladder) else None
-
-    def fits(self, prefix_len: int, suffix_lens: list[int]) -> bool:
-        return self._rung(prefix_len + sum(suffix_lens), max(1, len(suffix_lens))) is not None
-
-    def shapes(self):
-        return list(self.ladder)
-
-    def flat_shapes(self):
-        return [("flat", L) for L in self.ladder]
-
-    @staticmethod
-    def flat_cost(req) -> tuple[int, int, int]:
-        pre, sufs = req[0], req[1]
-        return len(pre) + sum(map(len, sufs)), (len(sufs) - 1 if len(sufs) > 1 else 0), 0
-
-    def flat_rung(self, requests: int, tokens: int, branches: int, chunks: int = 0) -> int | None:
-        return self._rung(tokens, requests + branches, requests) if requests else None
-
-    def flat_shape(self, reqs) -> int | None:
-        cost = [self.flat_cost(r) for r in reqs]
-        return self.flat_rung(len(reqs), sum(c[0] for c in cost), sum(c[1] for c in cost))
+        k = max(1, self.keep)
+        # meta: job, branch, position; host: ids, pos, those three, 4 ranges, each token's k earlier inputs
+        super().__init__(bb, ladder, bmax, meta=3, host=9 + k)
+        self.prev = torch.zeros(self.flat_max, k, dtype=torch.long, device=bb.device)
 
     def _body(self, L: int):
         dec = self.bb.decoder()
@@ -100,31 +39,9 @@ class Lfm2Graphs:
         n = self.nread(L)
         self.out[:n].copy_(dec.final(h.index_select(0, self.reads[:n])))
 
-    @torch.inference_mode()
     def capture(self, L: int) -> bool:
-        if L in self.graphs:
-            return True
-        if L in self.failed:
-            return False
-        try:
-            self._stage_dummy(L)
-            self._body(L)
-            torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with capturing(g, self.pool):
-                self._body(L)
-            torch.cuda.synchronize()
-        except (RuntimeError, torch.OutOfMemoryError) as exc:
-            log.warning("CUDA graph (lfm2, %d tokens) not captured (%s: %s); that length runs eagerly", L,
-                        type(exc).__name__, str(exc)[:200])
-            self.failed.add(L)
-            torch.cuda.empty_cache()
-            return False
-        self.graphs[L] = g
-        return True
-
-    def capture_flat(self, log_fn=None, max_tokens: int | None = None) -> None:
-        self.capture_all(log_fn, max_tokens)
+        return self._record(self.graphs, self.failed, L, lambda: self._stage_dummy(L), lambda: self._body(L),
+                            "CUDA graph (lfm2, %d tokens) not captured (%s: %s); that length runs eagerly")
 
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         t0 = time.perf_counter()
@@ -135,26 +52,8 @@ class Lfm2Graphs:
         (log_fn or log.info)(f"captured {len(self.graphs)} CUDA graphs (lfm2) in {time.perf_counter() - t0:.1f}s")
 
     def _stage_dummy(self, L: int) -> None:
-        ar = torch.arange(L, device=self.ids.device)
-        self.ids[:L].fill_(0)
-        self.pos[:L].copy_(ar)
-        self.meta[0, :L].copy_(-1 - ar)
-        self.meta[1, :L].fill_(-2)
-        self.meta[2, :L].zero_()
-        self.emb[:L].zero_()
-        self.ranges[:L, :2].zero_()
-        self.ranges[:L, 2].copy_(ar)
-        self.ranges[:L, 3].copy_(ar + 1)
+        super()._stage_dummy(L)
         self.prev[:L].fill_(L)
-        self.reads.zero_()
-
-    @torch.inference_mode()
-    def run(self, prefix: list[int], suffixes: list[list[int]], lazy: bool = True):
-        if not lazy:
-            L = self.flat_shape([(prefix, suffixes)])
-            if L is None or L not in self.graphs:
-                return None
-        return self.run_flat([(prefix, suffixes)])
 
     @torch.inference_mode()
     def run_flat(self, reqs):

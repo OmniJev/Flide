@@ -9,18 +9,18 @@ first differ, and that shared part is the plan's prefix: computed once, every ca
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any
 
 import transformers
 from safetensors.torch import load_file
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax_at
 from flide.api.schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
-from flide.formats.tokens import SERIAL, Pieces
+from flide.formats.next_token import readout
+from flide.formats.tokens import Pieces, encode_many
 
 from .prepare import FORMAT_ID
 
@@ -37,7 +37,7 @@ class ScalarHead:
         self.bias = bias.float()
 
     def __call__(self, hidden):
-        return hidden.float() @ self.weight.T + self.bias
+        return readout(hidden.float(), self.weight) + self.bias
 
 
 @register("open_jev", format_ids=(FORMAT_ID,))
@@ -107,7 +107,7 @@ class OpenJev(Format):
         if pre or post:
             window, first_tail = context[-256:], tails[0] + post
             if enc(window + first_tail) == enc(window) + enc(first_tail):
-                return self._encode_first(pre + context), self._encode_many([t + post for t in tails])
+                return self._encode_first(pre + context), encode_many(self.tokenizer, [t + post for t in tails])
         return [], [self._prompt(context + t) for t in tails]
 
     def _encode_first(self, text: str) -> list[int]:
@@ -119,13 +119,6 @@ class OpenJev(Format):
         if len(parts) == 1 or bt.encode("", add_special_tokens=True).ids:
             return bt.encode(text, add_special_tokens=True).ids
         return [i for e in bt.encode_batch(parts, add_special_tokens=False) for i in e.ids]
-
-    def _encode_many(self, texts: list[str]) -> list[list[int]]:
-        """enc of several texts through the tokenizer's own library: a few one by one, more in one parallel batch."""
-        bt = self.tokenizer.backend_tokenizer
-        if len(texts) <= SERIAL:
-            return [bt.encode(t, add_special_tokens=False).ids for t in texts]
-        return [e.ids for e in bt.encode_batch(texts, add_special_tokens=False)]
 
     def plan(self, request, **_) -> Plan:
         state, records = self._records(request)
@@ -162,14 +155,10 @@ class OpenJev(Format):
         scores: dict[str, list[float]] = {}
         for qid, out in zip(plan.data["owners"], outputs):
             scores.setdefault(qid, []).append(float(out[0][0][0]))
-        T = self.temperature
         answers = {}
         for qid, kind, question, keys, options, levels in plan.data["records"]:
             s = scores[qid]
-            logits = [0.0, s[0]] if kind == "noul" else s
-            m = max(logits)
-            e = [math.exp((x - m) / T) for x in logits]
-            probs = [x / sum(e) for x in e]
+            probs = softmax_at([0.0, s[0]] if kind == "noul" else s, self.temperature)
             if kind == "noul":
                 answers[qid] = make_noul(probs[1])
             elif kind == "choice":

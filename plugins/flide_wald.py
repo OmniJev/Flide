@@ -28,12 +28,13 @@ from typing import Any
 
 import transformers
 
-from flide.api.answers import _round, make_choice, make_noul, make_score
+from flide.api.answers import _round, logsumexp, make_choice, make_noul, make_score, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import TokenRows
-from flide.formats.tokens import Pieces
+from flide.formats.template import outline
+from flide.formats.tokens import Pieces, common_start
 
 ENGINE = "systemone-vllm-gemma-chat"
 SYSTEM = ("You are a calibration engine inside a decision system. You are given a state, a question and lettered "
@@ -46,20 +47,8 @@ POSITIONAL = re.compile(r"[a-z]|o[0-9]+")
 READ = Read("letters")
 
 
-def render(v: Any, indent: int = 0) -> str:
-    pad = "  " * indent
-    if v is None:
-        return ""
-    if isinstance(v, (str, int, float, bool)):
-        return str(v)
-    if isinstance(v, list):
-        return "\n".join(f"{pad}- {render(x, indent + 1).lstrip()}" for x in v)
-    return "\n".join(f"{pad}{k}:\n{render(x, indent + 1)}" if isinstance(x, (dict, list)) else f"{pad}{k}: {render(x)}"
-                     for k, x in v.items())
-
-
 def option_text(name: str, desc: Any) -> str:
-    return name if desc is None or desc == "" else f"{name}: {render(desc)}"
+    return name if desc is None or desc == "" else f"{name}: {outline(desc)}"
 
 
 def plain(text: Any) -> str:
@@ -78,7 +67,7 @@ def options_of(q) -> tuple[list[str], list[str]]:
         if all(POSITIONAL.fullmatch(k) for k in keys):
             texts = [t[len(k) + 2:] if t.startswith(f"{k}: ") else t for k, t in zip(keys, texts)]
         return keys, texts
-    return [str(i) for i in range(len(q.criteria))], [render(x) for x in q.criteria]
+    return [str(i) for i in range(len(q.criteria))], [outline(x) for x in q.criteria]
 
 
 def user_message(state: str, instructions: str, options: list[str]) -> str:
@@ -168,14 +157,14 @@ class Wald(Format):
     def _plan(self, request: SystemOneRequest, rows: list[tuple], data: dict) -> Plan:
         """rows: (question id, option indices or None, what the read stands for); one branch each, forked from the
         state."""
-        state = render(request.state)
+        state = outline(request.state)
         texts = []
         for qid, idx, _ in rows:
             q = request.questions[qid]
             _, opts = options_of(q)
             if idx is not None:
                 opts = [opts[i] for i in idx]
-            texts.append(self._text(state, render(q.instructions), opts))
+            texts.append(self._text(state, outline(q.instructions), opts))
         shared = texts[0]
         for t in texts[1:]:
             n = 0
@@ -192,11 +181,7 @@ class Wald(Format):
         longest = len(head) + max(len(r) for r in rest)
         if longest + 1 > self.max_len:
             raise ValueError(f"prompt of {longest} tokens is longer than the maximum context length {self.max_len}")
-        m = min(len(r) for r in rest) - 1
-        for i in range(m):
-            if any(r[i] != rest[0][i] for r in rest):
-                m = i
-                break
+        m = common_start(rest)
         return Plan(head + rest[0][:m], [r[m:] for r in rest], (READ,), {**data, "rows": rows})
 
     def plan(self, request: SystemOneRequest, **_) -> Plan:
@@ -218,14 +203,7 @@ class Wald(Format):
 
     def _probs(self, out, n: int) -> list[float]:
         logits = out[0][0]
-        z = []
-        for rows in self.form_rows[:n]:
-            m = max(logits[r] for r in rows)
-            z.append(m + math.log(sum(math.exp(logits[r] - m) for r in rows)))
-        m = max(z)
-        e = [math.exp(v - m) for v in z]
-        s = sum(e)
-        return [x / s for x in e]
+        return softmax([logsumexp([logits[r] for r in rows]) for rows in self.form_rows[:n]])
 
     def _absorb(self, request: SystemOneRequest, plan: Plan, outputs) -> dict:
         d = plan.data

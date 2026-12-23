@@ -31,6 +31,7 @@ class Lfm2(Backbone):
     model_types = ("lfm2", "lfm2_vl")
     session_states = False   # not yet: a resumed prefix needs its saved convolution inputs
     chunked_rows = True   # a long prefix runs whole, its per-token work in chunks (Engine prefill_chunk)
+    decoder_class = FusedDecoder   # what `decoder` builds over the weights (LFM3: its own)
 
     @classmethod
     def load(cls, model_dir: str, device: str = "cuda:0", dtype: str = "bfloat16", vision: bool | None = None,
@@ -104,7 +105,7 @@ class Lfm2(Backbone):
 
     def decoder(self):
         if self._fused is None or self._fused.dtype != self.lm.layers[0].feed_forward.w1.weight.dtype:
-            self._fused = FusedDecoder(self.lm)
+            self._fused = self.decoder_class(self.lm)
         return self._fused
 
     def _slots(self) -> list:
@@ -130,7 +131,7 @@ class Lfm2(Backbone):
         return quant.calibrate_int8(self._slots(), run, alpha)
 
     def vision_positions(self, ids, vision):
-        """LFM2-VL places every token at its index (no multimodal rotary positions)."""
+        """LFM2-VL and LFM3-VL place every token at its index (no multimodal rotary positions)."""
         return None, 0
 
     def encode_vision(self, ids: torch.Tensor, h: torch.Tensor, visions: list) -> torch.Tensor:

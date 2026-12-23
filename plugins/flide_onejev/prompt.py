@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from flide.api.schema import ChoiceQuestion, NoulQuestion, Question, ScoreQuestion
+from flide.formats.answers import entry_text
 
 PROMPT_VERSION = "onejev-labels-v2"
 
@@ -48,15 +49,6 @@ NOUL_DEFAULT_TRUE = "the statement is true / the answer is yes"
 NOUL_DEFAULT_FALSE = "the statement is false / the answer is no"
 
 
-def render_entry(entry: Any) -> str:
-    """Render an instructions / criteria entry (string, object, array or null) as text."""
-    if entry is None:
-        return ""
-    if isinstance(entry, str):
-        return entry.strip()
-    return json.dumps(entry, ensure_ascii=False, indent=2)
-
-
 def render_state(state: Any) -> str:
     if state is None:
         return ""
@@ -83,7 +75,7 @@ class RenderedQuestion:
 def _options_block(names: Sequence[str], descriptions: Sequence[Any], show_names: bool = True) -> str:
     lines = []
     for letter, name, desc in zip(SLOT_LABELS, names, descriptions):
-        text = render_entry(desc)
+        text = entry_text(desc)
         if name is None or (not show_names and text):
             lines.append(f"{letter}. {text}")
         elif text:
@@ -98,20 +90,20 @@ def render_question(qid: str, q: Question, order: Sequence[int] | None = None, s
     permutation debiasing and training augmentation); labels/descriptions follow the permutation."""
     if isinstance(q, NoulQuestion):
         kind = "noul"
-        instructions = render_entry(q.instructions) or NOUL_DEFAULT_INSTRUCTIONS
+        instructions = entry_text(q.instructions) or NOUL_DEFAULT_INSTRUCTIONS
         crit = q.criteria
-        t = render_entry(crit.true) if crit and crit.true is not None else NOUL_DEFAULT_TRUE
-        f = render_entry(crit.false) if crit and crit.false is not None else NOUL_DEFAULT_FALSE
+        t = entry_text(crit.true) if crit and crit.true is not None else NOUL_DEFAULT_TRUE
+        f = entry_text(crit.false) if crit and crit.false is not None else NOUL_DEFAULT_FALSE
         labels, names, descs = ["yes", "no"], ["yes", "no"], [t, f]
     elif isinstance(q, ChoiceQuestion):
         kind = "choice"
-        instructions = render_entry(q.instructions) or "Which option applies to the state?"
+        instructions = entry_text(q.instructions) or "Which option applies to the state?"
         labels = list(q.criteria.keys())
         names = list(labels)
         descs = [q.criteria[k] for k in labels]
     elif isinstance(q, ScoreQuestion):
         kind = "score"
-        instructions = render_entry(q.instructions) or "Which level describes the state?"
+        instructions = entry_text(q.instructions) or "Which level describes the state?"
         labels = [str(i) for i in range(len(q.criteria))]
         names = [f"level {i}" for i in range(len(q.criteria))]
         descs = list(q.criteria)
@@ -129,7 +121,7 @@ def render_question(qid: str, q: Question, order: Sequence[int] | None = None, s
     letters = list(SLOT_LABELS[: len(labels)])
     if style.layout == "json":
         payload = {"criterion": instructions,
-                   "options": [{"letter": l, "description": (f"{n}: {render_entry(d)}" if (style.show_names and n is not None and render_entry(d)) else (render_entry(d) or n))}
+                   "options": [{"letter": l, "description": (f"{n}: {entry_text(d)}" if (style.show_names and n is not None and entry_text(d)) else (entry_text(d) or n))}
                                for l, n, d in zip(letters, names, descs)]}
         suffix = json.dumps(payload, ensure_ascii=False)[1:]
     else:

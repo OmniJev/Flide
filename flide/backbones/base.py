@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from typing import Any, ClassVar
 
+import torch
+
 
 class Backbone:
     model_types: ClassVar[tuple[str, ...]] = ()
@@ -70,6 +72,23 @@ def norm_eps(m) -> float:
     if v is None:
         v = getattr(m, "eps", None)
     return float(v if isinstance(v, (int, float)) else m.variance_epsilon)
+
+
+def merge(linears):
+    """One weight for several bias-free nn.Linear that read the same input; each module's weight becomes a row slice
+    of it."""
+    if len(linears) == 1:
+        return linears[0].weight
+    for m in linears:
+        if m.bias is not None:
+            raise ValueError("fused projections assume bias-free linear layers")
+    w = torch.cat([m.weight.data for m in linears], 0)
+    at = 0
+    for m in linears:
+        n = m.weight.shape[0]
+        m.weight.data = w[at: at + n]
+        at += n
+    return w
 
 
 def by_rows(f, x, rows: int, width: int):

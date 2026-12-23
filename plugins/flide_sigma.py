@@ -13,16 +13,15 @@ as B; its probability is A's. The release answers choice and noul questions; it 
 from __future__ import annotations
 
 import json
-import math
 import string
 from pathlib import Path
 from typing import Any
 
 import transformers
 
-from flide.api.answers import make_choice, make_noul
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, softmax
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import TokenRows
 
@@ -86,13 +85,6 @@ def _options(q) -> tuple[list[str], list[str]]:
         return ["true", "false"], [_text(getattr(c, "true", None)) or "Yes", _text(getattr(c, "false", None)) or "No"]
     keys = list(q.criteria)
     return keys, [_text(q.criteria[k]) or k for k in keys]
-
-
-def _softmax(xs: list[float]) -> list[float]:
-    m = max(xs)
-    w = [math.exp(x - m) for x in xs]
-    s = sum(w)
-    return [x / s for x in w]
 
 
 @register("sigma")
@@ -187,7 +179,7 @@ class Sigma(Format):
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
         answers = {}
         for q, out in zip(plan.data["questions"], outputs):
-            p = _softmax(out[0][0][: q["n"]])
+            p = softmax(out[0][0][: q["n"]])
             answers[q["qid"]] = make_noul(p[0]) if q["type"] == "noul" else make_choice(q["keys"], p)
         usage = Usage(input_tokens=plan.tokens, output_tokens=len(plan.data["questions"]))
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "sigma",

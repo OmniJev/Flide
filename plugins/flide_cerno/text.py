@@ -18,13 +18,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from flide.api.answers import make_choice, make_noul
+from flide.api.answers import log_softmax, make_choice, make_noul, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan
 from flide.formats.template import KNOWN, READ, Template
 
-from . import SPEC, release_questions
+from . import SPEC, Cerno, decider_config, release_questions
 
 READER = "cerno-text"
 AGAIN = "\n\nRead the same input again before answering:\n\n"
@@ -105,22 +105,12 @@ class CernoText(Format):
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        p = Path(model_dir) / "decider_config.json"
-        try:
-            dc = json.loads(p.read_text()) if p.is_file() else None
-        except ValueError:
-            return False
-        return isinstance(dc, dict) and dc.get("reader") == READER
+        return decider_config(model_dir).get("reader") == READER
 
     def load_heads(self, backbone) -> dict[str, Any]:
         return self.t.load_heads(backbone)
 
-    def estimate(self, state: Any, qs: dict) -> float:
-        """The release's _est_tokens."""
-        txt = json.dumps(state, ensure_ascii=False) + json.dumps(qs, ensure_ascii=False)
-        if len(txt) < 24000:
-            return len(txt) / 3.5
-        return len(self.tokenizer(txt, add_special_tokens=False)["input_ids"]) * 1.08
+    estimate = Cerno.estimate
 
     def temperature(self, kind: str, n: int) -> float:
         """The release's _item_temp."""
@@ -174,10 +164,7 @@ class CernoText(Format):
         """Log-probabilities at the question's temperature, in the order the prompt showed the options."""
         _, kind, keys, rows = d
         t = self.temperature(kind, len(keys))
-        z = [float(out[0][0][r]) / t for r in rows]
-        top = max(z)
-        lse = top + math.log(sum(math.exp(x - top) for x in z))
-        return [x - lse for x in z]
+        return log_softmax([float(out[0][0][r]) / t for r in rows])
 
     @staticmethod
     def _canon(lp: list[float], keys: list[str], canon: list[str]) -> list[float]:
@@ -208,11 +195,7 @@ class CernoText(Format):
         answers = {}
         for qid, q in request.questions.items():
             keys, lps = per[qid]
-            avg = [sum(lp[i] for lp in lps) / len(lps) for i in range(len(keys))]
-            top = max(avg)
-            w = [math.exp(x - top) for x in avg]
-            s = sum(w) or 1.0
-            probs = [x / s for x in w]
+            probs = softmax([sum(lp[i] for lp in lps) / len(lps) for i in range(len(keys))])
             if q.type == "noul":
                 answers[qid] = make_noul(probs[keys.index("true")])
             else:

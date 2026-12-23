@@ -22,11 +22,12 @@ from typing import Any
 import transformers
 from safetensors.torch import load_file
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import TokenRows
+from flide.formats.pictures import load_processor
 
 PROTOCOL = {"version": 3, "template": "joint-question-inline-readout-v1", "marker": "<|fim_suffix|>",
             "readout_offset": 0, "max_questions": None, "max_length": None,
@@ -90,12 +91,7 @@ class Pplx(Format):
         """The checkpoint's processor with this family's tokenizer and the release's image bounds (images only)."""
         p = getattr(self, "_processor", None)
         if p is None:
-            try:
-                p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images need torchvision: pip install torchvision") from e
+            p = load_processor(self.model_dir)
             p.tokenizer = self.tokenizer
             p.image_processor.size = {"shortest_edge": MIN_PIXELS, "longest_edge": self.max_pixels}
             self._processor = p
@@ -166,11 +162,7 @@ class Pplx(Format):
         rows = outputs[0][0]
         answers = {}
         for (name, kind, n), logits in zip(plan.data, rows):
-            z = [x / self.temperature for x in logits[:n]]
-            m = max(z)
-            w = [math.exp(x - m) for x in z]
-            s = sum(w)
-            probs = [x / s for x in w]
+            probs = softmax([x / self.temperature for x in logits[:n]])
             q = request.questions[name]
             if kind == "noul":
                 answers[name] = make_noul(probs[1])

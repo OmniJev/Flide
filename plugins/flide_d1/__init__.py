@@ -47,10 +47,12 @@ import torch
 import transformers
 from PIL import Image
 
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, set_fields, softmax
 from flide.formats.base import Format, Plan, Read, media_bytes
+from flide.formats.next_token import Hidden, readout
+from flide.formats.pictures import family_processor
 
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 BREAK = "\u200b"
@@ -165,15 +167,6 @@ def lfm3_audio(wave, s: dict, mel):
     return feats, -(feats.shape[-1] // -s["encoder_stride"])
 
 
-def _given(model) -> dict:
-    """The fields a request set on a pydantic object, as the request wrote them."""
-    if model is None:
-        return {}
-    if isinstance(model, dict):
-        return model
-    return {k: getattr(model, k) for k in model.model_fields_set} | dict(model.model_extra or {})
-
-
 def option_codes(labels: list, scheme: int = 1) -> list[str]:
     """Native letters when the labels are letters, else A..Z, else 00.. (scheme 1) or A..Z then AA, AB.. (scheme 2)."""
     labs = [str(x).strip() for x in labels]
@@ -187,22 +180,10 @@ def option_codes(labels: list, scheme: int = 1) -> list[str]:
     return [f"{i:02d}" for i in range(len(labs))]
 
 
-class _Hidden:
-    """The final-norm hidden states at the read rows, left on the device: `finish` takes the logits of the few tokens
-    each question reads, in float32 (the release rounds its logits to 16 bits, where two close options can tie)."""
-
-    on_device = True
-
-    def __init__(self, weight):
-        self.weight = weight.detach()
-
-    def __call__(self, h):
-        return h
-
-
 @register("d1")
 class D1(Format):
     backbones = ("lfm2_vl", "lfm2", "lfm3_vl", "lfm3", "lfm3_omni")
+    on_device = True
     max_choice_options = 255
 
     def __init__(self, model_dir: str, tokenizer=None, max_request_tokens: int = 262144):
@@ -266,19 +247,7 @@ class D1(Format):
             return False
         return str(auto.get("AutoModel", "")).startswith("modeling_d1") and (d / "prompt.py").is_file()
 
-    @property
-    def processor(self):
-        p = getattr(self, "_processor", None)
-        if p is None:
-            try:
-                p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images need torchvision: pip install torchvision") from e
-            p.tokenizer = self.tokenizer
-            self._processor = p
-        return p
+    processor = family_processor
 
     # ------------------------------------------------------------------ tokens
 
@@ -368,7 +337,7 @@ class D1(Format):
                 lines.append(f"{code} {desc or str(lab).replace('_', ' ')}")
             return f"{instructions}\n\nOptions:\n" + "\n".join(lines) + "\n\nReply with the option code only."
         if q.type == "noul":
-            crit = _given(q.criteria)
+            crit = set_fields(q.criteria)
             extra = f"\nYes: {crit.get('true')}\nNo: {crit.get('false')}" if crit else ""
             return f"{instructions}{extra}\n\nReply with yes or no only."
         legend = "\n".join(f"{i} {name}" for i, name in enumerate(q.criteria))
@@ -399,7 +368,7 @@ class D1(Format):
         weight, bias = backbone.output_head()
         if bias is not None or not hasattr(weight, "index_select"):   # finish reads the rows it needs
             raise ValueError("d1: an output head with a bias or an adapter is not supported")
-        self._head = _Hidden(weight)
+        self._head = Hidden(weight)
         return {HEAD: self._head}
 
     def plan(self, request: SystemOneRequest, **_) -> Plan:
@@ -586,7 +555,7 @@ class D1(Format):
         else:
             h = torch.stack([out[0][0] for out in outputs]).float()
         w = self._head.weight.index_select(0, torch.tensor(flat, device=h.device)).float()
-        picked = (h @ w.T).tolist()
+        picked = readout(h, w).tolist()
         answers = {}
         for (name, kind, gs), logits in zip(plan.data, picked):
             answers[name] = self._answer(request.questions[name], kind, [max(logits[at[i]] for i in g) for g in gs])
@@ -598,10 +567,7 @@ class D1(Format):
         """A noul, choice or score answer from each option's best logit."""
         if self.temperature != 1.0:
             scores = [x / self.temperature for x in scores]
-        m = max(scores)
-        w = [math.exp(s - m) for s in scores]
-        z = sum(w)
-        probs = [x / z for x in w]
+        probs = softmax(scores)
         if kind == "noul":
             return make_noul(probs[0])
         if kind == "choice":

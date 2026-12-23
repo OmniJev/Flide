@@ -27,7 +27,6 @@ come first ("Image k: " before each when there are several); the image processor
 from __future__ import annotations
 
 import json
-import math
 import re
 import string
 from pathlib import Path
@@ -36,12 +35,13 @@ from typing import Any
 import torch
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import NextToken, TokenRows
-from flide.formats.tokens import Pieces
+from flide.formats.pictures import expand
+from flide.formats.tokens import Pieces, common_start
 
 FORMAT = "StartLux-Decision-v1"
 SYSTEM = "Apply the criterion to the evidence. Choose exactly one listed option. Answer with its letter only."
@@ -322,11 +322,7 @@ class Torchcast(Format):
         longest = len(head) + max(len(r) for r in rest)
         if longest > self.max_length:
             raise ValueError(f"prompt is {longest} tokens, limit is {self.max_length}")
-        m = min(len(r) for r in rest) - 1
-        for i in range(m):
-            if any(r[i] != rest[0][i] for r in rest):
-                m = i
-                break
+        m = common_start(rest)
         return Plan(head + rest[0][:m], [r[m:] for r in rest], (READ,), {**data, "rows": rows})
 
     def _media_plan(self, texts: list[str], refs: list, data: dict) -> Plan:
@@ -335,27 +331,11 @@ class Torchcast(Format):
         ip = self.image_processor
         enc = ip(images=[NextToken._open(r) for r in refs], return_tensors="pt")
         counts = (enc["image_grid_thw"].prod(-1) // ip.merge_size ** 2).tolist()
-        rows = []
-        for text in texts:
-            ids, k = [], 0
-            for t in self.tokenizer.encode(text, add_special_tokens=False):
-                if t == self.image_token:
-                    if k == len(counts):
-                        raise ValueError("more image places than images")
-                    ids.extend([t] * counts[k])
-                    k += 1
-                else:
-                    ids.append(t)
-            if k != len(counts):
-                raise ValueError("fewer image places than images")
+        rows = [expand(self.tokenizer.encode(t, add_special_tokens=False), self.image_token, counts) for t in texts]
+        for ids in rows:
             if len(ids) > self.max_length:
                 raise ValueError(f"prompt is {len(ids)} tokens, limit is {self.max_length}")
-            rows.append(ids)
-        m = min(len(r) for r in rows) - 1
-        for i in range(m):
-            if any(r[i] != rows[0][i] for r in rows):
-                m = i
-                break
+        m = common_start(rows)
         prefix = rows[0][:m]
         if sum(t == self.image_token for t in prefix) != sum(counts):
             raise ValueError("the images must sit in the evidence, before every question")
@@ -371,11 +351,7 @@ class Torchcast(Format):
 
     def _probs(self, out, kind: str, n: int) -> list[float]:
         t = self.temperature.get(kind, 1.0)
-        z = [x / t for x in out[0][0][:n]]
-        m = max(z)
-        w = [math.exp(x - m) for x in z]
-        s = sum(w)
-        return [x / s for x in w]
+        return softmax([x / t for x in out[0][0][:n]])
 
     def _wide_rows(self, qid: str, node: dict) -> list[tuple]:
         """The reads a wide choice still needs: its group reads, or the reads of its final round."""

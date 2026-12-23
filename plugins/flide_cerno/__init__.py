@@ -21,6 +21,16 @@ KEYS = {"attention", "read_twice_tokens", "temperature", "temperature_fit"}
 SPEC = "apertixai__cerno"
 
 
+def decider_config(model_dir: str) -> dict:
+    """The checkpoint's decider_config.json, empty without one that holds an object."""
+    p = Path(model_dir) / "decider_config.json"
+    try:
+        dc = json.loads(p.read_text()) if p.is_file() else None
+    except ValueError:
+        return {}
+    return dc if isinstance(dc, dict) else {}
+
+
 def release_questions(request: SystemOneRequest) -> dict:
     """The questions as the release keeps them: type, instructions and criteria, each only when the request gave it."""
     out = {}
@@ -68,16 +78,11 @@ class Cerno(Template):
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        d = Path(model_dir)
-        parts = {p.lower() for p in d.resolve().parts}
+        parts = {p.lower() for p in Path(model_dir).resolve().parts}
         if any(f"models--{r.lower().replace('/', '--')}" in parts for r in REPOS):
             return True
-        p = d / "decider_config.json"
-        try:
-            dc = json.loads(p.read_text()) if p.is_file() else None
-        except ValueError:
-            return False
-        return isinstance(dc, dict) and set(dc) == KEYS and dc.get("attention") == "causal"
+        dc = decider_config(model_dir)
+        return set(dc) == KEYS and dc["attention"] == "causal"
 
     def estimate(self, state: Any, qs: dict) -> float:
         """The release's _est_tokens."""

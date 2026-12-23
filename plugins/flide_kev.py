@@ -42,6 +42,8 @@ from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, Sys
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import NextToken, TokenRows
+from flide.formats.pictures import family_processor
+from flide.formats.template import outline
 
 HEAD = "head.pt"
 READ = "pointer"
@@ -75,23 +77,9 @@ def _saved_tokenizer(model_dir: str):
     return cls.from_pretrained(model_dir, local_files_only=True)
 
 
-def render(v: Any, indent: int = 0) -> str:
-    """A request value as the releases flatten it: objects as "key: value" lines, arrays as "- item" lines, nested
-    values indented two spaces a level, None as nothing."""
-    pad = "  " * indent
-    if v is None:
-        return ""
-    if isinstance(v, (str, int, float, bool)):
-        return str(v)
-    if isinstance(v, list):
-        return "\n".join(f"{pad}- {render(x, indent + 1).lstrip()}" for x in v)
-    return "\n".join(f"{pad}{k}:\n{render(x, indent + 1)}" if isinstance(x, (dict, list)) else f"{pad}{k}: {render(x)}"
-                     for k, x in v.items())
-
-
 def option_text(name: str, desc: Any) -> str:
     """An option between its delimiters: its name, then ": " and its description when it has one."""
-    return name if desc is None or desc == "" else f"{name}: {render(desc)}"
+    return name if desc is None or desc == "" else f"{name}: {outline(desc)}"
 
 
 def _options(q) -> tuple[str, list[str]]:
@@ -101,7 +89,7 @@ def _options(q) -> tuple[str, list[str]]:
         return "noul", [option_text("no", None if c is None else c.false), option_text("yes", None if c is None else c.true)]
     if isinstance(q, ChoiceQuestion):
         return "choice", [option_text(k, v) for k, v in q.criteria.items()]
-    return "score", [render(x) for x in q.criteria]
+    return "score", [outline(x) for x in q.criteria]
 
 
 @register("kev")
@@ -186,14 +174,14 @@ class Kev(Format):
     def plan(self, request: SystemOneRequest, **_) -> Plan:
         """The state as the prefix and a branch per question, read at its last token and at each option's close."""
         self._check(request)
-        state = self._tokens(render(request.state))
+        state = self._tokens(outline(request.state))
         if len(state) + 1 > self.max_state:
             raise ValueError(f"state is {len(state) + 1} tokens, over the {self.max_state}-token limit")
         prefix = [self.state_id] + state
         suffixes, reads, fields = [], [], []
         for name, q in request.questions.items():
             kind, texts = _options(q)
-            branch = [self.question_id] + self._tokens(render(q.instructions))
+            branch = [self.question_id] + self._tokens(outline(q.instructions))
             ends = []
             for t in texts:
                 branch += [self.open_id] + self._tokens(t) + [self.close_id]
@@ -293,20 +281,7 @@ class JevAny(Kev):
     max_images = 32
     pixel_budget = 512 * 512
 
-    @property
-    def processor(self):
-        """The checkpoint's processor with this family's tokenizer (images only)."""
-        p = getattr(self, "_processor", None)
-        if p is None:
-            try:
-                p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images need torchvision: pip install torchvision") from e
-            p.tokenizer = self.tokenizer
-            self._processor = p
-        return p
+    processor = family_processor
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -360,13 +335,13 @@ class JevAny(Kev):
                 v = v.replace(t, t.replace("<", "‹").replace("[", "［"))
             return v
 
-        state = render(request.state)
+        state = outline(request.state)
         if len(self._tokens(state)) + 1 > self.max_state:
             raise ValueError(f"state is {len(self._tokens(state)) + 1} tokens, over the {self.max_state}-token limit")
         ((name, q),) = request.questions.items()
         kind, texts = _options(q)
         d = self.delimiters
-        parts = [d[0], text(state), d[1], text(render(q.instructions))]
+        parts = [d[0], text(state), d[1], text(outline(q.instructions))]
         for t in texts:
             parts += [d[2], text(t), d[3]]
         parts.append(d[4])

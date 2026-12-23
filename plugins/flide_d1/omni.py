@@ -36,13 +36,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.backbones.base import Backbone
-from flide.formats import register
-from flide.formats.base import FINAL, Format, Plan, Read, media_bytes
 from flide.backbones.load import blank, build, load_into
 from flide.backbones.parallel import capturing
+from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, set_fields
+from flide.formats.base import FINAL, Format, Plan, Read, media_bytes
+
+from . import D1
 
 QTYPES = {"choice": 0, "score": 1, "noul": 2}
 DELIM = {"state": "<|reserved_7|>", "q": "<|reserved_8|>", "opt": "<|reserved_9|>", "opt_end": "<|reserved_10|>",
@@ -71,14 +73,6 @@ def criterion(value: Any) -> str:
                                                            default=str)
 
 
-def _given(model) -> dict:
-    if model is None:
-        return {}
-    if isinstance(model, dict):
-        return model
-    return {k: getattr(model, k) for k in model.model_fields_set} | dict(model.model_extra or {})
-
-
 def options_text(q, noul_default: dict | None = None, audio: bool = False) -> list[str]:
     """Option texts in the model's order; a noul is [false, true]."""
     if q.type == "choice":
@@ -90,7 +84,7 @@ def options_text(q, noul_default: dict | None = None, audio: bool = False) -> li
         return [f"level {i}: {criterion(c)}" for i, c in enumerate(q.criteria)]
     if audio:
         return ["false: no", "true: yes"]
-    crit = _given(q.criteria) or noul_default or {}
+    crit = set_fields(q.criteria) or noul_default or {}
     false, true = crit.get("false", crit.get("no")), crit.get("true", crit.get("yes"))
     return ["false: " + (criterion(false) if false not in (None, "") else "no, the statement does not hold"),
             "true: " + (criterion(true) if true not in (None, "") else "yes, the statement holds")]
@@ -776,6 +770,7 @@ def head_batches(lengths: list, max_tokens: int = 65536) -> list:
 class D1Omni(Format):
     backbones = ("d1_omni",)
     attention = "blocks"
+    on_device = True
     dtype = "float16"   # as its README loads it on a GPU; bfloat16 moves its answers several times as far
     max_choice_options = 255
     max_score_levels = 10
@@ -789,16 +784,7 @@ class D1Omni(Format):
         self.max_request_tokens = int(max_request_tokens)
         self.media_id = self.tokenizer.convert_tokens_to_ids(MEDIA)
 
-    @classmethod
-    def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        d = Path(model_dir)
-        if getattr(config, "model_type", None) not in cls.backbones:
-            return False
-        try:
-            auto = json.loads((d / "config.json").read_text()).get("auto_map") or {}
-        except (OSError, ValueError):
-            return False
-        return str(auto.get("AutoModel", "")).startswith("modeling_d1") and (d / "prompt.py").is_file()
+    detect = classmethod(D1.detect.__func__)   # d1's marks, on this class's own backbones
 
     def load_heads(self, backbone) -> dict:
         from flide import settings

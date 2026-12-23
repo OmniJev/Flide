@@ -6,9 +6,55 @@ The two confidence functions are ported from typesafe-ai/system-one-adapter-pyth
 """
 from __future__ import annotations
 
+import json
+import math
 from typing import Any, Sequence
 
 from .schema import ChoiceAnswer, NoulAnswer, ScoreAnswer
+
+
+def set_fields(model: Any) -> dict:
+    """The fields a caller set on a request part (pydantic model or dict), extra keys included, as a dict."""
+    if model is None:
+        return {}
+    if isinstance(model, dict):
+        return model
+    return {k: getattr(model, k) for k in model.model_fields_set} | dict(model.model_extra or {})
+
+
+def entry_text(entry: Any) -> str:
+    """An instructions or criteria entry (string, object, array or null) as text, objects as indented JSON."""
+    if entry is None:
+        return ""
+    if isinstance(entry, str):
+        return entry.strip()
+    return json.dumps(entry, ensure_ascii=False, indent=2)
+
+
+def softmax(logits: Sequence[float], add=sum) -> list[float]:
+    """`add` adds up the weights. Some releases use math.fsum, which rounds once: an answer's last bit can then differ from
+    the one with sum."""
+    m = max(logits)
+    w = [math.exp(x - m) for x in logits]
+    s = add(w)
+    return [x / s for x in w]
+
+
+def softmax_at(logits: Sequence[float], t: float) -> list[float]:
+    """softmax at temperature `t`, which divides each logit's distance from the largest: softmax of the logits already
+    over `t` rounds differently."""
+    m = max(logits)
+    return softmax([(x - m) / t for x in logits])
+
+
+def logsumexp(logits: Sequence[float]) -> float:
+    m = max(logits)
+    return m + math.log(sum(math.exp(x - m) for x in logits))
+
+
+def log_softmax(logits: Sequence[float]) -> list[float]:
+    s = logsumexp(logits)
+    return [x - s for x in logits]
 
 
 def _normalize(probs: Sequence[float]) -> list[float]:

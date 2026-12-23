@@ -24,7 +24,7 @@ from ...kernels import attention as attn_kernel
 from ...kernels import moe as moe_kernel
 from ...kernels import pointwise as pw
 from ...kernels.fp8 import Fp8Weight, mm, mm as fp8_mm
-from ..base import norm_eps
+from ..base import merge, norm_eps
 from ...kernels.invariant import mm as imm
 from ..quant import Slot, fp8
 
@@ -46,23 +46,6 @@ def rmm(x, w):
     if not isinstance(base, torch.Tensor):
         return fp8_mm(x, w)
     return imm(x, w) if isinstance(w, torch.Tensor) else w(x, imm)
-
-
-def _merge(linears):
-    """One weight for several bias-free nn.Linear that read the same input; each module's weight becomes a row slice
-    of it."""
-    if len(linears) == 1:
-        return linears[0].weight
-    for m in linears:
-        if m.bias is not None:
-            raise ValueError("fused projections assume bias-free linear layers")
-    w = torch.cat([m.weight.data for m in linears], 0)
-    at = 0
-    for m in linears:
-        n = m.weight.shape[0]
-        m.weight.data = w[at: at + n]
-        at += n
-    return w
 
 
 DENSE_KEYS = ("qkv", "o", "gate_up", "down")
@@ -97,7 +80,7 @@ class FusedDecoder:
                 # each copy leaves the store as it is joined, so the float8 weights are never held twice
                 qs, ss = zip(*(store[0].pop(store[1][id(m)] + ".weight") for m in mods))
                 return Fp8Weight(torch.cat(qs), torch.cat(ss), None, self.dtype)
-            return _merge(mods)
+            return merge(mods)
 
         for layer in lm.layers:
             a, mlp = layer.self_attn, layer.mlp
