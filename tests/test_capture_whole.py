@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from flide.backbones.qwen35.graphs import CHUNK, FLAT_LADDER, RequestGraphs  # noqa: E402
+from flide.backbones.qwen35.graphs import BLOCK, FLAT_LADDER, RequestGraphs  # noqa: E402
 from flide.formats.base import Format  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,16 +54,17 @@ def captured(max_tokens):
 
 
 def main():
+    rung_of = object.__new__(RequestGraphs).flat_rung
     for n in (500, 2048, 4096):
         shapes = captured(n)
-        need = RequestGraphs.flat_rung(1, n, 0, -(-n // CHUNK), 0)
+        need = rung_of(1, n, 0, -(-n // BLOCK), 0)
         check(f"{n} tokens: whole-stream graphs only, largest first", all(s[0] == "flatw" for s in shapes)
               and [s[1] for s in shapes] == sorted((s[1] for s in shapes), reverse=True), shapes[:3])
         check(f"{n} tokens: up to the rung a request of {n} tokens runs in ({need})",
               need is not None and max(s[1] for s in shapes) == need
               and {s[1] for s in shapes} == {T for T in FLAT_LADDER if T <= need}, (need, shapes[:2]))
         for m in (1, n // 2, n):
-            rung = RequestGraphs.flat_rung(1, m, 0, -(-m // CHUNK), 0)
+            rung = rung_of(1, m, 0, -(-m // BLOCK), 0)
             if rung is not None and ("flatw", rung) not in shapes:
                 check(f"{n} tokens: a request of {m} tokens finds its graph", False, rung)
     check("no limit: every whole-stream rung", [s[1] for s in captured(None)] == sorted(FLAT_LADDER, reverse=True))

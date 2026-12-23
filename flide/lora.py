@@ -14,11 +14,8 @@ repository still find it. `Adapter` is what the loader reads.
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import re
-import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -71,26 +68,10 @@ def view(model_dir: str, resolve) -> str:
     if not cfg.get("base_model_name_or_path"):
         raise ValueError(f"{peft}: {CONFIG} names no base model (base_model_name_or_path)")
     base = Path(resolve(cfg["base_model_name_or_path"])).resolve()
-    key = hashlib.sha256(f"{src}\n{base}".encode()).hexdigest()[:16]
-    out = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / SUB / _hub_name(src) / key
-    if (out / ".done").is_file():
-        return str(out)
-    out.mkdir(parents=True, exist_ok=True)
-    links = {f.name: f for f in base.iterdir() if f.name != CONFIG}
-    links.update({f.name: f for f in src.iterdir() if f.name not in (CONFIG, WEIGHTS) and not f.name.startswith(".")})
-    for name, target in links.items():
-        link = out / name
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to(target)
-    (out / SUB).mkdir(exist_ok=True)
-    for name in (CONFIG, WEIGHTS):
-        link = out / SUB / name
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to(peft / name)
-    (out / ".done").write_text(f"{src}\n{base}\n")
-    return str(out)
+    files = {f.name: f for f in base.iterdir() if f.name not in (CONFIG, SUB)}
+    files.update({f.name: f for f in src.iterdir() if f.name not in (CONFIG, WEIGHTS, SUB) and not f.name.startswith(".")})
+    files.update({f"{SUB}/{name}": peft / name for name in (CONFIG, WEIGHTS)})
+    return str(settings.linked(SUB, _hub_name(src), files=files))
 
 
 def canonical(key: str) -> str:
@@ -144,6 +125,17 @@ class Adapter:
         self.applied = set()
         self.attached = set()
         self.embedding = None   # the table before an embedding LoRA: peft leaves a tied output head on it
+
+    @classmethod
+    def of(cls, pairs: dict[str, tuple], scale: float = 1.0) -> "Adapter":
+        """An adapter from tensors a family read from files of its own: each projection's weight name (as `canonical`
+        gives it) with its A [r, in] and B [out, r], the product times `scale`."""
+        it = object.__new__(cls)
+        it.alpha, it.r, it.rslora = scale, 1, False
+        it.patterns, it.rank_patterns, it.full = {}, {}, {}
+        it.pairs = {name: (A, B, False) for name, (A, B) in pairs.items()}
+        it.merge, it.applied, it.attached, it.embedding = False, set(), set(), None
+        return it
 
     def _scaling(self, name: str, r: int) -> float:
         """alpha / r of the adapter's configuration (its patterns first); `r`, the tensors' rank, when it names none. A
@@ -230,30 +222,49 @@ class HeadRows:
 
 
 def output_head(head):
-    """(weight, bias) of an output head module; its weight as HeadRows when the adapter gave it a LoRA."""
+    """(weight, bias) of an output head module; its weight as HeadRows when the adapter gave it a LoRA. Among several
+    adapters (`Slots`) a family reads its head with its own in the slots, and keeps that one's rows whatever runs later."""
     lr = getattr(head, "lora", None)
+    if lr is not None and hasattr(head, "lora_switch"):   # a slot adapters take turns in: what runs now, for good; the
+        # base model may run with the last one still in it, switched off (`Slots.leave_out`)
+        lr = tuple(t.clone() for t in lr) if head.lora_switch.on and lr[1].any() else None
     return (head.weight if lr is None else HeadRows(head.weight, lr)), getattr(head, "bias", None)
 
 
 def _hook(mod, args, out):
+    if not getattr(mod, "lora_switch", _ON).on:
+        return out
     A, B = mod.lora
     x = args[0]
     return out + torch.nn.functional.linear(torch.nn.functional.linear(x, A.to(x.dtype)), B.to(x.dtype))
+
+
+class Switch:
+    """Whether the low-rank products of a Union's slots run. The base model's rounds have it off (`Slots.leave_out`): each
+    projection then gives its weight's own product, the same numbers as with zeros added to it, for less work."""
+
+    on = True
+
+
+_ON = Switch()   # of a LoRA that is always there
 
 
 class LowRank:
     """A projection weight (a tensor or an Fp8Weight; the merged weight of projections that read the same input, their
     rows in order) with their LoRA left unmerged, called as its matrix product: x W^T + (x A^T) B^T. A stacks their A
     [sum r, in]; B holds each one's scaled B at its own rows and columns [out, sum r]. Outside the batch-invariant
-    mode the LoRA product is accumulated in place onto the weight's, in float32, rounded once."""
+    mode the LoRA product is accumulated in place onto the weight's, in float32, rounded once. While `switch` is off the
+    weight's product is all there is."""
 
-    def __init__(self, base, A: torch.Tensor, B: torch.Tensor):
-        self.base, self.A, self.B = base, A, B
+    def __init__(self, base, A: torch.Tensor, B: torch.Tensor, switch: Switch = _ON):
+        self.base, self.A, self.B, self.switch = base, A, B, switch
         self.shape = tuple(base.shape)
 
     def __call__(self, x: torch.Tensor, prod=None) -> torch.Tensor:
         from .kernels.fp8 import mm
 
+        if not self.switch.on:
+            return (prod or mm)(x, self.base)
         if prod is not None or settings.batch_invariant:
             p = prod or mm
             return p(x, self.base).add_(p(p(x, self.A), self.B))
@@ -263,20 +274,22 @@ class LowRank:
         from .kernels.fp8 import mm, mm_into
 
         mm_into(x, self.base, out)
+        if not self.switch.on:
+            return
         if settings.batch_invariant:
             out.add_(mm(mm(x, self.A), self.B))
         else:
             out.addmm_(mm(x, self.A), self.B.T)
 
     def __getitem__(self, rows):
-        return LowRank(self.base[rows], self.A, self.B[rows])
+        return LowRank(self.base[rows], self.A, self.B[rows], self.switch)
 
     def split(self, n: int):
         top, rest = (self.base[:n], self.base[n:]) if isinstance(self.base, torch.Tensor) else self.base.split(n)
-        return LowRank(top, self.A, self.B[:n]), LowRank(rest, self.A, self.B[n:])
+        return LowRank(top, self.A, self.B[:n], self.switch), LowRank(rest, self.A, self.B[n:], self.switch)
 
     def with_base(self, base) -> "LowRank":
-        return LowRank(base, self.A, self.B)
+        return LowRank(base, self.A, self.B, self.switch)
 
 
 def attached(base, mods):
@@ -297,11 +310,11 @@ def attached(base, mods):
             a, b = m.lora
             B[r0: r0 + n, c0: c0 + a.shape[0]] = b
             m.lora = (A[c0: c0 + a.shape[0]], B[r0: r0 + n, c0: c0 + a.shape[0]])
-            if hasattr(m, "lora_views"):   # serving several adapters: every stack the slot lives in (Slots.use)
-                m.lora_views.append(m.lora)
+            if hasattr(m, "lora_stacks"):   # serving several adapters: every stack the slot lives in (Slots.use)
+                m.lora_stacks.append(m.lora)
             c0 += a.shape[0]
         r0 += n
-    return LowRank(base, A, B)
+    return LowRank(base, A, B, next((m.lora_switch for m in mods if hasattr(m, "lora_switch")), _ON))
 
 
 def load(model_dir: str, device, merge: bool = False) -> Adapter | Union | None:
@@ -325,7 +338,7 @@ class Union:
                 raise ValueError(f"LoRA adapter {name}: modules saved whole ({', '.join(whole[:3]) or 'none'}) or an "
                                  f"embedding's LoRA ({', '.join(table[:3]) or 'none'}) change the base model itself; "
                                  "serve it alone, without --lora")
-        self.adapters = adapters
+        self.adapters = dict(adapters)   # until `Slots` takes them over
         self.shapes: dict[str, tuple[int, int, int]] = {}   # projection: (largest rank, out, in)
         for name, a in adapters.items():
             for k, (A, B, _) in a.pairs.items():
@@ -335,6 +348,7 @@ class Union:
                                      f"{out} x {inp}")
                 self.shapes[k] = (max(r, A.shape[0]), out, inp)
         self.modules: dict[str, torch.nn.Module] = {}
+        self.switch = Switch()
         self.merge = False
         self.embedding = None
 
@@ -361,7 +375,8 @@ class Union:
                 dev = real if w.device.type == "meta" and real is not None else w.device
                 mod.lora = (torch.zeros(r, inp, device=dev, dtype=w.dtype),
                             torch.zeros(out, r, device=dev, dtype=w.dtype))
-                mod.lora_views = [mod.lora]   # with each stacked copy `attached` makes of it (a backbone may fuse twice)
+                mod.lora_stacks = []   # its places in the stacks `attached` makes, which take the slot over
+                mod.lora_switch = self.switch
                 mod.register_forward_hook(_hook)
                 self.modules[name] = mod
 
@@ -371,45 +386,74 @@ class Union:
 
 class Slots:
     """One adapter at a time in the slots of a Union: `use(name)` copies its A and scaled B into each projection's
-    slot and every stacked copy of it the fused weights hold (in place: captured CUDA graphs read the same memory) and
-    zeroes the rest, `use(None)` zeroes them all (the base model). The engines that share the backbone hold `lock` while they queue work, so every round runs with the
-    adapter it was queued for (the GPU runs the copies and the rounds in the order they were queued)."""
+    slot, in every stack the fused weights hold it in (in place: captured CUDA graphs read the same memory) and
+    zeroes what the adapter before left past them; `use(None)`, the base model, zeroes them all, or turns the products
+    off (`leave_out`). The engines that share the backbone hold their lock (runtime/engine.Engine) while they queue work,
+    so every round runs with the adapter it was queued for (the GPU runs the copies and the rounds in the order they were
+    queued)."""
 
     def __init__(self, union: Union):
         missing = sorted(set(union.shapes) - set(union.modules))
         if missing:
             raise ValueError(f"{len(missing)} LoRA projections found no linear module, e.g. {missing[:4]}")
-        self.modules = union.modules
+        self.modules, self.switch = union.modules, union.switch
         self.tensors: dict[str, dict] = {}
         dt = {k: m.lora[0].dtype for k, m in self.modules.items()}
-        for name, a in union.adapters.items():
+        for name in list(union.adapters):   # taken over one by one, so what was read goes as what is kept comes
+            a = union.adapters.pop(name)
             self.tensors[name] = {k: (A.to(dt[k]), (B.float() * a._scaling(k, A.shape[0])).to(dt[k]))
                                   for k, (A, B, _) in a.pairs.items()}
-        self.current: str | None = None   # the slots start zero
-        self.lock = threading.RLock()
+            del a
+        self.current: str | None = None   # the adapter that runs
+        self.held: str | None = None   # whose tensors the slots hold: they start zero
+        self.leaves = False   # whether `use(None)` turns the products off (`leave_out`); else it zeroes the slots
+        self._moves: dict[tuple, tuple] = {}
 
     def names(self) -> list[str]:
         return list(self.tensors)
+
+    def leave_out(self, told=None) -> None:
+        """From here on the base model's rounds leave the products out. `told(on)` hears each time they stop and start again,
+        for what keeps the two apart (a captured CUDA graph runs what ran at its capture)."""
+        self.leaves, self._told = True, told
+        self._turn(self.current is not None)
+
+    def _turn(self, on: bool) -> None:
+        self.switch.on = on
+        if self._told is not None:
+            self._told(on)
 
     @torch.inference_mode()
     def use(self, name: str | None) -> None:
         if name == self.current:
             return
-        loras = self.tensors[name] if name is not None else {}
-        for k, mod in self.modules.items():
-            lo = loras.get(k)
-            for A_slot, B_slot in mod.lora_views:
-                if lo is None:
-                    A_slot.zero_()
-                    B_slot.zero_()
-                    continue
-                A, B = lo
-                r = A.shape[0]
-                A_slot[:r].copy_(A)
-                A_slot[r:].zero_()
-                B_slot[:, :r].copy_(B)
-                B_slot[:, r:].zero_()
+        if name != self.held and (name is not None or not self.leaves):
+            stacks = sum(len(m.lora_stacks) for m in self.modules.values())
+            copies, clear = self._moves.get((self.held, name, stacks)) or self._moving(name, stacks)
+            for to, of in copies:   # a few calls for them all: a call a tensor costs the host milliseconds
+                torch._foreach_copy_(to, of)
+            if clear:
+                torch._foreach_zero_(clear)
+            self.held = name
+        if self.leaves and self.switch.on != (name is not None):
+            self._turn(name is not None)
         self.current = name
+
+    def _moving(self, name: str | None, stacks: int) -> tuple[list, list]:
+        """What takes the slots from the adapter they hold to `name`: the parts to write with their tensors (the As,
+        whole rows, apart from the Bs, which are not), and those to zero. Kept for the next time."""
+        a, b, clear = ([], []), ([], []), []
+        new, old = (self.tensors[n] if n is not None else {} for n in (name, self.held))
+        for k, mod in self.modules.items():
+            r, was = (len(x[k][0]) if k in x else 0 for x in (new, old))
+            for A_slot, B_slot in mod.lora_stacks or [mod.lora]:
+                if r:
+                    a[0].append(A_slot[:r]), a[1].append(new[k][0])
+                    b[0].append(B_slot[:, :r]), b[1].append(new[k][1])
+                if was > r:
+                    clear += [A_slot[r:was], B_slot[:, r:was]]
+        self._moves[self.held, name, stacks] = out = [x for x in (a, b) if x[0]], clear
+        return out
 
 
 _serving: Union | None = None

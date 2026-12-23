@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from flide import platforms
+from flide.formats.base import Format
 from flide.runtime import engine as engine_mod
 from flide.runtime import env
 
@@ -82,7 +83,7 @@ def test_engine_loads_through_the_platform(registry, monkeypatch, tmp_path):
                       (engine_mod.launcher, "install"), (engine_mod, "check_cuda")):
         monkeypatch.setattr(mod, attr, never)
 
-    class Family:
+    class Family(Format):
         name, dtype, backbones, merge_lora = "fake", None, (), False
         backbone_options = {"tp": 2, "quantize": "int8"}
 

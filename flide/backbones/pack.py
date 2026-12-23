@@ -241,12 +241,7 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
             branch_job.append(j)
             L = P + m
             for ri, read in enumerate(reads):
-                rows = []
-                for p in read.positions:
-                    a = L + p if p < 0 else p
-                    if not 0 <= a < L:
-                        raise ValueError(f"read position {p} outside a branch of {L} tokens")
-                    rows.append(stream_index(j, a) if a < P else start + a - P)
+                rows = [stream_index(j, a) if a < P else start + a - P for a in read.places(L)]
                 pending.setdefault((read.layer, read.head), []).append((b, ri, rows))
             b += 1
     for (layer, head), items in pending.items():

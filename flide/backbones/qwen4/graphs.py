@@ -30,6 +30,7 @@ class Qwen4Graphs(RequestGraphs):
     block_attention = True
     prefix_attention = False
     branch_media = False
+    leave_rows = None
 
     def __init__(self, bb):
         super().__init__(bb)
@@ -82,10 +83,9 @@ class Qwen4Graphs(RequestGraphs):
         T = self.flat_shape(reqs)
         if T is None or any(media or ()) or not self.capture(("flats", T)):
             return None
-        self._stage_flat(reqs, T, media)
+        at = self._stage_flat(reqs, T, media)
         self.graphs[("flats", T)].replay()
-        n = sum(max(1, len(r[1])) if len(r) < 5 else len(r[4]) if len(r[1]) == 1 else sum(map(len, r[4])) for r in reqs)
-        return self.out_flat[:n].clone()
+        return self.out_flat[: len(at)].clone()
 
     def _body(self, shape):
         if shape[0] == "flats":
@@ -131,10 +131,10 @@ class Qwen4Graphs(RequestGraphs):
             self.ple_emb[i] = torch.zeros(T, dim, device=self.device, dtype=self.dtype)
             self.host_emb[i] = torch.zeros(T, dim, dtype=self.dtype, pin_memory=True)
 
-    def _stage_flat(self, reqs, T: int, branch_media=None) -> None:
-        super()._stage_flat(reqs, T, branch_media)
+    def _stage_flat(self, reqs, T: int, branch_media=None) -> list[int]:
+        reads = super()._stage_flat(reqs, T, branch_media)
         if not self.ple_layers or self.ngram_inside:
-            return
+            return reads
         self._host_buffers()
         lay = _flat_layout(T)
         buf = self.host_flat.numpy()
@@ -197,6 +197,7 @@ class Qwen4Graphs(RequestGraphs):
             self.ple_emb[i][:T].copy_(out, non_blocking=True)
         self.ple_rows[:T].copy_(self.host_rows[:T], non_blocking=True)
         self.ple_staged.record()
+        return reads
 
     def _ple_inputs(self, f, T: int):
         """The PLE layers' n-gram features {layer: [T, dim]} and the convolution's rows [T, K] for the staged round,
