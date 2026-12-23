@@ -30,28 +30,21 @@ def tower(pv: torch.Tensor) -> torch.Tensor:
     return pv[:, :1] * torch.arange(1, D + 1, dtype=pv.dtype) + pv.sum(1, keepdim=True)
 
 
-class Vlm:
-    def __init__(self):
-        self.config = types.SimpleNamespace(image_token_id=IMG, video_token_id=VID)
-        self.calls = []
+class Tower:
+    """The backbone's `vision`, and the graphs a call hands over: the patches of each run, and whether from a graph."""
 
-    def get_image_features(self, pv, grid, return_dict=True):
-        self.calls.append(pv.shape[0])
-        return types.SimpleNamespace(pooler_output=(tower(pv),))
-
-
-class Graphs:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, pv, grid):
-        self.calls.append(pv.shape[0])
+    def __call__(self, pv, grid, graph=True):
+        self.calls.append((pv.shape[0], graph))
         return tower(pv)
 
 
 def backbone(share: bool) -> Qwen35:
     bb = object.__new__(Qwen35)
-    bb.vlm, bb.device, bb.share_vision = Vlm(), torch.device("cpu"), share
+    bb.vlm = types.SimpleNamespace(config=types.SimpleNamespace(image_token_id=IMG, video_token_id=VID))
+    bb.device, bb.share_vision, bb.vision = torch.device("cpu"), share, Tower()
     return bb
 
 
@@ -79,24 +72,26 @@ def main():
 
     bb = backbone(True)
     got = bb.encode_vision(flat, torch.zeros(flat.shape[0], D), visions)
-    check("packed: the tower runs once per pixel tensor, on it alone", bb.vlm.calls == [5, 4], bb.vlm.calls)
+    check("packed: the tower runs once per pixel tensor, on it alone, no graph", bb.vision.calls == [(5, False), (4, False)],
+          bb.vision.calls)
     check("packed: every sequence's embeddings as from its pictures alone", torch.equal(got, want))
 
-    bb, graphs, memo = backbone(True), Graphs(), {}
+    bb, graphs, memo = backbone(True), Tower(), {}
     got = torch.cat([bb.encode_vision(i, torch.zeros(i.shape[0], D), [v], graphs=graphs, host_ids=i.tolist(),
                                       memo=memo) for i, v in zip(ids, visions)])
-    check("graphs: one tower run per pixel tensor across the sequences' calls", graphs.calls == [5, 4], graphs.calls)
+    check("graphs: one tower run per pixel tensor across the sequences' calls", graphs.calls == [(5, True), (4, True)],
+          graphs.calls)
     check("graphs: every sequence's embeddings as from its pictures alone", torch.equal(got, want))
 
-    bb, graphs = backbone(True), Graphs()
+    bb, graphs = backbone(True), Tower()
     for i, v in zip(ids, visions):
         bb.encode_vision(i, torch.zeros(i.shape[0], D), [v], graphs=graphs)
-    check("graphs without a memo: a run per call", graphs.calls == [5] * 3 + [4] * 2, graphs.calls)
+    check("graphs without a memo: a run per call", graphs.calls == [(5, True)] * 3 + [(4, True)] * 2, graphs.calls)
 
     bb = backbone(False)
     got = bb.encode_vision(flat, torch.zeros(flat.shape[0], D), visions)
     check("without share_vision: one tower run over every sequence's pixels, as before",
-          bb.vlm.calls == [3 * 5 + 2 * 4], bb.vlm.calls)
+          bb.vision.calls == [(3 * 5 + 2 * 4, False)], bb.vision.calls)
     check("without share_vision: the same embeddings (the stand-in tower reads each row alone)", torch.equal(got, want))
 
     bb = backbone(True)
