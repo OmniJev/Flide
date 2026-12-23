@@ -49,8 +49,8 @@ def _adjacent(ws) -> bool:
     return True
 
 
-def _norm(module, hidden, residual=None):
-    return pw.rms_norm(hidden, module.weight, norm_eps(module), residual=residual, offset=False)
+def _norm(module, hidden, residual=None, dtype=None):
+    return pw.rms_norm(hidden, module.weight, norm_eps(module), residual=residual, offset=False, dtype=dtype)
 
 
 def _project(x, weight, bias):
@@ -127,6 +127,8 @@ class Qwen2(Backbone):
 
     key_map = None   # checkpoint names to module names (load.load_into)
     vllm_weights = True   # load(vllm_weights=DIR) builds the model over a vLLM process's weights (serve --vllm-kv)
+    stream_dtype = None   # the residual stream's dtype where it is kept wider than the model's (each norm still outputs
+                          # the model's dtype); None keeps it in the model's
 
     @staticmethod
     def _config(model_dir: str):
@@ -363,6 +365,11 @@ class Qwen2(Backbone):
         cfg = self.attn_cfg
         return attention.block_ranges(*ranges, cfg["BLOCK_M"], cfg["BLOCK_N"], exact=True, groups=groups)
 
+    def _query_scale(self, positions):
+        """Each token's factor on its rotated query, in the model's dtype, for checkpoints that scale queries by
+        position; None (Qwen2, Qwen3) leaves them as they are."""
+        return None
+
     @torch.inference_mode()
     def forward(self, batch: PackedBatch, pad_to: int | None = None) -> dict:
         if batch.vision or batch.pos3 is not None or batch.set_ranges is not None:
@@ -383,6 +390,7 @@ class Qwen2(Backbone):
 
         cos, sin = self.lm.rotary_emb(hidden, positions[None, :])
         cos, sin = cos[0], sin[0]
+        scale = self._query_scale(positions)
         tiles = self._tiles(ranges, groups)
         key_meta = meta if ctx is None else ctx.meta
         q_width, k_width, v_width = self.qkv_widths
@@ -395,6 +403,8 @@ class Qwen2(Backbone):
             read_meta = tuple(column[final_rows] for column in meta)
 
         x = _norm(self.lm.layers[0].input_layernorm, hidden)
+        if self.stream_dtype is not None:
+            hidden = hidden.to(self.stream_dtype)
         for i in range(top):
             layer = self.lm.layers[i]
             qkv, bias, out, mlp, q_norm, k_norm = self.projections[i]
@@ -405,29 +415,32 @@ class Qwen2(Backbone):
                 k, v = _project(x, kv_weight, kv_bias).chunk(2, dim=-1)
                 q = rotary(q.unflatten(-1, (q_heads, self.head_dim)), cos[final_rows], sin[final_rows], q_norm)
                 k = rotary(k.unflatten(-1, (k_heads, self.head_dim)), cos, sin, k_norm)
+                q_scale = None if scale is None else scale[final_rows]
                 q_ranges, q_tiles, q_meta = read_ranges, read_tiles, read_meta
                 hidden = hidden[final_rows]
             else:
                 qk, v = _project(x, qkv, bias).split((q_width + k_width, v_width), dim=-1)
                 rotated = rotary(qk.unflatten(-1, (q_heads + k_heads, self.head_dim)), cos, sin, q_norm, k_norm, q_heads)
                 q, k = rotated.split((q_heads, k_heads), dim=1)
+                q_scale = scale
                 q_ranges, q_tiles, q_meta = ranges, tiles, meta
             v = v.unflatten(-1, (k_heads, self.head_dim))
             k1, v1 = (k, v) if ctx is None else ctx.keys(i, k, v)
-            attended = attention.attention(q, k1, v1, k, v, q_meta, key_meta, meta, q_tiles,
-                                           layer.self_attn.scaling, cfg=self.attn_cfg, qranges=q_ranges)
+            attended = attention.attention(q, k1, v1, k, v, q_meta, key_meta, meta, q_tiles, layer.self_attn.scaling,
+                                           cfg=self.attn_cfg, qranges=q_ranges, q_scale=q_scale)
             attended = _project(attended.flatten(1), out, layer.self_attn.o_proj.bias)
-            hidden, x = _norm(layer.post_attention_layernorm, hidden, attended)
+            hidden, x = _norm(layer.post_attention_layernorm, hidden, attended, self.dtype)
             update = self._ffn(x, mlp)
             if i + 1 < top:
-                hidden, x = _norm(self.lm.layers[i + 1].input_layernorm, hidden, update)
+                hidden, x = _norm(self.lm.layers[i + 1].input_layernorm, hidden, update, self.dtype)
             else:
                 hidden = hidden + update
             if i + 1 in reads:
-                outputs[i + 1] = hidden[reads[i + 1]]
+                outputs[i + 1] = hidden[reads[i + 1]].to(self.dtype)
 
         if FINAL in reads:
-            outputs[FINAL] = _norm(self.lm.norm, hidden if final_rows is not None else hidden[reads[FINAL]])
+            outputs[FINAL] = _norm(self.lm.norm, hidden if final_rows is not None else hidden[reads[FINAL]],
+                                   dtype=self.dtype)
         return outputs
 
 # SPDX-License-Identifier: Apache-2.0

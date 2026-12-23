@@ -1,7 +1,7 @@
 """Backbones by HuggingFace `model_type`. A backbone owns the weights and the packed forward; it reads
 hidden states where the runtime asks and knows nothing of prompts or heads.
 
-Built in: qwen2, qwen3 and qwen3_5 (dense and MoE), qwen4 (dense and MoE), gemma4, lfm2, lfm3. Other packages add backbones through the `flide.backbones` entry point group
+Built in: qwen2, qwen3 and qwen3_5 (dense and MoE), qwen4 (dense and MoE), gemma4, lfm2, lfm3, ministral3. Other packages add backbones through the `flide.backbones` entry point group
 (value: the Backbone subclass), or with `register`.
 """
 from __future__ import annotations
@@ -29,7 +29,8 @@ _BUILTIN = {"qwen2": "flide.backbones.qwen2:Qwen2",
             "gemma4_unified_text": "flide.backbones.gemma4:Gemma4",
             "lfm2": "flide.backbones.lfm2:Lfm2", "lfm2_vl": "flide.backbones.lfm2:Lfm2",
             "lfm3": "flide.backbones.lfm3:Lfm3", "lfm3_vl": "flide.backbones.lfm3:Lfm3",
-            "lfm3_omni": "flide.backbones.lfm3:Lfm3"}
+            "lfm3_omni": "flide.backbones.lfm3:Lfm3",
+            "ministral3": "flide.backbones.ministral3:Ministral3"}
 _loaded = False
 
 
