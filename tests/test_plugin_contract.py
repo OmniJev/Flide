@@ -9,6 +9,7 @@ from flide.backbones.base import Backbone
 from flide.formats.base import Format, Plan, Read
 from flide.formats.schema import SystemOneRequest
 from flide.runtime.engine import Engine
+from flide.runtime.pack import Job, pack
 
 HIDDEN = 4
 
@@ -113,5 +114,18 @@ def test_decide_plans_follows_up_and_finishes(engine):
     assert meta["rounds"] == 1 and set(meta["timing"]) == {"plan_s", "forward_s", "total_s"}
     again, meta = engine.decide(request([1, 2, 3], [4, 5]), again=True)
     assert again == answers and meta["rounds"] == 2
+
+
+def test_the_graphs_and_the_packed_path_read_the_same_positions():
+    """A read position counts from the end of the branch, or from the start of its sequence: the prefix, then the branch."""
+    prefix, suffixes = [10, 11, 12], [[20, 21, 22, 23], [30, 31, 32]]
+    reads = [(Read(None, positions=(3, -1)),), (Read(None, positions=(4, -2)),)]
+    plan, stream = Plan(prefix, suffixes, reads), pack([Job(prefix, suffixes, reads)], "cpu")
+    packed = stream.input_ids[stream.reads[None]].tolist()
+    assert packed == [20, 23, 31, 31]
+    assert [s[p] for s, at in zip(suffixes, Engine._branch_spots(plan)) for p in at] == packed
+    alone = Plan(prefix, suffixes[:1], reads[:1])
+    assert [(prefix + suffixes[0])[p] for p in Engine._spots(alone)] == packed[:2]
+    assert Engine._branch_spots(Plan(prefix, suffixes, (Read(None, positions=(2, -1)),))) is None   # one in the prefix
 
 # SPDX-License-Identifier: Apache-2.0

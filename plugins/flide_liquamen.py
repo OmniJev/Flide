@@ -278,6 +278,7 @@ class _Letters:
 class Liquamen(Format):
     backbones = ("gemma4",)
     attention = "blocks"
+    on_device = True
     max_choice_options = 256
     backbone_options = {"vision": False}
     schema, head_file, head_meta, policy_key = SCHEMA, HEAD_FILE, HEAD_META, "jev_attention_policy"
