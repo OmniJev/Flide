@@ -22,11 +22,14 @@ start tokenize the start once. `Pieces.ok` is False for any other tokenizer, whi
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import logging
 import re
 import threading
 from collections import OrderedDict
+
+import tokenizers
 
 CUT = re.compile(r"(?<=\n)(?=\S)|(?<=[A-Za-z0-9]) ")
 # whitespace places a one-word BPE may cut at (before a space after another character, before or after a newline run)
@@ -44,6 +47,31 @@ PIECE = 1024       # characters per piece of a long text
 LONG = 4 * PIECE   # texts at least this long are tokenized in pieces
 SERIAL = 8         # up to this many short texts are tokenized one by one
 log = logging.getLogger("flide.tokens")
+
+
+def twin(tokenizer):
+    """The tokenizer for another thread. Two threads cannot encode with one: truncation, padding and special tokens are
+    set on it for each call, which fails ("Already borrowed") while the other encodes. The vocabulary and the merges
+    are only read, so a twin shares them; a deep copy parses them again, 1 to 3 seconds in which no other thread
+    runs."""
+    whole = getattr(tokenizer, "_tokenizer", None)
+    if not isinstance(whole, tokenizers.Tokenizer):   # one written in Python
+        return copy.deepcopy(tokenizer)
+    own, added = tokenizers.Tokenizer(whole.model), whole.get_added_tokens_decoder()
+    for part in ("normalizer", "pre_tokenizer", "post_processor", "decoder"):
+        if getattr(whole, part) is not None:
+            setattr(own, part, getattr(whole, part))
+    own.add_tokens([added[i] for i in sorted(added)])
+    if own.get_added_tokens_decoder() != added:   # added tokens the library would number otherwise
+        return copy.deepcopy(tokenizer)
+    own.encode_special_tokens = whole.encode_special_tokens
+    if whole.truncation:
+        own.enable_truncation(**whole.truncation)
+    if whole.padding:
+        own.enable_padding(**whole.padding)
+    it = copy.copy(tokenizer)
+    it._tokenizer = own
+    return it
 
 
 def splits_like_gpt(tokenizer) -> bool:
@@ -200,6 +228,15 @@ def common_prefix_len(a: str, b: str) -> int:
     while lo < hi and a[lo] == b[lo]:
         lo += 1
     return lo
+
+
+def encode_many(tokenizer, texts: list[str]) -> list[list[int]]:
+    """Token ids of each text (no special tokens added) through the tokenizer's own library, past the transformers
+    wrapper: a few one by one, more in one batch it runs in parallel."""
+    bt = tokenizer.backend_tokenizer
+    if len(texts) <= SERIAL:
+        return [bt.encode(t, add_special_tokens=False).ids for t in texts]
+    return [e.ids for e in bt.encode_batch(texts, add_special_tokens=False)]
 
 
 def common_start(rows: list[list[int]]) -> int:
