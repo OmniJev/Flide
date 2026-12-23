@@ -34,11 +34,13 @@ import yaml
 from PIL import Image
 
 from flide import settings
-from flide.api.answers import _round, make_choice, make_noul, make_score
+from flide.api.answers import _round, make_choice, make_noul, make_score, softmax, softmax_at
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import TokenRows
+from flide.formats.pictures import checkpoint_processor
+from flide.formats.tokens import common_start
 
 MAX_OPTIONS = 255
 MAX_IMAGES = 8
@@ -87,13 +89,6 @@ def render_question(qid: str, q) -> tuple[str, list[str], list[str]]:
     if ins in (None, ""):
         raise ValueError(f"{qid}: score question without instructions")
     return _txt(ins), [f"{i}: {_txt(c)}" for i, c in enumerate(crit)], [str(i) for i in range(len(crit))]
-
-
-def _softmax(x: list[float], t: float = 1.0) -> list[float]:
-    m = max(x)
-    e = [math.exp((v - m) / t) for v in x]
-    s = sum(e)
-    return [v / s for v in e]
 
 
 def _data_url(ref: Any, kind: str) -> bytes:
@@ -217,18 +212,7 @@ class Xor(Format):
         weight, bias = backbone.output_head()
         return {"labels": TokenRows(weight, self.label_ids, bias, softcap=getattr(backbone, "logit_softcap", None))}
 
-    @property
-    def processor(self):
-        p = getattr(self, "_processor", None)
-        if p is None:
-            try:
-                p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images need torchvision: pip install torchvision") from e
-            self._processor = p
-        return p
+    processor = checkpoint_processor
 
     def _media_head(self, n: int, video: bool = False) -> list[int]:
         """The template's head with n image placeholders, or a video's, from the processor's chat template."""
@@ -287,7 +271,7 @@ class Xor(Format):
     def plan(self, request: SystemOneRequest, **_) -> Plan:
         refs = getattr(request, "images", None)
         video = getattr(request, "video", None)
-        if refs is not None and (not isinstance(refs, list) or not 1 <= len(refs) <= MAX_IMAGES):
+        if refs is not None and not 1 <= len(refs) <= MAX_IMAGES:
             raise ValueError(f"images must contain 1 to {MAX_IMAGES} image data URLs")
         if video is not None:
             _data_url(video, "video")
@@ -320,21 +304,13 @@ class Xor(Format):
         prefix, vision = shared, None
         if refs or video is not None:
             full, vision = self._media_rows(head, [shared + s for s in suffixes], refs, video)
-            n = min(len(f) for f in full) - 1
-            for i in range(n):
-                if any(f[i] != full[0][i] for f in full):
-                    n = i
-                    break
+            n = common_start(full)
             prefix, suffixes = full[0][:n], [f[n:] for f in full]
         longest = len(prefix) + max(len(s) for s in suffixes)
         if longest > self.max_context:
             raise ValueError(f"a prompt of {longest} tokens with its media exceeds the maximum context length of "
                              f"{self.max_context}")
-        m = min(len(s) for s in suffixes) - 1
-        for i in range(m):
-            if any(s[i] != suffixes[0][i] for s in suffixes):
-                m = i
-                break
+        m = common_start(suffixes)
         forward = sum(len(prefix) + len(s) for s, row in zip(suffixes, data) if not row[3])
         return Plan(prefix + suffixes[0][:m], [s[m:] for s in suffixes], READ, {"rows": data, "forward": forward},
                     vision=vision)
@@ -347,10 +323,10 @@ class Xor(Format):
         for qid, q in request.questions.items():
             lp = logits[qid]
             if qid in reverse:
-                pf, pr = _softmax(lp), _softmax(reverse[qid])
+                pf, pr = softmax(lp), softmax(reverse[qid])
                 k = len(lp)
                 lp = [math.log(max((pf[j] + pr[k - 1 - j]) / 2, 1e-12)) for j in range(k)]
-            p = _softmax(lp, self.temperatures[q.type])
+            p = softmax_at(lp, self.temperatures[q.type])
             if q.type == "noul":
                 answers[qid] = make_noul(p[1])
             elif q.type == "choice":

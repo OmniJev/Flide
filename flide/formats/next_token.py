@@ -21,24 +21,22 @@ turn, as vLLM places them, at the image processor's own resolution; they belong 
 """
 from __future__ import annotations
 
-import io
 import json
 import logging
-import math
 import string
 from typing import Any
 
 import torch
-import transformers
-from PIL import Image
 
 from .checkpoint import load_tokenizer
-from .answers import make_choice, make_noul, make_score
+from .answers import entry_text, make_choice, make_noul, make_score, softmax
+from .pictures import MediaError, checkpoint_processor, digest, expand, media_spans, open_rgb
 from .schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneRequest, SystemOneResponse, Usage
 from .registry import register
 from .base import Format, Plan, Read, media_bytes
 from .tokens import Pieces
 from .. import settings
+from ..kernels import gpu
 
 log = logging.getLogger("flide.next_token")
 
@@ -51,12 +49,15 @@ VLLM_REPLY = {"choice": "Answer with the letter of one option only.", "noul": "A
               "score": "Answer with the number of one level only."}
 
 
-def _text(entry: Any) -> str:
-    if entry is None:
-        return ""
-    if isinstance(entry, str):
-        return entry.strip()
-    return json.dumps(entry, ensure_ascii=False, indent=2)
+def readout(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x @ w.T, a readout's product: a few float32 rows against a head's. The same bits at every run (torch's own are
+    not on AMD), and with the batch-invariant products whatever other rows are read with them."""
+    if settings.batch_invariant or gpu.loose_sums(x.device):
+        from ..kernels.invariant import mm
+
+        with torch.cuda.device_of(x):   # Triton runs on the thread's current GPU, and answers are read on any thread
+            return mm(x, w)
+    return x @ w.T
 
 
 class TokenRows:
@@ -69,16 +70,25 @@ class TokenRows:
         self.softcap = softcap
 
     def __call__(self, hidden):
-        if settings.batch_invariant:
-            from ..kernels.invariant import mm
-
-            out = mm(hidden.float(), self.weight)
-        else:
-            out = hidden.float() @ self.weight.T
+        out = readout(hidden.float(), self.weight)
         out = out if self.bias is None else out + self.bias
         if self.softcap:   # models that soft-cap their logits (Gemma 4) read the capped values
             out = (out / self.softcap).tanh() * self.softcap
         return out
+
+
+class Hidden:
+    """A head that hands over the final-norm hidden states at the read rows, left on the device: the family's readout
+    runs in `finish`. `weight`, when given, is kept for it."""
+
+    on_device = True
+
+    def __init__(self, weight=None):
+        if weight is not None:
+            self.weight = weight.detach()
+
+    def __call__(self, hidden):
+        return hidden
 
 
 @register("next_token")
@@ -219,22 +229,22 @@ class NextToken(Format):
         """(kind, option names, suffix text)."""
         if isinstance(q, NoulQuestion):
             c = q.criteria
-            yes = _text(c.true) if c and c.true is not None else ""
-            no = _text(c.false) if c and c.false is not None else ""
+            yes = entry_text(c.true) if c and c.true is not None else ""
+            no = entry_text(c.false) if c and c.false is not None else ""
             names = ["yes", "no"]
             descs = [yes, no]
             kind = "noul"
-            instructions = _text(q.instructions) or "Is the statement true?"
+            instructions = entry_text(q.instructions) or "Is the statement true?"
         elif isinstance(q, ChoiceQuestion):
             names = list(q.criteria)
-            descs = [_text(q.criteria[n]) for n in names]
+            descs = [entry_text(q.criteria[n]) for n in names]
             kind = "choice"
-            instructions = _text(q.instructions) or "Which option applies?"
+            instructions = entry_text(q.instructions) or "Which option applies?"
         elif isinstance(q, ScoreQuestion):
             names = [str(i) for i in range(len(q.criteria))]
-            descs = [_text(c) for c in q.criteria]
+            descs = [entry_text(c) for c in q.criteria]
             kind = "score"
-            instructions = _text(q.instructions) or "Which level applies?"
+            instructions = entry_text(q.instructions) or "Which level applies?"
         else:
             raise TypeError(f"unknown question type {type(q).__name__}")
         if len(names) > self.max_choice_options:
@@ -251,6 +261,8 @@ class NextToken(Format):
 
     def _render(self, state: Any, suffix: str, images: int = 0) -> str:
         if images:   # vLLM's order: the images, then the text of the user turn
+            if getattr(self.processor, "image_processor", None) is None:   # a model of text: its tokenizer comes instead
+                raise ValueError("images: this model reads text only")
             user = (state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)) + "\n\n" + suffix
             content = [{"type": "image"}] * images + [{"type": "text", "text": user}]
             return self.processor.apply_chat_template([{"role": "user", "content": content}], tokenize=False,
@@ -260,7 +272,7 @@ class NextToken(Format):
         elif self.style == "vllm":
             user = (state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)) + "\n\n" + suffix
         else:
-            user = (_text(state) + "\n\n" if state is not None else "") + suffix
+            user = (entry_text(state) + "\n\n" if state is not None else "") + suffix
         try:
             return self.tokenizer.apply_chat_template([{"role": "user", "content": user}], tokenize=False,
                                                       add_generation_prompt=True, **self.template_kwargs)
@@ -268,34 +280,24 @@ class NextToken(Format):
             return self.tokenizer.apply_chat_template([{"role": "user", "content": user}], tokenize=False,
                                                       add_generation_prompt=True)
 
-    @property
-    def processor(self):
-        p = getattr(self, "_processor", None)
-        if p is None:
-            try:
-                p = self._processor = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
+    processor = checkpoint_processor
 
-                cuda = torch.version.cuda
-                where = f" --index-url https://download.pytorch.org/whl/cu{cuda.replace('.', '')}" if cuda else ""
-                raise ImportError(f"images and video need torchvision built for torch {torch.__version__}: "
-                                  f"pip install torchvision{where}") from e
-            if p.tokenizer.chat_template is None:
-                p.tokenizer.chat_template = p.chat_template
-        return p
+    @staticmethod
+    def _bytes(ref: Any) -> bytes:
+        if not isinstance(ref, str):
+            raise ValueError("images: each image is a data URL or base64 string")
+        return media_bytes(ref)
+
+    @staticmethod
+    def _decode(raw: bytes):
+        try:
+            return open_rgb(raw)
+        except MediaError as exc:
+            raise ValueError(f"images: {exc}") from None
 
     @staticmethod
     def _open(ref: Any):
-        if not isinstance(ref, str):
-            raise ValueError("images: each image is a data URL or base64 string")
-        raw = media_bytes(ref)
-        try:
-            with Image.open(io.BytesIO(raw)) as im:
-                return im.convert("RGB")
-        except Exception as exc:   # not an image PIL reads, or one past its pixel limit: the request's fault (a 422)
-            raise ValueError(f"images: not a readable image ({type(exc).__name__})") from None
+        return NextToken._decode(NextToken._bytes(ref))
 
     def _vision(self, prefix: list[int], images: list, text: str, suffix: list[int]) -> tuple[list[int], dict]:
         """The prefix with each image placeholder repeated once per merged patch, and the pixel tensors. Processors
@@ -316,18 +318,8 @@ class NextToken(Format):
             return ids[:n], vision
         out = ip(images=images, return_tensors="pt")
         counts = (out["image_grid_thw"].prod(-1) // ip.merge_size ** 2).tolist()
-        pad = self.processor.image_token_id
-        expanded, k = [], 0
-        for t in prefix:
-            if t == pad:
-                if k == len(counts):   # the request's own text spells the placeholder: a 422, not an IndexError
-                    raise ValueError(f"more image placeholders in the shared prefix than the {len(counts)} images")
-                expanded.extend([pad] * counts[k])
-                k += 1
-            else:
-                expanded.append(t)
-        if k != len(counts):
-            raise ValueError(f"{k} image placeholders in the shared prefix for {len(counts)} images")
+        pad = proc.image_token_id
+        expanded = expand(prefix, pad, counts)
         vision = {"pixel_values": out["pixel_values"], "image_grid_thw": out["image_grid_thw"],
                   "mm_token_type_ids": (torch.tensor(expanded) == pad).long()[None]}
         return expanded, vision
@@ -455,8 +447,11 @@ class NextToken(Format):
             wide = any(len(names) > len(self.letter_ids) for _, _, names, _ in questions)
         reads = (WIDE,) if wide else (READ,)
         if refs:
-            prefix, vision = self._vision(head + tails[0][:m], [self._open(r) for r in refs], texts[0], suffixes[0])
-            return Plan(prefix, suffixes, reads, data, vision=vision)
+            raws = [self._bytes(r) for r in refs]
+            prefix, vision = self._vision(head + tails[0][:m], [self._decode(r) for r in raws], texts[0], suffixes[0])
+            types = vision.get("mm_token_type_ids")
+            keys = None if types is None else media_spans(types[0].numpy(), [digest(r) for r in raws])
+            return Plan(prefix, suffixes, reads, data, vision=vision, media_keys=keys)
         return Plan(head + tails[0][:m], suffixes, reads, data)
 
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
@@ -467,10 +462,7 @@ class NextToken(Format):
                 logits = [out[0][0][i] for i in at]
             else:
                 logits = out[0][0][: len(names)]
-            m = max(logits)
-            w = [math.exp(x - m) for x in logits]
-            s = sum(w)
-            probs = [x / s for x in w]
+            probs = softmax(logits)
             if kind == "noul":
                 answers[qid] = make_noul(probs[0])
             elif kind == "choice":

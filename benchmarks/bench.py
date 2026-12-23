@@ -23,7 +23,8 @@ another or of an earlier level. It writes OUT.json (median and p95 latency, requ
 OUT_c<clients>.jsonl (every request's time and answers); a level with failed requests says how many and `run` exits 1.
 `compare` prints the first run's speedup over each other run and exits 1 when a run has failed requests or its client
 levels differ from the first run's. Any file of rows in this shape works: one JSON object per line with `state` and
-`questions` as /v1/systemone takes them.
+`questions` as /v1/systemone takes them, and the pictures, clips or sound that go with them (INPUTS). A row that has
+them under another name (MISNAMED) stops the run.
 """
 from __future__ import annotations
 
@@ -49,6 +50,11 @@ SOURCES = {   # name: (dataset, revision, file, SHA-256)
                 "5eb64893afc5af7828b2f3b41d6a4574eb7a82cbb17c86c75842f5f95f679ada"),
 }
 LETTERS = "ABCD"
+# a request's fields besides its state and questions: a copy of flide/formats/schema.py's, as this script runs alone
+INPUTS = ("media", "images", "videos", "video", "assets", "audio", "audio_roles", "streaming", "pad_final_chunk",
+          "read_kwargs")
+# names no model reads, which stop a run: the request would be timed without what they hold (a copy of the same file's)
+MISNAMED = ("image", "image_url", "image_urls", "video_url", "audios", "audio_url")
 
 
 def fetch(name: str):
@@ -124,7 +130,10 @@ def load_rows(path: str, limit: int) -> list[dict]:
     rows = []
     for line in open(path):
         r = json.loads(line)
-        body = {k: r[k] for k in ("state", "questions", "images", "audio") if r.get(k) is not None}
+        if wrong := [k for k in MISNAMED if r.get(k)]:
+            raise SystemExit(f"{path}, row {r.get('id') or len(rows)}: no model reads {', '.join(wrong)}. Pictures go in "
+                             "`images`, or in `media` for OneJev, and sound in `audio`")
+        body = {k: r[k] for k in ("state", "questions", *INPUTS) if r.get(k) is not None}
         rows.append({"id": r.get("id"), "body": body, "gold": r.get("gold")})
         if limit and len(rows) >= limit:
             break

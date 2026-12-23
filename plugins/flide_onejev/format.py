@@ -12,27 +12,24 @@ of OneJev's train package). The learned "head" readout is not read.
 from __future__ import annotations
 
 import bisect
-import copy
 import hashlib
 import json
 import logging
-import sys
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
-import transformers
 
-from flide import settings
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import Answer, ChoiceQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import Format, Plan, Read, register
 from flide.formats.checkpoint import load_tokenizer, model_config
-from flide.formats.tokens import SERIAL, Pieces, TokenCache, encode_offsets
+from flide.formats.next_token import TokenRows
+from flide.formats.pictures import Pictures, QwenPictures, checkpoint_processor, expand, media_spans
+from flide.formats.tokens import Pieces, TokenCache, encode_many, encode_offsets
 
 from . import media as mmedia
-from .calibrate import Calibration, softmax
+from .calibrate import Calibration
 from .prompt import DEFAULT_STYLE, LETTERS, PROMPT_VERSION, SLOT_LABELS, PromptStyle, RenderedQuestion, build_messages, \
     render_question
 
@@ -78,50 +75,6 @@ def readout_config(model_dir: str) -> dict | None:
     return fields
 
 
-def _deferrable(ip) -> bool:
-    """Whether this transformers' image processor resizes and reshuffles the patches in methods of its own (the two
-    `_DeferredResize` stands in for); older releases (5.12 and before) go through the processor whole."""
-    return hasattr(type(ip), "patchify") and hasattr(sys.modules[type(ip).resize.__module__], "smart_resize")
-
-
-class _DeferredResize:
-    """Stands in for the image processor's resize and patch reshuffle: the images it would resize as they are, with the
-    size its own `smart_resize` gives them (in `sizes`) and the grid of that size; the device resizes them bit for bit
-    (kernels/vision.resize_u8) and reshuffles the patches (backbones/qwen35/vision.pixels)."""
-
-    def __init__(self, ip):
-        self.smart_resize = sys.modules[type(ip).resize.__module__].smart_resize
-        self.sizes: list = []
-
-    def resize(self, images, size, resample, factor, **_):
-        h, w = images.shape[-2:]
-        self.sizes.append(self.smart_resize(h, w, factor=factor, min_pixels=size.shortest_edge,
-                                            max_pixels=size.longest_edge))
-        return images
-
-    def patchify(self, images, patch_size, merge_size, temporal_patch_size):
-        h, w = self.sizes[-1]
-        return images, h // patch_size, w // patch_size
-
-
-class SlotHead:
-    """The output-head rows of the answer slots, in float32: slot logits for final-norm hidden states."""
-
-    def __init__(self, weight, slot_ids: list[int], bias=None, dtype=None, softcap: float | None = None):
-        ids = torch.tensor(slot_ids, device=weight.device)
-        dt = dtype or torch.float32
-        self.weight = weight.detach().index_select(0, ids).to(dt).contiguous()
-        self.bias = None if bias is None else bias.detach().index_select(0, ids).to(dt)
-        self.softcap = softcap
-
-    def __call__(self, hidden):
-        out = hidden.to(self.weight.dtype) @ self.weight.T
-        out = out if self.bias is None else out + self.bias
-        if self.softcap:   # Gemma 4 soft-caps its logits; the slot rows are logits like any other
-            out = (out / self.softcap).tanh() * self.softcap
-        return out
-
-
 @register("onejev", format_ids=("onejev-slot-v2",))
 class OneJev(Format):
     backbones = ("qwen3_5", "qwen3_5_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "gemma4", "gemma4_text",
@@ -129,6 +82,7 @@ class OneJev(Format):
     meta_key = "onejev"
     aliases = ("jev-latest", "jev-preview")
     max_choice_options = 256
+    inputs = frozenset({"media"})   # pictures and clips
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -185,40 +139,26 @@ class OneJev(Format):
         if rc["attention"] not in ("causal", "noncausal"):
             raise ValueError(f"unknown attention {rc['attention']!r} in {model_dir}")
         self.attention = "blocks" if rc["attention"] == "noncausal" else "causal"
-        self._processor = None
         self._marker_checks = 0     # plans whose first branch was also rendered whole (MARKER_CHECKS of them)
         self._marker_ok = True
-        self._pictures = mmedia.Pictures()   # shared by the planner threads' twins (`for_thread` copies)
-        self._digests = None
+        self._pictures = Pictures()   # shared by the planner threads' twins (`for_thread` copies)
+        self._qwen: QwenPictures | None = None
 
     def for_thread(self):
-        twin = super().for_thread()
-        twin._processor = None
-        twin._raw_ip = None
-        twin._digests = None
-        return twin
+        own = super().for_thread()
+        own._qwen = None
+        return own
 
     def flush_caches(self) -> None:
         """Forget the pictures kept between requests (/flush_cache)."""
         self._pictures.clear()
 
-    def _media_keys(self) -> bool:
-        """Pictures are keyed by their bytes for the prefix tree (`--prefix-tree`)."""
-        return settings.experimental_prefix_tree or getattr(self, "_prefix_tree_media_keys", False)
+    processor = checkpoint_processor
 
     @property
-    def processor(self):
-        if self._processor is None:
-            try:
-                self._processor = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images and video need torchvision; install it from the same index as torch, e.g. "
-                                  "pip install torchvision --index-url https://download.pytorch.org/whl/cu126") from e
-            if self._processor.tokenizer.chat_template is None:
-                self._processor.tokenizer.chat_template = self._processor.chat_template
-        return self._processor
+    def _rgb_fast(self) -> bool | None:
+        """Whether RGB images are read without the image processor (QwenPictures.same)."""
+        return None if self._qwen is None else self._qwen.same
 
     # ---- tokens -----------------------------------------------------------------------------
 
@@ -247,17 +187,6 @@ class OneJev(Format):
     def _render_prompt(self, state: Any, suffix: str) -> str:
         return self.tokenizer.apply_chat_template(build_messages(state, suffix, self.style), tokenize=False,
                                                   add_generation_prompt=True, **self.template_kwargs)
-
-    def _encode(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text, add_special_tokens=False)
-
-    def _encode_many(self, texts: list[str]) -> list[list[int]]:
-        """`_encode` of several texts through the tokenizer's own library, past the transformers wrapper: a few one by
-        one, more in one batch it runs in parallel (flide.formats.tokens)."""
-        bt = self.tokenizer.backend_tokenizer
-        if len(texts) <= SERIAL:
-            return [bt.encode(t, add_special_tokens=False).ids for t in texts]
-        return [e.ids for e in bt.encode_batch(texts, add_special_tokens=False)]
 
     def _encode_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         """Token ids and character offsets of a whole prompt, through the shared token cache (formats.tokens)."""
@@ -289,7 +218,7 @@ class OneJev(Format):
         """Whole-prompt token ids of prompts that agree on their first `cut` characters, tokenizing the shared part
         once. Falls back to tokenizing each prompt whole when the shortcut does not reproduce the first one."""
         if any(p[:cut] != prompts[0][:cut] for p in prompts[1:]):
-            return self._encode_many(prompts)
+            return encode_many(self.tokenizer, prompts)
         ids0, offs = self._encode_offsets(prompts[0])
         if len(prompts) == 1:
             return [ids0]
@@ -298,24 +227,23 @@ class OneJev(Format):
             inside += 1
         n0 = inside - self.BACKOFF
         if n0 <= 0:
-            return self._encode_many(prompts)
+            return encode_many(self.tokenizer, prompts)
         off = offs[n0][0]
         head = ids0[:n0]
-        tails = self._encode_many([p[off:] for p in prompts])
+        tails = encode_many(self.tokenizer, [p[off:] for p in prompts])
         if head + tails[0] != ids0:
-            return self._encode_many(prompts)
+            return encode_many(self.tokenizer, prompts)
         return [ids0] + [head + t for t in tails[1:]]
 
-    def _prefix_and_suffix_ids(self, state: Any, rendered: list[RenderedQuestion]):
-        """The longest common token prefix of all branches that ends at or before the end of the state block, and each
-        branch's tokens after it, as if every branch were tokenized whole.
+    def _split_branches(self, render, suffixes: list[str]) -> tuple[list[int], int, list[list[int]], str]:
+        """(the ids of the chat prompt up to the branch text; how many of them every branch starts with; every branch's
+        ids, as if tokenized whole; the first prompt).
 
         Tokenizing every branch whole costs (branches x state) tokens, the bulk of planning for long states with many
         questions. The branches share their text up to the end of the state block, so the first branch is tokenized
         whole and the others only from a token boundary 16 tokens before that point: tokens never merge across that
         far, and the first branch, rebuilt the same way, is checked against its whole tokenization."""
-        prompts, prefix_text, cut = self._branch_prompts(lambda x: self._render_prompt(state, x),
-                                                         [r.suffix for r in rendered])
+        prompts, prefix_text, cut = self._branch_prompts(render, suffixes)
         full = self._encode_shared(prompts, cut)
         prefix_ids = self._encode_offsets(prefix_text[:cut])[0]
         n = len(prefix_ids)
@@ -328,76 +256,55 @@ class OneJev(Format):
                 k = bisect.bisect_right(ends, cut)
                 if k != n:
                     raise ValueError(f"prefix block ends at token {k} but the shared cache at {n}")
-        prefix_ids = prefix_ids[:n]
-        suffixes = [ids[n:] for ids in full]
-        if any(len(s) == 0 for s in suffixes):
+        if any(len(ids) <= n for ids in full):
             raise ValueError("a branch has an empty suffix; state block boundary mismatch")
-        return prefix_ids, suffixes, prompts[0]
+        return prefix_ids, n, full, prompts[0]
+
+    def _prefix_and_suffix_ids(self, state: Any, rendered: list[RenderedQuestion]):
+        """The longest common token prefix of all branches that ends at or before the end of the state block, each
+        branch's tokens after it, and the first prompt."""
+        prefix_ids, n, full, first = self._split_branches(lambda x: self._render_prompt(state, x),
+                                                          [r.suffix for r in rendered])
+        return prefix_ids[:n], [ids[n:] for ids in full], first
 
     def _prefix_and_suffix_media(self, state: Any, rendered: list[RenderedQuestion], items: list[dict],
                                  start_vision=None):
         """Multimodal preparation without the model: tokenize every branch with its vision blocks
         unexpanded, take the longest common prefix that ends at or before the end of the state block (all media
         sit inside it), then expand the vision blocks of the prefix and build the pixel tensors. Images on Qwen: the
-        image processor alone, each placeholder repeated once per merged patch (what the processor's text expansion
-        gives, without tokenizing the expanded prompt again). Otherwise (videos, whose timestamps go between frames;
-        Gemma's begin / end tokens around each image): the processor on the first branch, whose tokens after the
-        expanded prefix must equal its unexpanded suffix. `start_vision(vision)`, when given, gets the images' inputs
-        before the prompts are tokenized (the engine queues the vision tower on the device then)."""
+        image processor alone (`QwenPictures`), each placeholder repeated once per merged patch (what the processor's
+        text expansion gives, without tokenizing the expanded prompt again). Otherwise (videos, whose timestamps go
+        between frames; Gemma's begin / end tokens around each image): the processor on the first branch, whose tokens
+        after the expanded prefix must equal its unexpanded suffix. `start_vision(vision)`, when given, gets the
+        images' inputs before the prompts are tokenized (the engine queues the vision tower on the device then).
+        Returns the prefix, the suffixes, the first prompt, the vision inputs and each item's digest."""
         proc = self.processor
-        qwen_images = (all(m["type"] == "image" for m in items)
-                       and type(proc.image_processor).__name__.startswith("Qwen2VL") and _deferrable(proc.image_processor))
+        qwen_images = all(m["type"] == "image" for m in items) and QwenPictures.takes(proc)
         if qwen_images:   # decoded here, resized and reshuffled into patches on the GPU
-            imgs, sizes, grid, images = self._qwen_images(items, self._raw_image_processor())
-            vision = {"image_grid_thw": grid}
-            if imgs is not None:   # resized, reshuffled into patches and normalized on the GPU (the backbone's `_pixels`)
-                ip = proc.image_processor
-                vision.update(pixel_images_u8=imgs, pixel_resize=sizes, pixel_scale=self._pixel_scale(ip),
-                              pixel_patch=(ip.patch_size, ip.merge_size, ip.temporal_patch_size))
-                if start_vision is not None:
-                    start_vision(vision)
+            if self._qwen is None:
+                self._qwen = QwenPictures(proc, self._pictures)
+            vision, digests = self._qwen(mmedia.read_image(m, self.media_root, self.allow_local_paths,
+                                                           allow_urls=self.allow_media_urls) for m in items)
+            if "pixel_images_u8" in vision and start_vision is not None:
+                start_vision(vision)
         else:
+            digests = []
             images, videos, metas = mmedia.load(items, self.media_root, self.allow_local_paths,
-                                                self.allow_media_urls)
+                                                self.allow_media_urls, digests)
         render = lambda suffix: mmedia.render_prompt(proc, self.template_kwargs, build_messages(state, suffix, self.style),
                                                      items)
-        prompts, prefix_text, cut = self._branch_prompts(render, [r.suffix for r in rendered])
-        full = self._encode_shared(prompts, cut)
-        prefix_u = self._encode_offsets(prefix_text[:cut])[0]
-        n = len(prefix_u)
-        while n > 0 and not all(ids[:n] == prefix_u[:n] for ids in full):
-            n -= 1
-        if self.attention == "blocks" and n < len(prefix_u):
-            # the prefix block ends where the question text starts: tokens that end there, in every branch
-            for p in prompts:
-                ends = [e for _, e in self._encode_offsets(p)[1]]
-                k = bisect.bisect_right(ends, cut)
-                if k != n:
-                    raise ValueError(f"prefix block ends at token {k} but the shared cache at {n}")
+        _, n, full, first = self._split_branches(render, [r.suffix for r in rendered])
         suffixes = [ids[n:] for ids in full]
-        if any(len(s) == 0 for s in suffixes):
-            raise ValueError("a branch has an empty suffix; state block boundary mismatch")
         if any(t in self.vision_ids for s in suffixes for t in s):
             raise ValueError("media placeholders belong in the state, not in a question")
         if qwen_images:
-            ip = proc.image_processor
-            counts = (grid.prod(-1) // ip.merge_size ** 2).tolist()
             pad = proc.image_token_id
-            expanded, k = [], 0
-            for t in full[0][:n]:
-                if t == pad:
-                    expanded.extend([pad] * counts[k])
-                    k += 1
-                else:
-                    expanded.append(t)
-            if k != len(counts):
-                raise ValueError(f"{k} image placeholders for {len(counts)} images")
+            counts = (vision["image_grid_thw"].prod(-1) // proc.image_processor.merge_size ** 2).tolist()
+            expanded = expand(full[0][:n], pad, counts)
             vision["mm_token_type_ids"] = (torch.tensor(expanded) == pad).long()[None]
-            if imgs is None:
-                vision["pixel_values"] = ip(images, return_tensors="pt")["pixel_values"]
-            return expanded, suffixes, prompts[0], vision
+            return expanded, suffixes, first, vision, digests
         proc.tokenizer.padding_side = "right"
-        out = proc(text=[prompts[0]], return_tensors="pt", **mmedia.processor_kwargs(images, videos, metas))
+        out = proc(text=[first], return_tensors="pt", **mmedia.processor_kwargs(proc, images, videos, metas))
         expanded = out["input_ids"][0].tolist()
         P = n + len(expanded) - len(full[0])
         if expanded[P:] != suffixes[0]:
@@ -406,96 +313,18 @@ class OneJev(Format):
                                       "image_position_ids", "video_position_ids") if k in out}
         if "mm_token_type_ids" in out:
             vision["mm_token_type_ids"] = out["mm_token_type_ids"][:, :P]
-        return expanded[:P], suffixes, prompts[0], vision
-
-    def _raw_image_processor(self):
-        """This format's image processor with its resize and patch reshuffle left to the device (it returns the uint8
-        image it would resize, `_DeferredResize` keeps the size)."""
-        raw = getattr(self, "_raw_ip", None)
-        if raw is None:
-            raw = self._raw_ip = copy.copy(self.processor.image_processor)
-            raw.deferred = _DeferredResize(raw)
-            raw.resize, raw.patchify = raw.deferred.resize, raw.deferred.patchify
-        return raw
-
-    def _qwen_images(self, items: list[dict], raw) -> tuple:
-        """(uint8 [3, h, w] per image as the processor would resize it, or None when it does not give uint8; the sizes
-        it resizes them to; grids [n, 3]; the decoded images)."""
-        if self._media_keys() and getattr(self, "_rgb_fast", None) is True and all("data" in m for m in items):
-            got = self._kept_images(items, raw)
-            if got is not None:
-                return got
-        images, _, _ = mmedia.load(items, self.media_root, self.allow_local_paths, self.allow_media_urls)
-        imgs, grids, sizes = [], [], []
-        for im in images:
-            fast = self._rgb_image(im, raw) if getattr(self, "_rgb_fast", True) else None
-            if fast is None or getattr(self, "_rgb_fast", None) is None:
-                raw.deferred.sizes.clear()
-                out = raw(im, do_rescale=False, do_normalize=False, return_tensors="pt")
-                x = out["pixel_values"]
-                if x.dtype != torch.uint8 or x.dim() != 3:
-                    return (None, None, self.processor.image_processor(images, return_tensors="pt")["image_grid_thw"],
-                            images)
-                got = (x, raw.deferred.sizes[-1], out["image_grid_thw"])
-                if fast is not None:   # the first image both ways: the processor-free path must give the same
-                    self._rgb_fast = (torch.equal(fast[0], got[0]) and tuple(fast[1]) == tuple(got[1])
-                                      and torch.equal(fast[2], got[2]))
-                    if not self._rgb_fast:
-                        log.warning("RGB images without the image processor disagree with it; using the processor")
-                fast = got
-            imgs.append(fast[0])
-            sizes.append(fast[1])
-            grids.append(fast[2])
-        return imgs, sizes, torch.cat(grids), images
-
-    def _kept_images(self, items: list[dict], raw) -> tuple | None:
-        """`_qwen_images` for pictures sent as data while the prefix tree keys them by their bytes: each one's bytes
-        decoded from base64 once, for its digest and its pixels, and the pixels read once per digest (`_pictures`); the
-        digests kept for `_attach_media_keys`. The decoded images are not kept (the processor's path, which needs them,
-        is not taken once `_rgb_fast` holds). None for a picture `_rgb_image` does not read."""
-        imgs, sizes, grids, digests = [], [], [], []
-        for m in items:
-            data = mmedia.media_bytes(str(m["data"]))
-            key = mmedia.digest(data)
-            got = self._pictures.get(key)
-            if got is None:
-                got = self._rgb_image(mmedia.decode(data), raw)
-                if got is None:
-                    return None
-                self._pictures.put(key, got)
-            imgs.append(got[0])
-            sizes.append(got[1])
-            grids.append(got[2])
-            digests.append(key)
-        self._digests = (items, tuple(digests))
-        return imgs, sizes, torch.cat(grids), [None] * len(items)
+        return expanded[:P], suffixes, first, vision, digests
 
     @staticmethod
-    def _rgb_image(im, raw):
-        """What the image processor (resize deferred) gives for an RGB image, without running it: the pixels as uint8
-        [3, h, w] (channels last in memory, the image's own layout), the size its smart_resize gives and the grid of
-        that size; None for other modes. About 1 ms less per image than the processor's conversions."""
-        if getattr(im, "mode", None) != "RGB":
+    def _media_spans(vision: dict, items: list[dict], digests: list) -> list[tuple[int, int, int]] | None:
+        """What the session cache tells this request's media apart by (`media_spans`), or None when an item did not come
+        as bytes. A clip's frames are as many runs of its tokens as its grid is long, or as it has frames."""
+        types = vision.get("mm_token_type_ids")
+        if types is None or not all(digests):
             return None
-
-        edge = lambda k: raw.size[k] if isinstance(raw.size, dict) else getattr(raw.size, k)
-        w, h = im.size
-        H, W = raw.deferred.smart_resize(h, w, factor=raw.patch_size * raw.merge_size, min_pixels=edge("shortest_edge"),
-                                         max_pixels=edge("longest_edge"))
-        x = torch.from_numpy(np.array(im)).permute(2, 0, 1)
-        return x, (H, W), torch.tensor([[1, H // raw.patch_size, W // raw.patch_size]])
-
-    def _pixel_scale(self, ip):
-        """Per patch column, the mean and standard deviation the image processor normalizes with after folding its
-        rescale factor in (its own arithmetic: float32 tensors times 1 / factor), so normalizing uint8 patches with them
-        gives the processor's values bit for bit."""
-        scale = getattr(self, "_scale", None)
-        if scale is None:
-            per = ip.temporal_patch_size * ip.patch_size ** 2
-            mean = torch.tensor(ip.image_mean) * (1.0 / ip.rescale_factor)
-            std = torch.tensor(ip.image_std) * (1.0 / ip.rescale_factor)
-            scale = self._scale = (mean.repeat_interleave(per), std.repeat_interleave(per))
-        return scale
+        grids = iter(vision["video_grid_thw"][:, 0].tolist() if "video_grid_thw" in vision else [])
+        runs = [1 if m["type"] == "image" else next(grids, len(m["frames"])) for m in items]
+        return media_spans(types[0].numpy(), digests, runs)
 
     def _plan_chunks(self, q: ChoiceQuestion) -> list[list[str]]:
         """Split a many-option choice into chunks of at most max_slots - 1 options (plus one shared
@@ -509,7 +338,7 @@ class OneJev(Format):
 
     def load_heads(self, backbone) -> dict[str, Any]:
         weight, bias = backbone.output_head()
-        return {"slots": SlotHead(weight, self.slot_ids, bias, softcap=getattr(backbone, "logit_softcap", None))}
+        return {"slots": TokenRows(weight, self.slot_ids, bias, softcap=getattr(backbone, "logit_softcap", None))}
 
     def plan(self, request: SystemOneRequest, debias: int = 1, start_vision=None, **_) -> Plan:
         rendered: list[RenderedQuestion] = []
@@ -540,10 +369,9 @@ class OneJev(Format):
             spelled = [t for t in self.tokenizer.convert_ids_to_tokens(sorted(self.vision_ids)) if t and t in text]
             if spelled:   # the processor would pair the placeholders and the media wrongly
                 raise ValueError(f"the state spells the media token {spelled[0]} in its text")
-            prefix_ids, suffixes, first_prompt, vision = self._prefix_and_suffix_media(request.state, rendered, items,
-                                                                                       start_vision)
-            if self._media_keys():
-                media_keys = self._attach_media_keys(prefix_ids, vision, items)
+            prefix_ids, suffixes, first_prompt, vision, digests = self._prefix_and_suffix_media(
+                request.state, rendered, items, start_vision)
+            media_keys = self._media_spans(vision, items, digests)
         else:
             prefix_ids, suffixes, first_prompt = self._prefix_and_suffix_ids(request.state, rendered)
         longest = len(prefix_ids) + max(len(s) for s in suffixes)
@@ -557,43 +385,6 @@ class OneJev(Format):
         return Plan(prefix_ids, suffixes, (SLOTS,), data, vision=vision, attention=self.attention,
                     media_keys=media_keys)
 
-    def _attach_media_keys(self, prefix_ids: list[int], vision: dict | None, items: list[dict]):
-        """Compute compressed-byte content digests & block salts so RadixKVArena never aliases distinct media."""
-        if not vision or not items:
-            return None
-        types = vision.get("mm_token_type_ids")
-        if types is None:
-            return None
-        arr = types.detach().cpu().reshape(-1).numpy() if hasattr(types, "detach") else np.asarray(types).reshape(-1)
-        if len(arr) != len(prefix_ids):
-            return None
-        cuts = np.flatnonzero(np.diff(arr)) + 1
-        starts = np.concatenate(([0], cuts))
-        ends = np.concatenate((cuts, [len(arr)]))
-        spans = [(int(a), int(e), int(arr[a])) for a, e in zip(starts.tolist(), ends.tolist()) if int(arr[a]) in (1, 2)]
-        if len(spans) != len(items):
-            return None
-        kept, self._digests = self._digests, None
-        if kept is not None and kept[0] is items:   # `_kept_images` hashed these pictures' bytes already
-            digests = list(kept[1])
-        else:
-            try:
-                # Decline caching remote http(s) URLs (allow_urls=False) so mutable URLs never reuse stale KV/ViT
-                # entries.
-                digests = [
-                    mmedia.media_digest_bytes(
-                        m, root=self.media_root, allow_paths=self.allow_local_paths, allow_urls=False
-                    )[0]
-                    for m in items
-                ]
-            except Exception:
-                return None
-        vision["media_digests"] = tuple(digests)
-        vision["media_spans"] = tuple(spans)
-        return mmedia.compute_media_block_keys(
-            prefix_ids, [(lo, hi, dig) for (lo, hi, _), dig in zip(spans, digests)]
-        )
-
     def finish(self, request: SystemOneRequest, plan: Plan, outputs: list[list[Any]], debug: bool = False, **_):
         rendered: list[RenderedQuestion] = plan.data["rendered"]
         owners = plan.data["owners"]
@@ -605,7 +396,7 @@ class OneJev(Format):
         for r, out, (qid, order, ci) in zip(rendered, outputs, owners):
             logits = list(out[0][0][: r.n_slots])
             temp = self.calibration.temperature(r.kind, len(r.labels))
-            probs = softmax(logits, temp)
+            probs = softmax([float(x) / temp for x in logits])
             if ci is not None:
                 c = chunked.setdefault(qid, {"scores": {}, "weights": [], "n": 0, "logits": []})
                 none_p = probs[r.labels.index(NONE_OPTION)]

@@ -23,12 +23,13 @@ from typing import Any
 import torch
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import NextToken, TokenRows
-from flide.formats.tokens import Pieces
+from flide.formats.pictures import expand
+from flide.formats.tokens import Pieces, common_start
 
 LABELS = tuple("""
 A B C D E F G H I J K L M N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AK AL AM AN
@@ -86,13 +87,6 @@ def _image(ref: Any) -> str:
     return ref
 
 
-def _softmax(xs: list[float]) -> list[float]:
-    m = max(xs)
-    w = [math.exp(x - m) for x in xs]
-    s = math.fsum(w)
-    return [x / s for x in w]
-
-
 @register("tdecision")
 class TDecision(Format):
     backbones = ("qwen3_5", "qwen3_5_text")
@@ -141,11 +135,6 @@ class TDecision(Format):
 
     processor = NextToken.processor
 
-    def for_thread(self):
-        twin = super().for_thread()
-        twin._processor = None   # an image processor of its own, as its tokenizer
-        return twin
-
     _open = staticmethod(NextToken._open)
 
     def token_heads(self) -> dict[str, list[int]]:
@@ -160,10 +149,7 @@ class TDecision(Format):
             raise ValueError("videos: the T-Decision family reads text and images")
         if "state" not in request.model_fields_set:
             raise ValueError("request must contain state")
-        refs = getattr(request, "images", None) or []
-        if not isinstance(refs, list):
-            raise ValueError("images must be a list")
-        refs = [_image(r) for r in refs]
+        refs = [_image(r) for r in getattr(request, "images", None) or []]
         state = _json(request.state)
         texts, data = [], []
         for qid, q in request.questions.items():
@@ -193,25 +179,8 @@ class TDecision(Format):
         enc = ip(images=[self._open(r) for r in refs], return_tensors="pt")
         counts = (enc["image_grid_thw"].prod(-1) // ip.merge_size ** 2).tolist()
         pad = proc.image_token_id
-        out = []
-        for row in rows:
-            ids, k = [], 0
-            for t in row:
-                if t == pad:
-                    if k == len(counts):
-                        raise ValueError("more image places than images")
-                    ids.extend([t] * counts[k])
-                    k += 1
-                else:
-                    ids.append(t)
-            if k != len(counts):
-                raise ValueError("fewer image places than images")
-            out.append(ids)
-        m = min(len(r) for r in out) - 1
-        for i in range(m):
-            if any(r[i] != out[0][i] for r in out):
-                m = i
-                break
+        out = [expand(row, pad, counts) for row in rows]
+        m = common_start(out)
         head = out[0][:m]
         if sum(t == pad for t in head) != sum(counts):
             raise ValueError("the images must come before every question")
@@ -223,7 +192,7 @@ class TDecision(Format):
         answers = {}
         for (qid, kind, keys), out in zip(plan.data, outputs):
             row = out[0][0]
-            probs = _softmax([float(x) for x in row[: len(keys)]])
+            probs = softmax([float(x) for x in row[: len(keys)]], add=math.fsum)
             if kind == "noul":
                 answers[qid] = make_noul(probs[keys.index("true")])
             elif kind == "choice":

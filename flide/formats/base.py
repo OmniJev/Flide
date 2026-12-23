@@ -11,10 +11,20 @@ import base64
 import binascii
 import copy
 import dataclasses
+import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar, Sequence
 
+from .schema import INPUTS, MISNAMED
+from .tokens import twin
+
+log = logging.getLogger("flide.formats")
+
 FINAL = None
+PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")   # a checkpoint that reads pictures has one
+# where pictures go, by the field a family reads them from: what check_limits tells a request that has them elsewhere
+PICTURES_GO = {"images": "in `images`", "media": "in `media`, each named in the state (<image:1>)"}
 
 
 @dataclass(frozen=True)
@@ -25,12 +35,20 @@ class Read:
     layer: FINAL (None) reads the output of the last layer after the final norm; an integer k reads the
         raw residual stream after decoder layer k (1-based; 0 is the input embeddings), and the backbone
         stops after the highest layer any read of the micro-batch needs.
-    positions: offsets into the branch's own tokens, negative from its end; -1 is its last token.
+    positions: negative, from the branch's end (-1 is its last token); else from the start of its sequence, which is the
+        plan's prefix and then the branch.
     """
 
     head: str | None
     layer: int | None = FINAL
     positions: tuple[int, ...] = (-1,)
+
+    def places(self, tokens: int) -> tuple[int, ...]:
+        """Its positions as indices into the sequence of `tokens` tokens it reads; ValueError for one outside."""
+        at = tuple(tokens + p if p < 0 else p for p in self.positions)
+        if not all(0 <= a < tokens for a in at):
+            raise ValueError(f"a read at {self.positions} falls outside its sequence of {tokens} tokens")
+        return at
 
 
 @dataclass(frozen=True)
@@ -89,7 +107,17 @@ class Plan:
     media and reads (positions negative from the branch's end), and as `prefix` the stream's start, the same in every
     part. The runtime runs the branch after the tokens the stream holds (after the prefix, for a new key), from the
     state the stream's last part left, and keeps the state after it for the next part. The outputs `finish` gets end
-    with one more item: the tokens the stream held before this part."""
+    with one more item: the tokens the stream held before this part.
+
+    What tells two prefixes with pictures apart: `media_keys`, (start, end, key) for every picture and clip in the
+    prefix, the key a number made from what it holds (formats/pictures.media_spans), since the placeholder tokens are the
+    same for any picture. A plan with media and no keys shares its prefix with no other request and
+    resumes no saved state. `chain`, the prefix's block hashes, is filled in by the runtime (runtime/session.chain).
+
+    `adapter` names the LoRA adapter the plan runs with, one of those the family brings (`Format.adapters`); None, the
+    checkpoint without any. `also` holds the parts of the request that run with other adapters, plans of their own in the
+    same round: the outputs are this plan's branches, then theirs in order. `finish` gets this plan alone, with its
+    `data`."""
 
     prefix: list[int]
     suffixes: list[list[int]]
@@ -102,12 +130,15 @@ class Plan:
     segments: Any = None
     branch_media: Any = None
     stream: Any = None
-    media_keys: Any = None
+    media_keys: list[tuple[int, int, int]] | None = None
+    chain: list[int] | None = None
+    adapter: str | None = None
+    also: Sequence["Plan"] = ()
 
     @property
     def tokens(self) -> int:
-        """The tokens the plan computes: the prefix once and every suffix."""
-        return len(self.prefix) + sum(len(s) for s in self.suffixes)
+        """The tokens the plan computes: the prefix once and every suffix, and those of the parts it brings along."""
+        return len(self.prefix) + sum(len(s) for s in self.suffixes) + sum(p.tokens for p in self.also)
 
     def branch_reads(self, b: int) -> tuple[Read, ...]:
         """The reads of branch b."""
@@ -137,7 +168,8 @@ def rooted(plan: Plan) -> Plan:
     if n < 1:
         return plan
 
-    return dataclasses.replace(plan, prefix=list(s0[:n]), suffixes=[s[n:] for s in plan.suffixes])
+    # hashes made before it had this prefix hold nothing of it
+    return dataclasses.replace(plan, prefix=list(s0[:n]), suffixes=[s[n:] for s in plan.suffixes], chain=None)
 
 
 def check_branch_media(plan: Plan) -> None:
@@ -169,6 +201,9 @@ class Format:
     # The question types the family answers ("multiple": a choice with `multiple` true); the others are refused before
     # planning. Every family answers noul, choice and score (schema.BASIC_TYPES).
     question_types: ClassVar[frozenset] = frozenset({"noul", "choice", "score"})
+    # The fields of schema.INPUTS the family reads: a request with something in another is refused before planning. None:
+    # the family does not say, and answers as if a field it does not read were not there.
+    inputs: ClassVar[frozenset | None] = None
     # A LoRA adapter merged into the weights as they are read, as the family's release serves it; else it runs beside
     # them (flide/lora.py).
     merge_lora: ClassVar[bool] = False
@@ -177,6 +212,12 @@ class Format:
     backbone_options: ClassVar[dict] = {}
     # The dtype the family's checkpoints run in on a GPU when the caller names none (its release's); None is bfloat16.
     dtype: ClassVar[str | None] = None
+    # Whether `follow_up` and `finish` read head outputs left on the device (a head with `on_device`, load_heads): behind
+    # several front ends they run in the GPU process, on the plan with its `data`.
+    on_device: ClassVar[bool] = False
+    # Whether the family reads sequences of its own at many of their tokens (a span question at every word): rounds with
+    # more reads than the flat graphs have slots then run in graphs too, captured at start with the flat ones.
+    read_rows: ClassVar[bool] = False
     # The longest request, in tokens, the family reads past the flat graphs' read slots (a stream read every step):
     # the whole-stream graphs up to it are captured at start (as the flat ones); None, they are captured on first use.
     whole_stream: int | None = None
@@ -193,16 +234,33 @@ class Format:
         return model_dir
 
     def for_thread(self) -> "Format":
-        """A twin that plans and finishes on another thread. It shares everything except the tokenizer, which keeps
-        mutable truncation and padding state and fails ("Already borrowed") when two threads encode at once."""
-        twin = copy.copy(self)
+        """This family for another thread, to plan and finish there. It shares everything except the tokenizer
+        (tokens.twin) and the picture processor, which holds one: a thread takes its own with its first picture."""
+        own = copy.copy(self)
         if getattr(self, "tokenizer", None) is not None:
-            twin.tokenizer = copy.deepcopy(self.tokenizer)
-        return twin
+            own.tokenizer = twin(self.tokenizer)
+        own._processor = None
+        return own
+
+    def prepare(self) -> None:
+        """Read now what the first request with a picture would wait for: the checkpoint's processor, from its files once
+        for every thread (pictures.load_processor). A server's planner threads call it as they start. A processor that
+        does not load fails the requests with pictures, not the server."""
+        if hasattr(type(self), "processor") and any((Path(self.model_dir) / f).is_file() for f in PROCESSOR_FILES):
+            try:
+                self.processor
+            except Exception as e:
+                log.info("requests with pictures will fail: %s", e)
+
+    def adapters(self, device) -> dict[str, Any]:
+        """LoRA adapters (lora.Adapter) by name that the checkpoint switches on for some plans (`Plan.adapter`), read on
+        `device`; none for most families."""
+        return {}
 
     def load_heads(self, backbone) -> dict[str, Any]:
         """Heads by name; each maps hidden states [rows, hidden] to outputs [rows, ...]. A head with `on_device` true
-        keeps its outputs on the device, for a family that reads them there again (`finish`)."""
+        keeps its outputs on the device, for a family that reads them there again in `finish` (its class says so too:
+        `on_device`)."""
         raise NotImplementedError
 
     def plan(self, request, **options) -> Plan:
@@ -238,8 +296,9 @@ def media_bytes(ref: str, what: str = "image") -> bytes:
 
 
 def check_limits(family: Format, request) -> None:
-    """Refuses a request with a question of a type the family does not answer, or a choice or a score larger than it
-    reads."""
+    """Refuses a request with a question of a type the family does not answer, a choice or a score larger than it reads,
+    or something in a field the family does not read, when it says which it does (`Format.inputs`): a picture under
+    another name would be left out, and the answer given without it."""
     served = getattr(family, "question_types", Format.question_types)   # a family written before typed questions
     for name, q in request.questions.items():
         kind = "multiple" if q.type == "choice" and getattr(q, "multiple", False) else q.type
@@ -251,5 +310,11 @@ def check_limits(family: Format, request) -> None:
             raise ValueError(f"choice question has {len(q.criteria)} options, maximum is {family.max_choice_options}")
         if q.type == "score" and len(q.criteria) > family.max_score_levels:
             raise ValueError(f"score question has {len(q.criteria)} levels, maximum is {family.max_score_levels}")
+    reads = getattr(family, "inputs", None)
+    for field, value in request.model_extra.items() if reads is not None else ():
+        if value and field not in reads and field in (*INPUTS, *MISNAMED):   # an empty one gives nothing
+            shown = field.startswith(("media", "image", "video"))   # a picture or a clip: where this family takes them
+            place = next((f", pictures go {p}" for f, p in PICTURES_GO.items() if shown and f in reads), "")
+            raise ValueError(f"{field}: {family.name} does not read it{place}")
 
 # SPDX-License-Identifier: Apache-2.0

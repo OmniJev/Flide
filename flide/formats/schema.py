@@ -6,15 +6,23 @@ Score legend and probability keys are integer-parseable strings.
 """
 from __future__ import annotations
 
+import json
 import math
 from typing import Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 Entry = Union[str, dict[str, Any], list[Any], None]   # a text field: a string or any JSON value
 
 MAX_CHOICE_OPTIONS = 256
 MAX_SCORE_LEVELS = 256
+MAX_SPAN_LABELS = 255
+# A request's fields besides its state and questions that some family reads (formats.base.Format.inputs); the server passes
+# them through as sent. PICTURES: those for pictures and clips.
+PICTURES = ("media", "images", "videos", "video")
+INPUTS = (*PICTURES, "assets", "audio", "audio_roles", "streaming", "pad_final_chunk", "read_kwargs")
+# Names a caller may give a picture, a clip or a sound that no family reads.
+MISNAMED = ("image", "image_url", "image_urls", "video_url", "audios", "audio_url")
 
 
 class _Lenient(BaseModel):
@@ -129,8 +137,31 @@ class BoxesQuestion(_Lenient):
     max: int | None = Field(default=None, ge=1)
 
 
+class SpanQuestion(_Lenient):
+    """Every stretch of the state one of the labels names: people, amounts, claims nothing supports. `criteria` lists the
+    labels (1 to 255) or maps each to what it means; a label is found any number of times, or not at all. In a state of
+    several texts, `target` names the one to read. `threshold`: the score a stretch needs; both are the family's when
+    left out."""
+
+    type: Literal["span"]
+    instructions: Entry = None
+    criteria: dict[str, Entry] | list[str]
+    target: str | None = None
+    threshold: float | None = Field(default=None, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> "SpanQuestion":
+        if not 1 <= len(self.criteria) <= MAX_SPAN_LABELS:
+            raise ValueError(f"span question has {len(self.criteria)} labels: 1 to {MAX_SPAN_LABELS} are read")
+        if len(set(self.criteria)) != len(self.criteria):
+            raise ValueError("span question names a label twice")
+        if self.target == "":
+            raise ValueError("span question's target is empty: name one of the state's texts, or leave target out")
+        return self
+
+
 Question = Union[NoulQuestion, ChoiceQuestion, ScoreQuestion, TextQuestion, NumberQuestion, DateQuestion, BoxQuestion,
-                 BoxesQuestion]
+                 BoxesQuestion, SpanQuestion]
 # the types every family answers; the others only where a family says so (formats.base.Format.question_types)
 BASIC_TYPES = frozenset({"noul", "choice", "score"})
 
@@ -145,10 +176,27 @@ class SystemOneRequest(_Lenient):
     model: str = "jev-latest"
     questions: dict[str, Question] = Field(discriminator=None)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _whole_text(cls, data: Any, info: ValidationInfo) -> Any:
+        """When the validation context asks for it (it costs a second reading of the body): no text holds half of a
+        surrogate pair, which no tokenizer takes."""
+        if info.context:
+            try:
+                json.dumps(data, ensure_ascii=False).encode()
+            except UnicodeEncodeError as e:
+                raise ValueError(f"a text holds \\u{ord(e.object[e.start]):04x}, half of a character, as a text cut inside "
+                                 "an emoji does") from None
+        return data
+
     @model_validator(mode="after")
     def _check(self) -> "SystemOneRequest":
         if not self.questions:
             raise ValueError("at least one question is required")
+        given = self.model_extra or {}
+        for field, kind, what in (("images", list, "list"), ("media", list, "list"), ("stream_id", str, "string")):
+            if not isinstance(given.get(field), (kind, type(None))):
+                raise ValueError(f"{field} must be a {what}")
         return self
 
 
@@ -270,8 +318,29 @@ class BoxesAnswer(BaseModel):
     presence: list[float]
 
 
+class FoundSpan(BaseModel):
+    """One stretch a span question found: its `label`, its `text`, its characters [`start`, `end`) in the text read, and
+    its `score`, how sure the model is of it (0 to 1)."""
+
+    label: str
+    text: str
+    start: int
+    end: int
+    score: float
+
+
+class SpanAnswer(BaseModel):
+    """`spans`: every stretch found, in reading order; `target`: the part of the state read, when it holds several texts;
+    `threshold`: the score a stretch needed."""
+
+    type: Literal["span"] = "span"
+    spans: list[FoundSpan]
+    target: str | None = None
+    threshold: float
+
+
 Answer = Union[NoulAnswer, ChoiceAnswer, ScoreAnswer, ChoicesAnswer, TextAnswer, NumberAnswer, EstimateAnswer,
-               DateAnswer, BoxAnswer, BoxesAnswer]
+               DateAnswer, BoxAnswer, BoxesAnswer, SpanAnswer]
 
 
 class Usage(BaseModel):
@@ -295,7 +364,6 @@ class ModelMetadata(BaseModel):
     name: str
     description: str
     release_date: str
-    experimental: dict[str, Any] | None = None
 
 
 class ModelMetadataList(BaseModel):

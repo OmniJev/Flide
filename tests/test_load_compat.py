@@ -11,6 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flide.backbones.load import FP8CheckpointError, load_into
 
+try:
+    from pytest import fixture
+except ImportError:   # main() gives each test its folder
+    pass
+else:
+    @fixture
+    def path(tmp_path):
+        return tmp_path
+
 
 def write(path, tensors, separate_scales=False):
     parts = [tensors]

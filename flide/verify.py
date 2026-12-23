@@ -2,13 +2,14 @@
 
 fork     every question of every request against the same question asked alone (the state and that question only),
          each in a round of its own: the largest gap between their probabilities, the top answers that agree, and the
-         questions whose head outputs are the same bits
+         questions whose head outputs are the same bits (of the requests that run with one LoRA adapter or none)
 load     every request alone against the same requests shuffled into rounds of 2, 8 and 32, as a loaded server
          batches them: the requests whose head outputs keep their bits, and the largest gap
 session  (with --session-cache-gb) each state grown in four steps, every step answered with the session cache on,
          resuming from the step before, and off: the tokens resumed, the largest gap, the top answers that agree
 
-A top answer that moves counts against a check only where the reference's top two options are at least 0.05 apart.
+A top answer that moves counts against a check only where the reference's top two options are at least 0.05 apart. Only
+choice, noul and score questions are asked: the others' answers are not a distribution to compare.
 With --batch-invariant, any bit that moves in load fails it too: that mode promises the same bits at any load.
 
     flide verify --model M --requests requests.jsonl [--limit 32] [--batch-invariant] [--session-cache-gb 4]
@@ -23,6 +24,8 @@ from .runtime.env import default_device
 from .runtime.session import cache_size as _cache_size
 from . import formats
 from .api.serve import _family_options
+from .formats.base import check_limits
+from .formats.schema import BASIC_TYPES
 from .runtime.offline import parse_kv
 
 TIE = 0.05
@@ -35,7 +38,10 @@ def _requests(path: str, limit: int) -> list[dict]:
     for line in Path(path).read_text().splitlines():
         if line.strip():
             r = json.loads(line)
-            out.append(r.get("payload", r))
+            r = r.get("payload", r)
+            asked = {k: q for k, q in (r.get("questions") or {}).items() if q.get("type") in BASIC_TYPES}
+            if asked:
+                out.append({**r, "questions": asked})
         if len(out) == limit:
             break
     return out
@@ -70,16 +76,20 @@ def _moved(ref: list[float], other: list[float]) -> bool:
 
 class _Check:
     def __init__(self, name: str):
-        self.name, self.n, self.same_bits, self.gap, self.moved = name, 0, 0, 0.0, 0
+        self.name, self.n, self.bits, self.same_bits, self.gap, self.moved = name, 0, 0, 0, 0.0, 0
 
-    def add(self, ref: list[float], other: list[float], bits: bool) -> None:
+    def add(self, ref: list[float], other: list[float], same: bool | None) -> None:
+        """`same`: whether both came from the same output bits; None, their bits were not compared."""
         self.n += 1
-        self.same_bits += bits
+        self.bits += same is not None
+        self.same_bits += bool(same)
         self.gap = max(self.gap, _gap(ref, other))
         self.moved += _moved(ref, other)
 
 
 def _answers(eng, request, plan, outputs) -> dict:
+    while (nxt := eng.format.follow_up(request, plan, outputs)) is not None:
+        plan, outputs = nxt, eng.forward([nxt], "batch")[0][0]
     response, _ = eng.format.finish(request, plan, outputs)
     return response.answers
 
@@ -97,6 +107,7 @@ def run(args) -> None:
     for r in _requests(args.requests, args.limit):
         req = SystemOneRequest.model_validate(r)
         try:
+            check_limits(eng.format, req)
             plans.append(eng.format.plan(req))
         except ValueError:
             continue
@@ -112,20 +123,22 @@ def run(args) -> None:
 
     fork = _Check("fork")
     for req, plan, outs in zip(reqs, plans, alone):
-        if len(plan.suffixes) != len(req.questions):
+        if sum(len(p.suffixes) for p in (plan, *plan.also)) != len(req.questions):
             continue   # a family that reads its questions together, as its release does
         full = _answers(eng, req, plan, outs)
         for b, (name, q) in enumerate(req.questions.items()):
             one = req.model_copy(update={"questions": {name: q}})
             p1 = eng.format.plan(one)
             o1 = eng.forward([p1], "batch")[0][0]
-            fork.add(_probs(_answers(eng, one, p1, o1)[name]), _probs(full[name]), _same(o1[0], outs[b]))
+            # which branch of a plan in parts is this question's, only the family knows: the answers alone are compared
+            same = None if plan.also else _same(o1[0], outs[b])
+            fork.add(_probs(_answers(eng, one, p1, o1)[name]), _probs(full[name]), same)
     if fork.n:
         bad = fork.moved
         failed |= bool(bad)
         lines.append(f"fork     {'FAIL' if bad else 'PASS'}  {fork.n} questions against each asked alone: largest "
                      f"probability gap {fork.gap:.2e}, {fork.n - fork.moved}/{fork.n} top answers kept, "
-                     f"{fork.same_bits}/{fork.n} the same bits")
+                     f"{fork.same_bits}/{fork.bits} the same bits")
     else:
         lines.append("fork     skip  this family reads the questions of a request together")
 

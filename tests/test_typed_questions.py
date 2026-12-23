@@ -83,4 +83,14 @@ def test_typed_answers_serialize():
     assert d["answers"]["r"]["number"] == 1200 and isinstance(d["answers"]["r"]["number"], int)
     assert d["answers"]["b"]["box"]["right"] == 0.4 and d["answers"]["m"]["choices"] == ["p"]
 
+
+@pytest.mark.parametrize("field, wrong", [("images", {"a": "x"}), ("images", "x"), ("images", 0), ("media", {"type": "x"}),
+                                          ("media", "x"), ("stream_id", ["a"]), ("stream_id", {"a": 1}), ("stream_id", 5)])
+def test_pictures_come_in_lists_and_a_stream_has_a_name(field, wrong):
+    ask = lambda x: SystemOneRequest(state="s", questions={"q": {"type": "noul"}}, **{field: x})   # noqa: E731
+    with pytest.raises(ValidationError, match=f"{field} must be a {'string' if field == 'stream_id' else 'list'}"):
+        ask(wrong)
+    for right in (None, "a" if field == "stream_id" else ["x"]):
+        assert getattr(ask(right), field) == right
+
 # SPDX-License-Identifier: Apache-2.0

@@ -1,12 +1,17 @@
 """benchmarks/bench.py without a GPU: client processes against a stub server answer every row as its own, start
 together, and give a wall time that covers the requests and not the processes' start; `compare` keeps the first run
-as the baseline when its answers are missing, and stops on runs whose client levels differ.
+as the baseline when its answers are missing, and stops on runs whose client levels differ; the request fields a script
+that runs without the package passes on, and the misspelled ones it stops at, are the ones the package lists.
 
     python tests/test_bench.py
 """
+import ast
 import contextlib
+import inspect
 import io
 import json
+import re
+import runpy
 import sys
 import tempfile
 import threading
@@ -14,9 +19,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "benchmarks"), str(ROOT)]
 
 import bench  # noqa: E402
+from flide.formats.schema import INPUTS, MISNAMED  # noqa: E402
 
 DELAY = 0.2
 fails = 0
@@ -29,10 +36,13 @@ def check(name, ok, detail=""):
 
 
 class Stub(BaseHTTPRequestHandler):
-    """Answers each question after DELAY seconds with the row's own question names."""
+    """Answers each question after DELAY seconds with the row's own question names; `got` holds every body it was sent."""
+
+    got: list = []
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.got.append(body)
         time.sleep(DELAY)
         out = json.dumps({"answers": {q: {"noul": 0.75} for q in body["questions"]}}).encode()
         self.send_response(200)
@@ -71,6 +81,20 @@ def compared(paths):
     return code, out.getvalue(), err.getvalue()
 
 
+def stopped(load_rows, row) -> str:
+    """What stops a script that reads a file of this row, "" when nothing does. `load_rows` takes the file, then as many
+    arguments as it has no defaults for, all 0 (no limit)."""
+    need = sum(p.default is p.empty for p in inspect.signature(load_rows).parameters.values())
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "rows.jsonl"
+        path.write_text(json.dumps({"id": "plain", "state": "s", "questions": {}}) + "\n" + json.dumps(row) + "\n")
+        try:
+            load_rows(str(path), *[0] * (need - 1))
+        except SystemExit as e:
+            return str(e)
+    return ""
+
+
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -86,6 +110,21 @@ def main():
     check("one process: the same answers, two rounds", [o["answers"] for o in out1] == [o["answers"] for o in out]
           and 2 * DELAY <= wall1 < 2 * DELAY + 0.5, f"{wall1:.3f} s")
     server.shutdown()
+
+    scripts = [f for f in sorted(ROOT.glob("bench*/*.py")) if re.search(r"^(INPUTS|MISNAMED) = ", f.read_text(), re.M)]
+    check("benchmarks/bench.py holds a copy of the request's fields", "bench.py" in [f.name for f in scripts], scripts)
+    for f in scripts:
+        for name, want in (("INPUTS", INPUTS), ("MISNAMED", MISNAMED)):
+            copy = re.search(rf"^{name} = (\([^)]*\))", f.read_text(), re.M)
+            check(f"{f.name}: its {name} is the package's", copy and ast.literal_eval(copy[1]) == want, copy and copy[1])
+        load_rows = runpy.run_path(str(f))["load_rows"]
+        row = {"id": "r7", "state": "s", "questions": {}}
+        why = {field: stopped(load_rows, {**row, field: "x"}) for field in MISNAMED}
+        check(f"{f.name}: a row with a misspelled field stops the run, with its id and where pictures go",
+              all("row r7" in w and field in w and "`images`" in w and "`media`" in w for field, w in why.items()), why)
+        others = [(k, x) for k in MISNAMED for x in (None, "", [], False)] + [(k, ["x"]) for k in (*INPUTS, "image_id")]
+        why = {str(x): stopped(load_rows, {**row, x[0]: x[1]}) for x in others}
+        check(f"{f.name}: an empty one does not, nor any other field", not any(why.values()), why)
 
     with tempfile.TemporaryDirectory() as d:
         good = [{"q": {"noul": 0.75}}] * 4

@@ -31,8 +31,9 @@ from safetensors import safe_open
 
 from .. import formats, lora
 from ..backbones.load import checkpoint_files
-from ..formats.base import FINAL, Plan, Read, check_branch_media, check_limits, rooted
+from ..formats.base import FINAL, Format, Plan, Read, check_branch_media, check_limits, rooted
 from ..formats.checkpoint import model_config, resolve_model
+from ..formats.schema import PICTURES
 from . import default_dtype
 from .backbones import lfm2, lfm3, qwen35
 from .stream import CHUNK, Midloop, Prefix
@@ -99,7 +100,7 @@ def _text_only(family):
     """The family with requests that carry media refused before they are planned (a 422 that says why), since the
     MLX engine has no vision tower yet."""
     def plan(self, request, **options):
-        if any(getattr(request, k, None) for k in ("images", "media", "video", "videos")):
+        if any(getattr(request, k, None) for k in PICTURES):
             raise ValueError("images and video: flide reads text only on a Mac so far")
         return family.plan(self, request, **options)
 
@@ -114,15 +115,13 @@ class Engine:
                  budget: int | None = None, backbone_options: dict | None = None, capture: bool | int = 4096,
                  session_cache_gb: float = 0.0, session_min_tokens: int | None = None, batch_invariant: bool = False,
                  adapters=None, share=None, adapter: str | None = None, prefill_chunk: int = 0,
-                 stream_cache_gb: float = 2.0, experimental_prefix_tree: bool = False, session_mark_dtype: str = "fp32",
-                 **format_options):
-        # stream_cache_gb: the CUDA engine's room for live streams, which a Mac does not run (refused per request);
-        # session_mark_dtype: the prefix tree's save points, with the tree refused here
+                 stream_cache_gb: float = 2.0, **format_options):
+        # stream_cache_gb: the CUDA engine's room for live streams, which a Mac does not run (refused per request)
         refused = [what for on, what in (
             (batch_invariant, "--batch-invariant"), (adapters is not None or share is not None, "LoRA adapters"),
             (session_cache_gb == "auto" or (session_cache_gb or 0) > 0, "the session cache"),
             (int((backbone_options or {}).get("tp", 1) or 1) > 1, "tensor parallel"),
-            (bool(prefill_chunk), "--prefill-chunk"), (experimental_prefix_tree, "--prefix-tree")) if on]
+            (bool(prefill_chunk), "--prefill-chunk")) if on]
         if refused:
             raise ValueError(f"on a Mac (device mlx), flide does not run {', '.join(refused)} yet")
         quantize = (backbone_options or {}).get("quantize")
@@ -163,6 +162,9 @@ class Engine:
             raise ValueError(f"format {family.name!r} runs on {family.backbones}, {self.model_dir} is {kind}")
         if family.merge_lora:
             raise ValueError(f"the {family.name} release merges a LoRA adapter, which flide does not run on a Mac yet")
+        if family.adapters is not Format.adapters:
+            raise ValueError(f"the {family.name} release switches LoRA adapters by question, which flide does not run on "
+                             "a Mac yet")
         self.format = _text_only(family)(self.model_dir, **format_options)
         self.blocks_ok = arch is qwen35
         attention = getattr(self.format, "attention", "causal")
@@ -261,14 +263,11 @@ class Engine:
         plan = self._rooted(plan)
         model = self.backbone.model
         P = len(plan.prefix)
-        # a read's positions index its branch, the prefix and then its suffix (backbones/pack.py), negative from the end
         where: dict = {}
         ptaps: dict = {}
         for b, s in enumerate(plan.suffixes):
             for r, read in enumerate(plan.branch_reads(b)):
-                pos = [P + len(s) + p if p < 0 else p for p in read.positions]
-                if not all(0 <= p < P + len(s) for p in pos):
-                    raise ValueError(f"a read at {read.positions} falls outside its branch of {P + len(s)} tokens")
+                pos = read.places(P + len(s))
                 key = FINAL if read.layer is FINAL else int(read.layer)
                 where[b, r] = (key, pos)
                 ptaps.setdefault(key, set()).update(p for p in pos if p < P)
@@ -327,9 +326,7 @@ class Engine:
             taps: dict = {}
             owners = []
             for r, read in enumerate(reads):
-                pos = [len(s) + p if p < 0 else p for p in read.positions]
-                if not all(0 <= p < len(s) for p in pos):
-                    raise ValueError(f"a read at {read.positions} falls outside its sequence of {len(s)} tokens")
+                pos = read.places(len(s))
                 key = FINAL if read.layer is FINAL else int(read.layer)
                 lst = taps.setdefault(key, [])
                 owners.append((r, key, len(lst), len(pos)))
@@ -364,8 +361,8 @@ class Engine:
         return outs, paths
 
     def forward_launch(self, plans: Sequence[Plan], mode: str = "graphs"):
-        """The plans one after another, each failing alone: the batcher answers an exception in a plan's place with
-        that error, and the other requests of the round go on."""
+        """The plans one after another, each failing alone: an exception in a plan's place is that request's error (once
+        it has failed in a round of its own too, `Batcher._apart`), and the other requests of the round go on."""
         outs = []
         for plan in plans:
             try:

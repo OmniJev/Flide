@@ -31,10 +31,11 @@ import transformers
 from PIL import Image, ImageOps
 from safetensors.torch import load_file
 
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, set_fields
 from flide.formats.base import Format, Plan, Read
+from flide.formats.next_token import Hidden
 
 INTERFACE = "strands-decider"
 NOUL_KEYS = ("false", "true")
@@ -119,28 +120,19 @@ def read_image(ref: Any):
     return im, tokens
 
 
-def _given(model: Any) -> dict:
-    """The fields a request set on a pydantic object, as the request wrote them."""
-    if model is None:
-        return {}
-    if isinstance(model, dict):
-        return model
-    return {k: getattr(model, k) for k in model.model_fields_set} | dict(model.model_extra or {})
-
-
 def normalised(name: str, q: Any) -> tuple[str, Any, list[str], list[Any]]:
     """(kind, instructions, option names, descriptions), the options in the request's order, as the release's schema."""
-    given = _given(q)
+    given = set_fields(q)
     kind, instructions, criteria = q.type, given.get("instructions"), given.get("criteria")
     if instructions is None:
         raise ValueError(f"question {name!r}: instructions are required")
     if kind == "noul":
-        crit = _given(criteria)
+        crit = set_fields(criteria)
         if set(crit) - set(NOUL_KEYS):
             raise ValueError(f'question {name!r}: noul criteria may only describe "false" and "true"')
         return kind, instructions, list(NOUL_KEYS), [crit.get(k, NOUL_DESCRIPTIONS[k]) for k in NOUL_KEYS]
     if kind == "choice":
-        crit = _given(criteria)
+        crit = set_fields(criteria)
         if not 2 <= len(crit) <= MAX_OPTIONS:
             raise ValueError(f"question {name!r}: choice criteria must map 2 to {MAX_OPTIONS} options")
         return kind, instructions, list(crit), list(crit.values())
@@ -150,19 +142,11 @@ def normalised(name: str, q: Any) -> tuple[str, Any, list[str], list[Any]]:
     return kind, instructions, [str(i) for i in range(len(levels))], levels
 
 
-class _Hidden:
-    """The final-norm hidden states at the read rows, left on the device: `finish` takes the readout."""
-
-    on_device = True
-
-    def __call__(self, h):
-        return h
-
-
 @register("strands")
 class Strands(Format):
     backbones = ("gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text")
     attention = "blocks"
+    on_device = True
     max_choice_options = MAX_OPTIONS
     max_score_levels = SCORE_LEVELS[1]
     backbone_options = {"no_window": True}
@@ -233,15 +217,13 @@ class Strands(Format):
         if rows.shape[0] != MAX_OPTIONS:
             raise ValueError(f"strands: readout.safetensors has {rows.shape[0]} rows; {MAX_OPTIONS} are needed")
         self.readout = rows.to(backbone.device).to(backbone.dtype)
-        return {HEAD: _Hidden()}
+        return {HEAD: Hidden()}
 
     def plan(self, request: SystemOneRequest, **_) -> Plan:
         if getattr(request, "videos", None) or getattr(request, "audio", None) is not None:
             raise ValueError("strands: audio and video are not supported")
-        given = _given(request)
-        refs = given.get("images", [])
-        if not isinstance(refs, list):
-            raise ValueError("images: a list of data URLs or base64 strings")
+        given = set_fields(request)
+        refs = given.get("images") or []
         if "state" in given and not isinstance(request.state, (str, dict, list)):
             raise ValueError("state: a string, an object or a list")
         if refs and not self.reads_images:

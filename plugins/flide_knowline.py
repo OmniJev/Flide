@@ -37,7 +37,7 @@ from typing import Any
 
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
@@ -428,13 +428,6 @@ def _conv(msgs: list[dict], twice: bool, header: str | None = None) -> list[dict
     return conv + _prepend(again, READ_AGAIN)
 
 
-def _softmax(logits) -> list[float]:
-    m = max(logits)
-    w = [math.exp(x - m) for x in logits]
-    s = math.fsum(w)
-    return [x / s for x in w]
-
-
 @register("knowline")
 class KnowLine(Format):
     backbones = ()
@@ -563,8 +556,6 @@ class KnowLine(Format):
         state = request.state if "state" in request.model_fields_set else ""
         images = getattr(request, "images", None)
         if images:
-            if not isinstance(images, list):
-                raise ValueError("images: a list of data URLs or base64 strings")
             state = with_images(state, images)
         assets = getattr(request, "assets", None) if self.assets else None
         if assets is not None:
@@ -622,7 +613,7 @@ class KnowLine(Format):
         answers = {}
         for (qid, kind, keys), out in zip(plan.data["questions"], outputs):
             t = self.temperatures.get(kind, self.temperature)
-            probs = _softmax([x / t for x in out[0][0][: len(keys)]])
+            probs = softmax([x / t for x in out[0][0][: len(keys)]], add=math.fsum)
             if kind == "noul":
                 answers[qid] = make_noul(probs[0])
             elif kind == "choice":

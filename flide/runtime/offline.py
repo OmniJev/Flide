@@ -40,6 +40,7 @@ from .. import formats
 from .env import default_device, device_mask, visible_devices
 from .session import cache_size as _cache_size
 from ..formats.base import check_limits
+from ..formats.schema import INPUTS, MISNAMED
 from . import kcache
 
 _worker = None
@@ -98,8 +99,7 @@ def parse_kv(items) -> dict:
     return out
 
 
-# Request inputs the families read besides state and questions; the server passes them through as sent.
-_INPUTS = ("media", "images", "videos", "video", "assets", "audio", "audio_roles", "streaming", "pad_final_chunk")
+HALVES = "backslashreplace"   # half of a character in a row's own fields (an id cut inside an emoji) goes out as an escape
 
 
 def _response(name: str, resp) -> dict:
@@ -117,21 +117,22 @@ def _request(row):
     if row.get("stream_id") is not None:
         raise ValueError("stream_id: live streams, a part at a time, run on `flide serve`; a row here is a whole request")
     req = {"model": "flide", "state": row.get("state"), "questions": row["questions"]}
-    for key in _INPUTS:   # as `serve` reads the request: a false or 0 is given, a null or an empty list is not
+    for key in (*INPUTS, *MISNAMED):   # as `serve` reads the request: a false or 0 is given, a null or an empty list is not
         if row.get(key) is not None and row[key] != [] and row[key] != {}:
             req[key] = row[key]
-    return SystemOneRequest.model_validate(req)
+    return SystemOneRequest.model_validate(req, context=True)
 
 
 def _init_worker(name: str, module: str, model_dir: str, format_args: dict, plan_args: dict):
-    """A planning process: the family's module imported first, so a family registered by an import rather than an entry
-    point is known here too. A failure is kept for the first row to raise: a pool whose initializer raises starts new
-    workers forever, and the run would hang."""
+    """A planning process: the family built from the folder it runs from (`Format.run_dir`), as the engine builds it, its
+    module imported first, so a family registered by an import rather than an entry point is known here too. A failure is
+    kept for the first row to raise: a pool whose initializer raises starts new workers forever, and the run would hang."""
     global _worker
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     try:
         importlib.import_module(module)
-        _worker = (formats.get(name)(model_dir, **format_args), plan_args)
+        cls = formats.get(name)
+        _worker = (cls(cls.run_dir(model_dir), **format_args), plan_args)
     except Exception as exc:
         _worker = exc
 
@@ -308,7 +309,7 @@ def run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out
     tokens = micro = taken = 0
     t_forward = t_wait = 0.0
     writer = cf.ThreadPoolExecutor(1)
-    f = (out / "results.jsonl").open("a" if append else "w", encoding="utf-8")
+    f = (out / "results.jsonl").open("a" if append else "w", encoding="utf-8", errors=HALVES)
 
     def write(block, statuses, plans, outputs, fwd, ntok):
         for row, (st, err), plan, output in zip(block, statuses, plans, outputs):
@@ -428,7 +429,9 @@ def run(args) -> None:
         return
     log(f"{args.workers} planning worker(s)")
     model_dir = resolve_model(args.model)
-    name = formats.detect(model_dir, model_config(model_dir), args.format).name
+    family = formats.detect(model_dir, model_config(model_dir), args.format)
+    name = family.name
+    family.run_dir(model_dir)   # a folder the family lays out is made here, once, and not by every planning worker
     if args.stream_block > 0:
         timing = run_streamed(args, rows, total, name, model_dir, format_args, plan_args, out, log, append=done > 0)
         env = {"engine": "flide", "format": name, "quantize": args.quantize, "batch_invariant": args.batch_invariant,
@@ -466,7 +469,7 @@ def run(args) -> None:
     t0 = time.perf_counter()
     counts: dict[str, int] = {}
     row_ms: list[float] = []
-    with (out / "results.jsonl").open("a" if done else "w", encoding="utf-8") as f:
+    with (out / "results.jsonl").open("a" if done else "w", encoding="utf-8", errors=HALVES) as f:
         for i, row in enumerate(rows):
             result = {k: v for k, v in row.items() if k not in ("state", "questions", "_evaluation")}
             result.update(row.get("_evaluation", {}))

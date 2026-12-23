@@ -15,20 +15,20 @@ prompts of up to 65,536 tokens. The vision tower runs in float32 (the backbone's
 once as they enter the decoder."""
 from __future__ import annotations
 
-import io
 import json
-import math
 from pathlib import Path
 from typing import Any
 
 import torch
-from PIL import Image
 
-from flide.api.answers import make_choice
+from flide.api.answers import make_choice, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
-from flide.formats.base import Format, Plan, Read, media_bytes
+from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import NextToken, TokenRows
+from flide.formats.pictures import capped, expand, open_rgb
+
+from . import decider_config
 
 READER = "cerno-vl"
 PROMPT_FORMAT = "qwen35_qhbc_empty_think_v1"
@@ -44,42 +44,8 @@ EMPTY_STATE = "Examine the attached image(s) to make a decision."
 READ = Read("labels")
 
 
-def fit(w: int, h: int, max_pixels: int) -> tuple[int, int]:
-    if not max_pixels or w * h <= max_pixels:
-        return w, h
-    s = (max_pixels / (w * h)) ** 0.5
-    w2, h2 = max(1, int(w * s)), max(1, int(h * s))
-    while w2 * h2 > max_pixels:
-        if w2 >= h2:
-            w2 -= 1
-        else:
-            h2 -= 1
-    return w2, h2
-
-
-def capped(raw: bytes, max_pixels: int) -> bytes:
-    with Image.open(io.BytesIO(raw)) as im:
-        size = fit(im.width, im.height, max_pixels)
-        if size == im.size:
-            return raw
-        fmt = "PNG" if im.format == "PNG" else "JPEG"
-        out = im.convert("RGBA" if fmt == "PNG" and ("A" in im.mode or "transparency" in im.info) else "RGB").resize(
-            size, Image.LANCZOS)
-    buf = io.BytesIO()
-    out.save(buf, format=fmt, **({"quality": 95} if fmt == "JPEG" else {}))
-    return buf.getvalue()
-
-
 def load_image(ref: Any, max_pixels: int = MAX_PIXELS):
-    if not isinstance(ref, str):
-        raise ValueError("images: each image is a data URL or base64 string")
-    raw = media_bytes(ref)
-    try:
-        im = Image.open(io.BytesIO(capped(raw, max_pixels) if max_pixels else raw))
-        im.load()
-        return im.convert("RGB")
-    except Exception as exc:
-        raise ValueError(f"images: not a readable image ({type(exc).__name__})") from None
+    return open_rgb(capped(NextToken._bytes(ref), max_pixels))
 
 
 def image_prefix(n: int, tags: bool = True) -> str:
@@ -131,19 +97,9 @@ class CernoVL(Format):
 
     processor = NextToken.processor
 
-    def for_thread(self):
-        twin = super().for_thread()
-        twin._processor = None   # an image processor of its own, as its tokenizer
-        return twin
-
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
-        p = Path(model_dir) / "decider_config.json"
-        try:
-            dc = json.loads(p.read_text()) if p.is_file() else None
-        except ValueError:
-            return False
-        return isinstance(dc, dict) and dc.get("reader") == READER
+        return decider_config(model_dir).get("reader") == READER
 
     def _enc(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -173,16 +129,10 @@ class CernoVL(Format):
 
     def _row(self, text: str, context: str, opts: list[str], n_images: int, counts: list[int]) -> list[int]:
         pre = CHAT_PREFIX + (f"Question: {text}\n\n" if text else "") + image_prefix(n_images, self.tags)
-        ids = []
-        k = 0
-        for t in self._enc(pre) if pre else []:
-            if t == self.pad:
-                if k == len(counts):
-                    raise ValueError("the question holds the image placeholder <|image_pad|>")
-                ids.extend([t] * counts[k])
-                k += 1
-            else:
-                ids.append(t)
+        head_ids = self._enc(pre) if pre else []
+        if head_ids.count(self.pad) > len(counts):
+            raise ValueError("the question holds the image placeholder <|image_pad|>")
+        ids = expand(head_ids, self.pad, counts)
         ctx = "Context:\n" + context
         head = f"\n\nQuestion: {text}\n\nOptions:"
         if len(opts) <= len(LETTERS):
@@ -227,11 +177,7 @@ class CernoVL(Format):
         for (qid, keys), out in zip(plan.data, outputs):
             n = len(keys)
             t = self.temperature(n)
-            z = [float(x) / t for x in out[0][0][:n]]
-            m = max(z)
-            w = [math.exp(x - m) for x in z]
-            s = sum(w)
-            answers[qid] = make_choice(keys, [x / s for x in w])
+            answers[qid] = make_choice(keys, softmax([float(x) / t for x in out[0][0][:n]]))
         usage = Usage(input_tokens=plan.tokens, output_tokens=0)
         return SystemOneResponse(model="", answers=answers, usage=usage), {"format": "cerno_vl",
                                                                           "sequences": len(plan.suffixes)}

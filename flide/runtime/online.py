@@ -28,13 +28,24 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-import numpy as np
 import torch
 
-from .merge import _key
-from .tree_plan import PackedTokenTracker, precompute_prefix_hashes
+from ..states import ROUND_ROWS
+from .merge import _key, shared_tokens
+from .session import chain, hashed, prefix_key
 
 log = logging.getLogger("flide.online")
+
+
+def _fail(future: cf.Future, exc: BaseException) -> None:
+    """End `future` with `exc`, or with a RuntimeError in place of one the server that awaits it could not answer with: an
+    asyncio future takes no StopIteration, so it would never end, and a cancellation or an exit would stop the server's
+    own task, or the server."""
+    if isinstance(exc, (StopIteration, cf.CancelledError)) or not isinstance(exc, Exception):
+        told = RuntimeError(f"{type(exc).__name__}: {exc}")
+        told.__cause__ = exc
+        exc = told
+    future.set_exception(exc)
 
 
 class PlannerPool:
@@ -81,7 +92,7 @@ class PlannerPool:
                 try:
                     result = work()
                 except BaseException as exc:
-                    future.set_exception(exc)
+                    _fail(future, exc)
                 else:
                     future.set_result(result)
                     del result
@@ -90,8 +101,8 @@ class PlannerPool:
 
 def _adds(plan, seen: set, keep: bool = True) -> int:
     """Tokens a plan adds to a round: its branches alone when a plan of the round already has its prefix, as the
-    engine runs those as one plan, the prefix once (merge.py; without the session cache, whose rounds are `_take_ordered`
-    and share their prefixes through it); `keep` records its prefix in `seen`."""
+    engine runs those as one plan, the prefix once (merge.py; with the session cache rounds are `_take_ordered`); `keep`
+    records its prefix in `seen`."""
     key = _key(plan) if getattr(plan, "prefix", None) else None
     if key is not None and key in seen:
         return plan.tokens - len(plan.prefix)
@@ -105,7 +116,10 @@ class _Item:
     plan: Any
     future: cf.Future
     t_in: float = field(default_factory=time.perf_counter)
-    cost: int = 0   # tokens to compute (`Engine.cost`), set when the GPU thread first sees it in an ordered batcher
+    # set when the GPU thread first sees it in an ordered batcher:
+    cost: int = 0          # tokens to compute (`Engine.cost`)
+    shares: bool = False   # whether a round runs a start it has in common with others once (`Engine.shares_starts`)
+    key: tuple | None = None   # then what stands for its whole prefix (session.prefix_key)
 
 
 class _Pending:
@@ -141,13 +155,11 @@ class Batcher:
         self._planning = 0
         self._count = threading.Lock()
         self.max_round_tokens = max_round_tokens or engine.budget
-        graphs = getattr(engine.backbone, "request_graphs", lambda: None)()
-        if graphs is not None and hasattr(graphs, "capture_flat"):
-            graphs.capture_flat()
-            # a round is at most one flat replay: under load the next round is queued while this one runs, so small
-            # rounds keep requests in arrival order instead of waiting behind several replays
-            if max_round_tokens is None:
-                self.max_round_tokens = graphs.flat_max
+        replay = getattr(engine, "capture_rounds", lambda: None)()
+        # a round is at most one flat replay: under load the next round is queued while this one runs, so small rounds
+        # keep requests in arrival order instead of waiting behind several replays
+        if replay is not None and max_round_tokens is None:
+            self.max_round_tokens = replay
         self._carry: _Item | None = None   # the request that did not fit the last round: first in the next
         self.ordered = getattr(engine, "sessions", None) is not None
         self._waiting: list[_Item] = []   # requests the ordered GPU thread has taken off the queue, with their cost
@@ -164,15 +176,12 @@ class Batcher:
         self.queue_s = 0.0
         self.forward_s = 0.0
         self.max_round = 0
-        self._capture_more(graphs)
         self._thread = threading.Thread(target=self._loop, name="flide-gpu", daemon=True)
         self._thread.start()
 
-    def _capture_more(self, graphs) -> None:
-        """Graphs this batcher's rounds replay besides the flat ones, captured before the GPU thread starts (none)."""
-
     def _init_planner(self):
         self._local.format = self.engine.format.for_thread()
+        self._local.format.prepare()
 
     def _format(self):
         f = getattr(self._local, "format", None)
@@ -187,15 +196,20 @@ class Batcher:
     def plan(self, request, **options) -> cf.Future:
         """Plan a request; the caller passes the plan to `forward` (a plan that fails is no longer counted)."""
         self._planned(1)
-        fut = self._planners.submit(lambda: self._format().plan(request, **options))
+        fut = self._planners.submit(lambda: self._hashed(self._format().plan(request, **options)))
         fut.add_done_callback(lambda f: (f.cancelled() or f.exception() is not None) and self._planned(-1))
         return fut
+
+    def _hashed(self, plan):
+        """`plan`, with the session cache on its prefix's block hashes made here, on the planner's thread."""
+        return hashed(plan) if self.ordered else plan
 
     def follow_up(self, request, plan, branches, **options) -> cf.Future:
         """The family's next plan for a request after `plan`, or None; a next plan is counted until its `forward`."""
         def run():
             nxt = self._format().follow_up(request, plan, branches, **options)
             if nxt is not None:
+                self._hashed(nxt)
                 self._planned(1)
             return nxt
 
@@ -291,18 +305,39 @@ class Batcher:
 
     def _pull(self, timeout: float | None = None) -> None:
         """Move the queued requests to the waiting list with their cost: waits for one up to `timeout` (None: as long
-        as it takes, 0: not at all)."""
+        as it takes, 0: not at all). One the engine cannot cost gets the error."""
         try:
             item = self.q.get(timeout=timeout)
         except queue.Empty:
             return
         while True:
-            item.cost = self.engine.cost(item.plan)
-            self._waiting.append(item)
+            try:
+                item.cost, item.shares = self.engine.cost(item.plan), self.engine.shares_starts(item.plan)
+                item.key = prefix_key(item.plan) if item.shares else None
+                self._waiting.append(item)
+            except Exception as exc:
+                log.exception("a request failed before its round")
+                if item.future.set_running_or_notify_cancel():
+                    _fail(item.future, exc)
             try:
                 item = self.q.get(timeout=0)
             except queue.Empty:
                 return
+
+    @staticmethod
+    def _takes(item: _Item, seen: set) -> tuple[int, int]:
+        """What a request takes of a round of the session cache: the tokens the round computes for it, past what the
+        cache holds and the start an earlier one of the round (`seen`, which it joins) runs for both; and the rows of
+        its prefix, none when an earlier one has the same to its last token. A request the session graphs do not take
+        counts whole: the packed path lays its saved keys and values out beside the tokens it computes."""
+        plan = item.plan
+        if not item.shares:
+            return plan.tokens, 0
+        tokens = item.cost - shared_tokens(plan, plan.tokens - item.cost, seen)
+        rows = 0 if item.key in seen else len(plan.prefix)
+        seen.update(chain(plan))
+        seen.add(item.key)
+        return tokens, rows
 
     def _take_ordered(self, wait: bool) -> list[_Item]:
         """A round from the waiting requests, the soonest done first (arrival plus cost over the rate computed so far;
@@ -312,7 +347,14 @@ class Batcher:
         if not self._waiting:
             self._pull(None if wait else 0)
         start = time.perf_counter()
-        while sum(it.plan.tokens for it in self._waiting) < self.max_round_tokens:
+        ready, held, counted, seen = 0, 0, 0, set()   # what the waiting requests take, how many are in, their hashes
+        while True:
+            for it in self._waiting[counted:]:
+                add, rows = self._takes(it, seen)
+                ready, held = ready + add, held + rows
+            counted = len(self._waiting)
+            if ready >= self.max_round_tokens or held >= ROUND_ROWS:
+                break
             self._pull(0)
             waited = time.perf_counter() - start
             limit = max(self.window, self.gather if self._planning > 0 else 0.0)
@@ -322,12 +364,15 @@ class Batcher:
         self._waiting = [it for it in self._waiting if not it.future.cancelled()]
         rate = self._computed / self._busy if self._busy > 0 else 0.0
         self._waiting.sort(key=(lambda it: it.t_in + it.cost / rate) if rate > 0 else (lambda it: it.t_in))
-        n = tokens = cost = 0
+        n = tokens = held = cost = 0
+        seen = set()
         for it in self._waiting:
-            if n and (tokens + it.plan.tokens > self.max_round_tokens or it.cost > 2 * cost):
+            add, rows = self._takes(it, seen)
+            if n and (tokens + add > self.max_round_tokens or held + rows > ROUND_ROWS or it.cost > 2 * cost):
                 break
             n += 1
-            tokens += it.plan.tokens
+            tokens += add
+            held += rows
             cost += it.cost
         items, self._waiting = self._waiting[:n], self._waiting[n:]
         return items
@@ -350,17 +395,37 @@ class Batcher:
                     inflight = None
                 continue
             t0 = time.perf_counter()
-            try:
-                launched = self.engine.forward_launch([it.plan for it in items], mode="batch")
-            except Exception as exc:  # one bad round must not take the server down
-                log.exception("round of %d requests failed", len(items))
-                for it in items:
-                    it.future.set_exception(exc)
-                launched = None
+            launched, failed = self._launch(items)
             # the next round is on the GPU behind this one: now wait for the previous round's outputs
             if inflight is not None:
                 self._deliver(*inflight)
-            inflight = (items, launched, t0) if launched is not None else None
+            inflight = (items, launched, t0) if failed is None else None
+            if failed is not None:
+                self._apart(items, [failed] * len(items))
+
+    def _launch(self, items):
+        """(the round of `items`, launched, None), or (None, why it failed): one bad round must not take the server down.
+        The error comes without its frames, which hold on to the memory the round had."""
+        try:
+            return self.engine.forward_launch([it.plan for it in items], mode="batch"), None
+        except Exception as exc:
+            log.exception("round of %d requests failed", len(items))
+            return None, exc.with_traceback(None)
+
+    def _apart(self, items, outs) -> None:
+        """The requests of a round that got an error (`outs`: what each got), each in a round of its own, so one that
+        cannot run (a picture the card has no memory for) fails alone. A live stream's part gets the error: its stream
+        refused it, or it may have run already."""
+        for it, why in zip(items, outs):
+            if not isinstance(why, Exception):
+                continue
+            t0 = time.perf_counter()
+            if len(items) > 1 and getattr(it.plan, "stream", None) is None:
+                launched, why = self._launch([it])
+            if why is None:
+                self._deliver([it], launched, t0)
+            else:
+                _fail(it.future, why)
 
     def _deliver(self, items, launched, t0):
         try:
@@ -368,157 +433,24 @@ class Batcher:
         except Exception as exc:
             log.exception("round of %d requests failed", len(items))
             for it in items:
-                it.future.set_exception(exc)
+                _fail(it.future, exc)
             return
         now = time.perf_counter()
         dt = now - t0
+        ran = [it for it, out in zip(items, outs) if not isinstance(out, Exception)]
         if self.ordered:   # GPU time of this round: from its launch or the previous round's end, whichever is later
             self._busy += now - max(t0, self._last)
-            self._computed += sum(it.cost for it in items)
+            self._computed += sum(it.cost for it in ran)
             self._last = now
         self.rounds += 1
-        self.requests += len(items)
-        self.queue_s += sum(t0 - it.t_in for it in items)
+        self.requests += len(ran)
+        self.queue_s += sum(t0 - it.t_in for it in ran)
         self.forward_s += dt
         self.max_round = max(self.max_round, len(items))
         for it, out, path in zip(items, outs, paths):
-            if isinstance(out, Exception):   # a live stream's part it refused (Engine.forward_launch)
-                it.future.set_exception(out)
-                continue
-            it.future.set_result((out, {"path": path, "round": len(items), "queue_s": t0 - it.t_in,
-                                        "forward_s": dt}))
-
-
-class RadixBatcher(Batcher):
-    """Tree-aware Batcher subclass used only when --prefix-tree is enabled.
-
-    Precomputes 128-bit prefix block hashes and contiguous int32 token arrays on CPU planner threads (both `plan()`
-    and `follow_up()`) so the GPU thread performs ~6 us verified Patricia lookups. Uses incremental O(N * blocks)
-    deduplicated packed-token tracking (`PackedTokenTracker`) to pack shared-rubric bursts into one round when the
-    engine runs tree-deduplicated rounds (or falls back cleanly to raw-token capping otherwise).
-    """
-
-    @staticmethod
-    def _attach_radix_meta(plan):
-
-        prefix = getattr(plan, "prefix", None)
-        if prefix:
-            arr = np.asarray(prefix, dtype=np.int32)
-            media_keys = getattr(plan, "media_keys", None)
-            plan._radix_tokens = arr
-            plan._radix_hashes = precompute_prefix_hashes(arr, media_keys=media_keys)
-        return plan
-
-    def plan(self, request, **options) -> cf.Future:
-        self._planned(1)
-        fut = self._planners.submit(lambda: self._attach_radix_meta(self._format().plan(request, **options)))
-        fut.add_done_callback(lambda f: (f.cancelled() or f.exception() is not None) and self._planned(-1))
-        return fut
-
-    def follow_up(self, request, plan, branches, **options) -> cf.Future:
-        def run():
-            nxt = self._format().follow_up(request, plan, branches, **options)
-            if nxt is not None:
-                self._attach_radix_meta(nxt)
-                self._planned(1)
-            return nxt
-
-        return self._planners.submit(run)
-
-    def _capture_more(self, graphs) -> None:
-        """The prefix-tree graphs up to a round's size: the engine captures them up to its capture limit, and a round
-        that shares a trunk can reach `max_round_tokens` (as the flat graphs above), so the first burst that needs a
-        larger one does not wait for its capture."""
-        if self.ordered and graphs is not None and hasattr(graphs, "capture_tree") and self._can_dedup_round():
-            graphs.capture_tree(max_tokens=self.max_round_tokens)
-
-    def _can_dedup_round(self) -> bool:
-        eng = getattr(self, "engine", None)
-        if eng is None:
-            return True
-        if not getattr(eng, "experimental_prefix_tree", False):
-            return False
-        # Pack by deduplicated tree tokens only when the engine actually executes single-pass forward_tree!
-        if hasattr(eng, "_supports_tree_forward"):
-            return bool(eng._supports_tree_forward)
-        return hasattr(getattr(eng, "backbone", None), "forward_tree")
-
-    def _cached_start(self, item: _Item) -> int:
-        raw = getattr(item.plan, "tokens", 0)
-        return max(0, raw - item.cost)
-
-    def _adds(self, tracker, item: _Item, dedup: bool, keep: bool = True) -> int:
-        """Tokens `item` adds to a round: all of them, as Batcher counts them, less what an earlier request of the
-        round already computes beyond the cache (the tree runs that once). A round that shares nothing beyond the
-        cache runs the session paths, so it is cut where Batcher cuts it and the next round's setup overlaps this
-        one's GPU work; `keep` records the item in `tracker`."""
-        if not dedup:
-            return item.plan.tokens
-        st = self._cached_start(item)
-        add = tracker.added_tokens(item.plan, cached_start=st)
-        if keep:
-            tracker.add(item.plan, cached_start=st)
-        return st + add
-
-    def _take_ordered(self, wait: bool) -> list[_Item]:
-        if not self._waiting:
-            self._pull(None if wait else 0)
-        dedup = self._can_dedup_round()
-
-        def waiting_tokens() -> int:
-            tr = PackedTokenTracker()
-            return sum(self._adds(tr, it, dedup) for it in self._waiting)
-
-        start = time.perf_counter()
-        while waiting_tokens() < self.max_round_tokens:
-            self._pull(0)
-            waited = time.perf_counter() - start
-            limit = max(self.window, self.gather if self._planning > 0 else 0.0)
-            if waited >= limit:
-                break
-            self._pull(min(limit - waited, 0.0005))
-        self._waiting = [it for it in self._waiting if not it.future.cancelled()]
-        rate = self._computed / self._busy if self._busy > 0 else 0.0
-        self._waiting.sort(key=(lambda it: it.t_in + it.cost / rate) if rate > 0 else (lambda it: it.t_in))
-
-        tracker = PackedTokenTracker()
-        n = tokens = cost = 0
-        for it in self._waiting:
-            add = self._adds(tracker, it, dedup, keep=False)
-            if n and (tokens + add > self.max_round_tokens or it.cost > 2 * max(1, cost)):
-                break
-            self._adds(tracker, it, dedup)
-            n += 1
-            tokens += add
-            cost += it.cost
-        if dedup and n > 1:
-            n = self._fit(n)
-        items, self._waiting = self._waiting[:n], self._waiting[n:]
-        return items
-
-    def _fit(self, n: int) -> int:
-        """The most of the first `n` waiting requests whose tree the engine runs within `max_round_tokens`: the
-        tracker counts every shared block once, the engine's plan shares two levels of starts (a start shared at a
-        third level runs once per request), so the round is cut where the engine's own plan fits (a round that fits
-        whatever the tree shares builds none)."""
-        size = getattr(getattr(self, "engine", None), "tree_tokens", None)
-        if size is None:
-            return n
-
-        def fits(k: int) -> bool:
-            head = self._waiting[:k]
-            try:
-                return size([it.plan for it in head], [self._cached_start(it) for it in head],
-                            cap=self.max_round_tokens) <= self.max_round_tokens
-            except ValueError:   # a plan the planner refuses: the engine runs it another way, the tracker's cut holds
-                return True
-
-        if fits(n):
-            return n
-        lo, hi = 1, n   # one request runs alone whatever its size
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            lo, hi = (mid, hi) if fits(mid) else (lo, mid)
-        return lo
+            if not isinstance(out, Exception):   # those with an error once the others have their answers
+                it.future.set_result((out, {"path": path, "round": len(items), "queue_s": t0 - it.t_in,
+                                            "forward_s": dt}))
+        self._apart(items, outs)
 
 # SPDX-License-Identifier: Apache-2.0

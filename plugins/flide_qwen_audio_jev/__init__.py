@@ -38,7 +38,7 @@ from safetensors import safe_open
 from torch.nn import functional as F
 
 from flide.formats import register
-from flide.formats.answers import make_choice, make_noul, make_score
+from flide.formats.answers import make_choice, make_noul, make_score, softmax
 from flide.formats.base import Format, Plan, Read, Stream, media_bytes
 from flide.formats.schema import SystemOneRequest, SystemOneResponse, Usage
 
@@ -63,13 +63,6 @@ log = logging.getLogger(__name__)
 
 def _sigmoid(x: float) -> float:
     return 1 / (1 + math.exp(-x)) if x >= 0 else math.exp(x) / (1 + math.exp(x))
-
-
-def _softmax(logits: list[float]) -> list[float]:
-    m = max(logits)
-    w = [math.exp(x - m) for x in logits]
-    s = sum(w)
-    return [x / s for x in w]
 
 
 class _Heads:
@@ -219,7 +212,7 @@ class QwenAudioJev(Format):
     def _stream_plan(self, request, pad: bool) -> Plan:
         """One clip and one question read every 160 ms, or a live stream's next part (the module's docstring)."""
         key = getattr(request, "stream_id", None)
-        if key is not None and (not isinstance(key, str) or not key or len(key) > 256):
+        if key is not None and not 1 <= len(key) <= 256:
             raise ValueError("stream_id: a name of 1 to 256 characters")
         if self.stream_marker is None:
             raise ValueError("streaming: the release streams with Qwen-Audio-3.1-Jev-Tiny trained with "
@@ -260,7 +253,7 @@ class QwenAudioJev(Format):
         """One reading's answer, and the expected value on the question's `score_values` (else None)."""
         if kind == "noul":
             return make_noul(_sigmoid(logits[CHOICE])), None
-        probs = _softmax(logits[:len(crit)] if kind == "choice" else logits[CHOICE + NOUL:CHOICE + NOUL + len(crit)])
+        probs = softmax(logits[:len(crit)] if kind == "choice" else logits[CHOICE + NOUL:CHOICE + NOUL + len(crit)])
         if kind == "choice":
             return make_choice(list(crit), probs), None
         mapped = None if values is None else float(sum(v * p for v, p in zip(values, probs)))

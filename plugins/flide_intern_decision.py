@@ -19,11 +19,12 @@ from typing import Any
 
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, set_fields, softmax
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import TokenRows
+from flide.formats.pictures import family_processor
 
 DECISION = "<decision>"
 SYMBOLS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -39,19 +40,12 @@ MAX_IMAGES = 8
 READ_HEAD = "symbols"
 
 
-def _given(model) -> dict:
-    """The fields a request set on a pydantic object, as the request wrote them."""
-    if model is None:
-        return {}
-    return {k: getattr(model, k) for k in model.model_fields_set} | dict(model.model_extra or {})
-
-
 def _options(q) -> list[tuple[str, str]]:
     if q.type == "choice":
         return [(str(k), str(v)) for k, v in q.criteria.items()]
     if q.type == "score":
         return [(str(i), str(v)) for i, v in enumerate(q.criteria)]
-    given = _given(q.criteria)
+    given = set_fields(q.criteria)
     yes = next((str(given[k]) for k in given if str(k).lower() in {"yes", "true", "1"}), YES)
     no = next((str(given[k]) for k in given if str(k).lower() in {"no", "false", "0"}), NO)
     return [("no", no), ("yes", yes)]
@@ -85,20 +79,7 @@ class InternDecision(Format):
             raise ValueError(f"{self.model_dir}: no DEFAULT_TEMPERATURE in inference.py; pass the temperature")
         return float(m.group(1))
 
-    @property
-    def processor(self):
-        """The checkpoint's processor with this family's tokenizer, as the release builds it (images only)."""
-        p = getattr(self, "_processor", None)
-        if p is None:
-            try:
-                p = transformers.AutoProcessor.from_pretrained(self.model_dir, local_files_only=True)
-            except ImportError as e:
-                if "orchvision" not in str(e):
-                    raise
-                raise ImportError("images need torchvision: pip install torchvision") from e
-            p.tokenizer = self.tokenizer
-            self._processor = p
-        return p
+    processor = family_processor   # as the release builds it
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -136,6 +117,8 @@ class InternDecision(Format):
         user = ASK + state + "\n## Decision schema\n" + "\n".join(lines)
         if DECISION in user:
             raise ValueError("the reserved decision marker appears in the request")
+        if refs and any(t in user for t in (self.processor.image_token, self.processor.video_token)):
+            raise ValueError("the state or a question spells an image or video placeholder token")
         skeleton = json.dumps(dict.fromkeys([n for n, _, _ in fields], DECISION), ensure_ascii=False, indent=4)
         content = [{"type": "image"}] * len(refs) + [{"type": "text", "text": user}] if refs else user
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content},
@@ -167,11 +150,7 @@ class InternDecision(Format):
         rows = [out[0][0] for out in outputs]
         answers = {}
         for (name, kind, options), logits in zip(plan.data, rows):
-            z = [x / self.temperature for x in logits[: len(options)]]
-            m = max(z)
-            w = [math.exp(x - m) for x in z]
-            s = sum(w)
-            probs = [x / s for x in w]
+            probs = softmax([x / self.temperature for x in logits[: len(options)]])
             if kind == "noul":
                 answers[name] = make_noul(probs[1])
             elif kind == "choice":
