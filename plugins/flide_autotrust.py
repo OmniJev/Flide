@@ -20,27 +20,23 @@ values with their LoRA, so those copies are left out (each checked equal to its 
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import math
-import os
 import random
-import re
 import string
 import zlib
 from pathlib import Path
 from typing import Any
 
-import torch
 import transformers
-from safetensors import safe_open
 
 from flide import lora
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import ChoiceQuestion, NoulQuestion, ScoreQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, softmax
 from flide.formats.base import Format, Plan, Read
+from flide.formats.checkpoint import value_copies, without_copies
 from flide.formats.next_token import NextToken, TokenRows
 from flide.formats.tokens import Pieces
 
@@ -64,13 +60,6 @@ def _plain(entry: Any) -> str:
     if entry is None:
         return ""
     return entry if isinstance(entry, str) else json.dumps(entry, ensure_ascii=False)
-
-
-def _softmax(z: list[float]) -> list[float]:
-    m = max(z)
-    e = [math.exp(x - m) for x in z]
-    s = sum(e)
-    return [x / s for x in e]
 
 
 def _groups(n: int, k: int = GROUP) -> list[list[int]]:
@@ -108,59 +97,7 @@ class AutoTrust(Format):
             return model_dir
         if not (peft / lora.WEIGHTS).is_file():
             raise FileNotFoundError(f"{peft}: {lora.CONFIG} without {lora.WEIGHTS}")
-        key = hashlib.sha256(f"{src}\n{ADAPTER}\nk_eq_v".encode()).hexdigest()[:16]
-        out = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / lora.SUB / \
-            lora._hub_name(src) / key
-        if (out / ".done").is_file():
-            return str(out)
-        out.mkdir(parents=True, exist_ok=True)
-        for f in src.iterdir():
-            if f.name == lora.SUB or f.name.startswith("."):
-                continue
-            link = out / f.name
-            if link.is_symlink() or link.exists():
-                link.unlink()
-            link.symlink_to(f)
-        (out / lora.SUB).mkdir(exist_ok=True)
-        copies = cls._value_copies(src, peft)
-        for name in (lora.CONFIG, lora.WEIGHTS):
-            link = out / lora.SUB / name
-            if link.is_symlink() or link.exists():
-                link.unlink()
-            if name == lora.WEIGHTS and copies:
-                from safetensors.torch import save_file
-
-                with safe_open(str(peft / name), framework="pt") as h:
-                    save_file({k: h.get_tensor(k) for k in h.keys() if k not in copies}, str(link), metadata=h.metadata())
-                log.info("%s: %d v_proj LoRA tensors of key-as-value layers left out (copies of k_proj's)", src.name,
-                         len(copies))
-            else:
-                link.symlink_to(peft / name)
-        (out / ".done").write_text(f"{src}\n")
-        return str(out)
-
-    @staticmethod
-    def _value_copies(src: Path, peft: Path) -> set[str]:
-        """adapter_vllm/'s v_proj LoRA tensors on the layers that read their keys as values (Gemma 4's
-        attention_k_eq_v, its full-attention layers), each equal to its layer's k_proj LoRA, or a ValueError."""
-        cfg = json.loads((src / "config.json").read_text())
-        text = cfg.get("text_config") or cfg
-        if not text.get("attention_k_eq_v"):
-            return set()
-
-        full = {i for i, t in enumerate(text.get("layer_types") or []) if t == "full_attention"}
-        copies = set()
-        with safe_open(str(peft / lora.WEIGHTS), framework="pt") as h:
-            keys = set(h.keys())
-            for k in sorted(keys):
-                m = re.search(r"\.layers\.(\d+)\.self_attn\.v_proj\.lora_[AB]\.weight$", k)
-                if m and int(m[1]) in full:
-                    kk = k.replace(".v_proj.", ".k_proj.")
-                    if kk not in keys or not torch.equal(h.get_tensor(k), h.get_tensor(kk)):
-                        raise ValueError(f"{peft}: {k} is not its layer's k_proj LoRA, and that layer reads its keys as "
-                                         "values")
-                    copies.add(k)
-        return copies
+        return without_copies(src, peft, value_copies(src, peft))
 
     def __init__(self, model_dir: str, tokenizer=None, strategy: str | None = None, calibration: str | None = None,
                  max_branch_tokens: int | None = None, max_request_tokens: int | None = None):
@@ -345,7 +282,7 @@ class AutoTrust(Format):
         T = self.temps[data["kind"]]
         for (qid, step, sub), (ids, bias), out in zip(data["passes"], data["reads"], outputs):
             row = out[0][0]
-            p = _softmax([(row[self.row[t]] + b) / T for t, b in zip(ids, bias)])
+            p = softmax([(row[self.row[t]] + b) / T for t, b in zip(ids, bias)])
             if step in ("one", "final"):
                 if step == "final":
                     p = self._final(d["acc"][qid], sub, p, len(d["qs"][qid]["options"]))

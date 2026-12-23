@@ -15,10 +15,8 @@ checkpoint's max_input_tokens) refuses the request here. A noul whose criteria w
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +25,11 @@ import transformers
 from safetensors.torch import load_file
 
 from flide import settings
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import Format, Plan, Read
+from flide.formats.next_token import readout
 from flide.formats.tokens import Pieces
 
 FORMAT = "vllm-sr-decision"
@@ -90,12 +89,7 @@ class Part:
 
     def __call__(self, hidden):
         x = torch.nn.functional.layer_norm(hidden.float(), hidden.shape[-1:], *self.norm, eps=1e-5)
-        if settings.batch_invariant:
-            from flide.kernels.invariant import mm
-
-            a, b = (mm(x, w) for w in self.weight)
-        else:
-            a, b = (x @ w.T for w in self.weight)
+        a, b = (readout(x, w) for w in self.weight)
         return torch.cat([a, b if self.bias is None else b + self.bias], dim=-1)
 
 
@@ -137,7 +131,7 @@ class Decision2(Format):
                 raise ValueError(f"{model_dir}: {BIAS} was fitted for another checkpoint")
         self.tokenizer = tokenizer or transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self._pieces = Pieces(self.tokenizer)
-        self._scalar = None
+        self._scalar = load_file(str(d / HEAD))["scalar.weight"].float().reshape(-1)   # read on the host (`logits`)
 
     @classmethod
     def detect(cls, model_dir: str, config: Any, decision_config: dict | None) -> bool:
@@ -151,24 +145,12 @@ class Decision2(Format):
         src = Path(model_dir).resolve()
         if not (src / BACKBONE).is_dir():
             return model_dir
-        key = hashlib.sha256(f"{src}\ndecision2".encode()).hexdigest()[:16]
-        out = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / "decision2" / key
-        if (out / ".done").is_file():
-            return str(out)
-        out.mkdir(parents=True, exist_ok=True)
-        links = {f.name: f for f in (src / BACKBONE).iterdir() if not f.name.startswith(".")}
-        links.update({n: src / n for n in FILES if (src / n).is_file()})
-        for name, target in links.items():
-            link = out / name
-            if link.is_symlink() or link.exists():
-                link.unlink()
-            link.symlink_to(target.resolve())
-        (out / ".done").write_text(f"{src}\n")
-        return str(out)
+        files = {f.name: f.resolve() for f in (src / BACKBONE).iterdir() if not f.name.startswith(".")}
+        files.update({n: (src / n).resolve() for n in FILES if (src / n).is_file()})
+        return str(settings.linked("decision2", files=files))
 
     def load_heads(self, backbone) -> dict[str, Any]:
         t = load_file(str(Path(self.model_dir) / HEAD))
-        self._scalar = t["scalar.weight"].float().reshape(-1)
         return {READ: Both(Part(t, "candidate", "key", backbone.device), Part(t, "query", "query", backbone.device))}
 
     def _encode(self, texts: list[str]) -> list[list[int]]:
@@ -237,10 +219,7 @@ class Decision2(Format):
     def finish(self, request: SystemOneRequest, plan: Plan, outputs, **_):
         answers = {}
         for (name, kind, keys), branch in zip(plan.data, outputs):
-            z = self.logits(branch[0], kind)
-            top = max(z)
-            w = [math.exp(x - top) for x in z]
-            probs = [x / sum(w) for x in w]
+            probs = softmax(self.logits(branch[0], kind))
             q = request.questions[name]
             if kind == "noul":
                 answers[name] = make_noul(probs[keys.index("true")])

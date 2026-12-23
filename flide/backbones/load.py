@@ -37,23 +37,9 @@ from safetensors import safe_open
 from transformers.initialization import no_init_weights
 
 from .. import lora
+from ..formats.checkpoint import checkpoint_files
 
 log = logging.getLogger("flide.load")
-
-
-def checkpoint_files(model_dir: str) -> list[Path]:
-    d = Path(model_dir)
-    index = d / "model.safetensors.index.json"
-    if index.is_file():
-        files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
-        return [d / f for f in files]
-    single = d / "model.safetensors"
-    if single.is_file():
-        return [single]
-    found = sorted(d.glob("*.safetensors"))
-    if not found:
-        raise FileNotFoundError(f"no safetensors weights in {model_dir}")
-    return found
 
 
 def tensor_files(model_dir: str) -> dict[str, Path]:

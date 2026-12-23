@@ -6,36 +6,50 @@ whatever else shares its round, so a request gets the same bits at any load (`En
 
 `max_media_bytes`: the largest image or video a request may carry, once decoded (`--max-media-mb`, 64 by default); read
 from FLIDE_MAX_MEDIA_MB, so the planning processes of `serve --frontends` hold the same."""
+import hashlib
 import os
+import shutil
+import uuid
+from pathlib import Path
 
 batch_invariant = False
-experimental_prefix_tree = False
-session_mark_dtype = "fp32"
 max_media_bytes = int(float(os.environ.get("FLIDE_MAX_MEDIA_MB", "64")) * 2 ** 20)
 
-VALID_MARK_DTYPES = ("fp32", "bf16")
+
+def cache_home() -> Path:
+    """Where this package keeps files between runs: FLIDE_CACHE, by default ~/.cache/flide."""
+    return Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide"))
 
 
-def validate_prefix_tree_options(
-    experimental: bool,
-    mark_dtype: str,
-    invariant: bool,
-) -> str:
-    """Validate --prefix-tree and --session-mark-dtype against --batch-invariant.
-
-    Bit-exact fp32 checkpoints are the default; bf16 halves GDN mark HBM at the cost of small rounding
-    drift and is therefore refused when --batch-invariant is enabled or when --prefix-tree is off.
-    """
-    if mark_dtype not in VALID_MARK_DTYPES:
-        raise ValueError(f"--session-mark-dtype must be one of {VALID_MARK_DTYPES}, got {mark_dtype!r}")
-    if mark_dtype == "bf16" and not experimental:
-        raise ValueError("--session-mark-dtype bf16 requires --prefix-tree")
-    if invariant and mark_dtype == "bf16":
-        raise ValueError(
-            "--session-mark-dtype bf16 cannot be combined with --batch-invariant: bf16 state compression "
-            "changes rounding bits relative to an isolated full prefill. Use --session-mark-dtype fp32 or "
-            "drop --batch-invariant."
-        )
-    return mark_dtype
+def linked(*parts: str, files: dict, also=None) -> Path:
+    """A folder under `cache_home()` / `parts`, named by `files` and made once: links named as its keys to the paths it
+    gives, small files with the texts it gives, and beside them what `also(folder)` writes, which follows from `files`.
+    With other files, as once a broken download is whole, it is another folder. Whoever does not find it builds one under
+    a name of its own, the folder `also` gets, and renames it into place, so nobody ever sees it half made; of several
+    built at once, all return the first."""
+    said = "\n".join(f"{name}\n{held}" for name, held in sorted(files.items()))
+    out = cache_home().joinpath(*parts, hashlib.sha256(said.encode()).hexdigest()[:16])
+    if out.is_dir():
+        return out
+    new = out.with_name(f"{out.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        new.mkdir(parents=True)
+        for name, held in files.items():
+            f = new / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(held, Path):
+                f.symlink_to(held)
+            else:
+                f.write_text(held)
+        if also is not None:
+            also(new)
+        try:
+            new.rename(out)
+        except OSError:
+            if not out.is_dir():   # else another process was first
+                raise
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+    return out
 
 # SPDX-License-Identifier: Apache-2.0

@@ -29,26 +29,22 @@ answers, expected or labels, or ask for thinking, are refused.
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import logging
 import math
-import os
-import re
 import string
 from pathlib import Path
 from typing import Any
 
-import torch
 import transformers
-from safetensors import safe_open
 
 from flide import lora
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, softmax
 from flide.formats.base import Format, Plan, Read
+from flide.formats.checkpoint import value_copies, without_copies
 from flide.formats.next_token import TokenRows
+from flide.formats.tokens import common_start
 
 REPOS = ("1000luca/FlexDM-LoRA-v2.1",)
 LETTERS = "ABCDEFGHIJ"
@@ -64,7 +60,6 @@ READER = "flexdm"
 INFERENCE = "decision-inference.json"   # Piccolo's contract: flex_twice, the whole prompt read both ways
 SUPERVISION = ("gold", "answers", "expected", "labels")
 READ = Read("labels")
-log = logging.getLogger(__name__)
 
 
 def _txt(v: Any) -> str:
@@ -179,23 +174,6 @@ def _flag(v: Any) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
 
 
-def _softmax(x: list[float]) -> list[float]:
-    m = max(x)
-    w = [math.exp(v - m) for v in x]
-    s = sum(w)
-    return [v / s for v in w]
-
-
-def _common(seqs: list[list[int]]) -> int:
-    """Tokens every sequence starts with, leaving at least one token in each."""
-    m = min(len(s) for s in seqs) - 1
-    for i in range(m):
-        t = seqs[0][i]
-        if any(s[i] != t for s in seqs):
-            return i
-    return max(m, 0)
-
-
 @register("flexdm")
 class FlexDM(Format):
     backbones = ("gemma4", "gemma4_text", "qwen3_5", "qwen3_5_text")   # gemma4_text: Cerno 31B v1, its text decoder
@@ -268,61 +246,8 @@ class FlexDM(Format):
         FLIDE_CACHE; a directory without them runs as it is."""
         src = Path(model_dir).resolve()
         peft = src / lora.SUB
-        copies = cls._value_copies(src, peft) if (peft / lora.WEIGHTS).is_file() else set()
-        if not copies:
-            return model_dir
-        key = hashlib.sha256(f"{src}\nk_eq_v".encode()).hexdigest()[:16]
-        out = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / lora.SUB / \
-            lora._hub_name(src) / key
-        if (out / ".done").is_file():
-            return str(out)
-        out.mkdir(parents=True, exist_ok=True)
-        for f in src.iterdir():
-            if f.name == lora.SUB or f.name.startswith("."):
-                continue
-            link = out / f.name
-            if link.is_symlink() or link.exists():
-                link.unlink()
-            link.symlink_to(f.resolve())
-        (out / lora.SUB).mkdir(exist_ok=True)
-        for name in (lora.CONFIG, lora.WEIGHTS):
-            link = out / lora.SUB / name
-            if link.is_symlink() or link.exists():
-                link.unlink()
-            if name == lora.WEIGHTS:
-                from safetensors.torch import save_file
-
-                with safe_open(str(peft / name), framework="pt") as h:
-                    save_file({k: h.get_tensor(k) for k in h.keys() if k not in copies}, str(link), metadata=h.metadata())
-                log.info("%s: %d v_proj LoRA tensors of key-as-value layers left out (copies of k_proj's)", src.name,
-                         len(copies))
-            else:
-                link.symlink_to((peft / name).resolve())
-        (out / ".done").write_text(f"{src}\n")
-        return str(out)
-
-    @staticmethod
-    def _value_copies(src: Path, peft: Path) -> set[str]:
-        """The adapter's v_proj LoRA tensors on the layers that read their keys as values (attention_k_eq_v, the
-        full-attention layers), each equal to its layer's k_proj LoRA, or a ValueError."""
-        cfg = json.loads((src / "config.json").read_text())
-        text = cfg.get("text_config") or cfg
-        if not text.get("attention_k_eq_v"):
-            return set()
-
-        full = {i for i, t in enumerate(text.get("layer_types") or []) if t == "full_attention"}
-        copies = set()
-        with safe_open(str(peft / lora.WEIGHTS), framework="pt") as h:
-            keys = set(h.keys())
-            for k in sorted(keys):
-                m = re.search(r"\.layers\.(\d+)\.self_attn\.v_proj\.lora_[AB]\.weight$", k)
-                if m and int(m[1]) in full:
-                    kk = k.replace(".v_proj.", ".k_proj.")
-                    if kk not in keys or not torch.equal(h.get_tensor(k), h.get_tensor(kk)):
-                        raise ValueError(f"{peft}: {k} is not its layer's k_proj LoRA, and that layer reads its keys as "
-                                         "values")
-                    copies.add(k)
-        return copies
+        copies = value_copies(src, peft) if (peft / lora.WEIGHTS).is_file() else set()
+        return without_copies(src, peft, copies) if copies else model_dir
 
     def _enc(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -391,7 +316,7 @@ class FlexDM(Format):
         return self._plan(ctx, first, data)
 
     def _plan(self, ctx: list[int], pieces: list[list[int]], data: dict) -> Plan:
-        m = _common(pieces)
+        m = common_start(pieces)
         return Plan(ctx + pieces[0][:m], [p[m:] for p in pieces], (READ,), {**data, "pieces": pieces})
 
     def _probs(self, logits, kind: str, reverse: bool = False) -> list[float]:
@@ -404,7 +329,7 @@ class FlexDM(Format):
         x = [float(s) / t for s in logits]
         if bias:
             x[0 if reverse else 1] += bias
-        return _softmax(x)
+        return softmax(x)
 
     def follow_up(self, request: SystemOneRequest, plan: Plan, outputs, **_) -> Plan | None:
         d = plan.data

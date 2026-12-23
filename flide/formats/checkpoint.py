@@ -1,19 +1,45 @@
-"""Where a checkpoint is and what its config says: shared by the engines of every device."""
+"""Where a checkpoint is, which files hold its weights and what its config says: shared by the engines of every device."""
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
+import logging
 import os
+import re
 from pathlib import Path
 
+import torch
 import transformers
+from safetensors import safe_open
+from safetensors.torch import save_file
 
-from .. import lora
+from .. import lora, settings
+
+log = logging.getLogger("flide.formats")
 
 
-def resolve_model(name: str) -> str:
-    """A local directory, or a Hub repository id downloaded (or found in the cache) as a snapshot, without the GGUF and
-    ONNX exports some repositories carry beside (or in place of) the safetensors, which flide never reads; a LoRA
-    adapter becomes the directory it runs from, its base checkpoint with the adapter (lora.view)."""
+def checkpoint_files(model_dir: str) -> list[Path]:
+    """The safetensors files of a checkpoint's weights: those its index names, else all there are, at least one."""
+    d = Path(model_dir)
+    index = d / "model.safetensors.index.json"
+    if index.is_file():
+        files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+        return [d / f for f in files]
+    single = d / "model.safetensors"
+    if single.is_file():
+        return [single]
+    found = sorted(d.glob("*.safetensors"))
+    if not found:
+        raise FileNotFoundError(f"no safetensors weights in {model_dir}")
+    return found
+
+
+def resolve_model(name: str, revision: str | None = None) -> str:
+    """A local directory, or a Hub repository id downloaded (or found in the cache) as a snapshot, of `revision` when a
+    family names one, without the GGUF and ONNX exports some repositories carry beside (or in place of) the safetensors,
+    which flide never reads; a LoRA adapter becomes the directory it runs from, its base checkpoint with the adapter
+    (lora.view)."""
     if Path(name).is_dir():
         d = name
     elif name.startswith(("/", ".", "~")):   # a path, never a Hub id; in a container only mounted folders are there
@@ -22,7 +48,20 @@ def resolve_model(name: str) -> str:
     else:
         from huggingface_hub import snapshot_download
 
-        d = snapshot_download(name, ignore_patterns=["*.gguf", "*.onnx", "*.onnx_data", "*.onnx.data"])
+        get = functools.partial(snapshot_download, name, revision=revision,
+                                ignore_patterns=["*.gguf", "*.onnx", "*.onnx_data", "*.onnx.data"])
+        try:
+            d = get()
+        except Exception:
+            # the files of a commit named outright are listed on the Hub first, even when the cache holds them all (a cache
+            # copied from another machine): without the Hub, what is there, unless a download broke off before its weights
+            d = None
+            if revision is not None:
+                with contextlib.suppress(Exception):
+                    held = get(local_files_only=True)
+                    d = held if all(f.is_file() for f in checkpoint_files(held)) else None
+            if d is None:
+                raise
     return lora.view(d, resolve_model) if lora.is_adapter(d) else d
 
 
@@ -67,5 +106,45 @@ def load_tokenizer(model_dir: str):
         if own_code:
             return transformers.AutoTokenizer.from_pretrained(str(compat), local_files_only=True)
     return transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+
+
+def value_copies(src: Path, peft: Path) -> set[str]:
+    """The adapter's v_proj LoRA tensors on the layers that read their keys as values (attention_k_eq_v, the
+    full-attention layers), each equal to its layer's k_proj LoRA, or a ValueError."""
+    cfg = json.loads((src / "config.json").read_text())
+    text = cfg.get("text_config") or cfg
+    if not text.get("attention_k_eq_v"):
+        return set()
+
+    full = {i for i, t in enumerate(text.get("layer_types") or []) if t == "full_attention"}
+    copies = set()
+    with safe_open(str(peft / lora.WEIGHTS), framework="pt") as h:
+        keys = set(h.keys())
+        for k in sorted(keys):
+            m = re.search(r"\.layers\.(\d+)\.self_attn\.v_proj\.lora_[AB]\.weight$", k)
+            if m and int(m[1]) in full:
+                kk = k.replace(".v_proj.", ".k_proj.")
+                if kk not in keys or not torch.equal(h.get_tensor(k), h.get_tensor(kk)):
+                    raise ValueError(f"{peft}: {k} is not its layer's k_proj LoRA, and that layer reads its keys as "
+                                     "values")
+                copies.add(k)
+    return copies
+
+
+def without_copies(src: Path, peft: Path, copies: set[str]) -> str:
+    """The folder `src` with `peft` as its LoRA adapter (lora/), less the tensors `copies` (value_copies), linked once. The
+    links go by `src`, whose path tells the commit in the Hub's cache: the weights written here are that one's."""
+    weights = f"{lora.SUB}/{lora.WEIGHTS}"
+    files = {f.name: f for f in src.iterdir() if f.name != lora.SUB and not f.name.startswith(".")}
+    files.update({f"{lora.SUB}/{n}": peft / n for n in (lora.CONFIG, lora.WEIGHTS)})
+
+    def rest(folder: Path) -> None:
+        with safe_open(str(peft / lora.WEIGHTS), framework="pt") as h:
+            save_file({k: h.get_tensor(k) for k in h.keys() if k not in copies}, str(folder / weights), metadata=h.metadata())
+        log.info("%s: %d v_proj LoRA tensors of key-as-value layers left out (copies of k_proj's)", src.name, len(copies))
+
+    if copies:
+        del files[weights]
+    return str(settings.linked(lora.SUB, lora._hub_name(src), files=files, also=rest if copies else None))
 
 # SPDX-License-Identifier: Apache-2.0

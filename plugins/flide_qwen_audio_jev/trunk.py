@@ -5,16 +5,12 @@ directory linked once under FLIDE_CACHE whose config.json is the checkpoint's te
 config.json names a model type transformers has no class for."""
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import shutil
-import threading
-import uuid
 from pathlib import Path
 
 import torch
 
+from flide import settings
 from flide.backbones.qwen35 import Qwen35
 
 from .encoder import Audio
@@ -23,43 +19,13 @@ MODEL_TYPE = "qwen_audio_jev"
 
 
 def text_view(model_dir: str, raw: dict) -> str:
-    """A directory with the decoder's config.json and the checkpoint's weight files linked, made once per checkpoint
-    path and text_config. It is built under a name of this process's own and renamed into place, so processes that
-    start together (flide run --gpus N) never write into one directory."""
+    """A directory with the decoder's config.json and the checkpoint's weight files linked, made once."""
     src = Path(model_dir).resolve()
     arch = "Qwen3_5TextModel" if raw.get("variant") == "tiny" else "Qwen3_5MoeTextModel"
     cfg = dict(raw["text_config"], architectures=[arch])
-    text = json.dumps(cfg, indent=2)
-    key = hashlib.sha256(f"{src}\n{text}".encode()).hexdigest()[:16]
-    out = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / MODEL_TYPE / key
-    if (out / ".done").is_file():
-        return str(out)
-    tmp = out.with_name(f"{key}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.mkdir(parents=True)
-    try:
-        for f in src.iterdir():
-            if f.name.endswith(".safetensors") or f.name == "model.safetensors.index.json":
-                (tmp / f.name).symlink_to(f.resolve())
-        (tmp / "config.json").write_text(text)
-        (tmp / ".done").write_text(f"{src}\n")
-        for _ in range(3):
-            try:
-                tmp.rename(out)   # atomic; fails when `out` exists, then only a finished view is used
-                return str(out)
-            except OSError:
-                if (out / ".done").is_file():
-                    return str(out)
-                # a view without .done: left by a process that stopped before the rename (views are renamed whole,
-                # so this is a directory from before), moved aside before it goes
-                stale = out.with_name(f"{key}.{uuid.uuid4().hex[:8]}.stale")
-                try:
-                    out.rename(stale)
-                except OSError:
-                    continue
-                shutil.rmtree(stale, ignore_errors=True)
-        raise OSError(f"cannot place the text view at {out}")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    files = {f.name: f.resolve() for f in src.iterdir()
+             if f.name.endswith(".safetensors") or f.name == "model.safetensors.index.json"}
+    return str(settings.linked(MODEL_TYPE, files={**files, "config.json": json.dumps(cfg, indent=2)}))
 
 
 class QwenAudioJevTrunk(Qwen35):
