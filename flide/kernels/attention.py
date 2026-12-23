@@ -423,11 +423,12 @@ _AMD_NO_RUNS = gpu.AMD and tuple(int(x) for x in triton.__version__.split(".")[:
 
 
 def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,
-              cfg: dict | None = None, out=None, qranges=None):
+              cfg: dict | None = None, out=None, qranges=None, q_scale=None):
     """q [Tq, H, D]; k*, v* [T*, Hkv, D] (last dim contiguous); *_meta = (job, branch, position[, block]) int32 [T*]
     (blocks on all three or none); ranges from `block_ranges` with cfg["BLOCK_M"] (one program per tile and head).
     `qranges`: the per-query ranges `ranges` came from with exact=True, int32 [4, Tq] (rows lo1, hi1, lo2, hi2, any
-    strides); they then mask the partly seen key blocks, and the key metadata is not read.
+    strides); they then mask the partly seen key blocks, and the key metadata is not read. `q_scale`: a factor per
+    query [Tq] in q's dtype on its query; the Hopper kernel takes it into its scores, the others get q times it.
     Returns [Tq, H, D] in q's dtype."""
     Tq, H, D = q.shape
     G = H // k2.shape[1]
@@ -436,6 +437,13 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
         out = torch.empty(Tq, H, D, device=q.device, dtype=q.dtype)
     if qranges is not None and tuple(qranges.shape) != (4, Tq):
         raise ValueError(f"qranges {tuple(qranges.shape)}, expected (4, {Tq})")
+    if cfg.get("SM90") and qranges is not None and not window and len(q_meta) == 3:   # exact ranges (attention_sm90)
+        from . import attention_sm90
+
+        if attention_sm90.usable(q, k1, v1, k2, v2):
+            return attention_sm90.attention(q, k1, v1, k2, v2, ranges, qranges, scale, cfg, out, q_scale)
+    if q_scale is not None:
+        q = q * q_scale[:, None, None]
     if cfg.get("GLUON") and qranges is not None and not window and len(q_meta) == 3:   # exact ranges (attention_gl)
         from . import attention_gl, attention_gl120
 
@@ -482,6 +490,15 @@ def config(device, dtype, head_dim: int) -> dict:
         if head_dim == 256 and torch.cuda.get_device_capability(device)[0] == 12:
             cfg["GL120"] = True
     return cfg
+
+
+def hopper_config(device, dtype, head_dim: int) -> dict | None:
+    """Tiles for the Hopper kernel (attention_sm90.py: TMA, wgmma, a loader warp and two consumer warpgroups) where it
+    runs (H100, H200; 16 bits; head dim 64 or 128), else None. A backbone opts in by taking these as its attn_cfg; the
+    calls that kernel does not take run the Triton kernel at the same tiles."""
+    if not gpu.sm90(device) or dtype not in (torch.bfloat16, torch.float16) or head_dim not in (64, 128):
+        return None
+    return {"BLOCK_M": 128, "BLOCK_N": 128, "num_warps": 8, "num_stages": 3, "SM90": True}
 
 
 def _gluon_ok(device, dtype, head_dim: int) -> bool:
