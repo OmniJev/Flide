@@ -74,16 +74,16 @@ from typing import Any
 import jinja2
 import jinja2.meta
 import jinja2.sandbox
-import transformers
 from PIL import Image
 from safetensors.torch import load_file
 
 from .checkpoint import load_tokenizer
-from .answers import make_choice, make_noul, make_score
+from .answers import logsumexp, make_choice, make_noul, make_score, set_fields, softmax
 from .schema import ChoiceQuestion, NoulQuestion, SystemOneRequest, SystemOneResponse, Usage
 from .registry import register
 from .base import Format, Plan, Read, media_bytes
 from .next_token import NextToken, TokenRows
+from .pictures import fit_pixels as _fit
 from .tokens import Pieces
 
 FORMAT_ID = "flide-template-v1"
@@ -110,34 +110,21 @@ def _temp(v: Any) -> float | tuple[float, float]:
     return (float(v["a"]), float(v.get("b", 0.0))) if isinstance(v, dict) else float(v)
 
 
-def _logsumexp(xs: list[float]) -> float:
-    top = max(xs)
-    return top + math.log(sum(math.exp(x - top) for x in xs))
+def outline(value: Any, indent: int = 0) -> str:
+    """A caller value as an indented list of its items and `key: value` lines, as several releases write states."""
+    pad = "  " * indent
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float, bool)):
+        return str(value)
+    if isinstance(value, list):
+        return "\n".join(f"{pad}- {outline(x, indent + 1).lstrip()}" for x in value)
+    return "\n".join(f"{pad}{k}:\n{outline(x, indent + 1)}" if isinstance(x, (dict, list))
+                     else f"{pad}{k}: {outline(x)}" for k, x in value.items())
 
 
 def _refuse(message: str):
     raise ValueError(message)
-
-
-def _fit(w: int, h: int, cap: int) -> tuple[int, int]:
-    """(w, h) scaled down to at most `cap` pixels, aspect kept: the sides floored, then the longer one shortened."""
-    s = (cap / (w * h)) ** 0.5
-    w2, h2 = max(1, int(w * s)), max(1, int(h * s))
-    while w2 * h2 > cap:
-        if w2 >= h2:
-            w2 -= 1
-        else:
-            h2 -= 1
-    return w2, h2
-
-
-def _given(model) -> dict:
-    """The fields a request set on a pydantic object, as the request wrote them."""
-    if model is None:
-        return {}
-    if isinstance(model, dict):
-        return model
-    return {k: getattr(model, k) for k in model.model_fields_set} | dict(model.model_extra or {})
 
 
 def _value(v: Any, model_dir: str) -> Any:
@@ -278,7 +265,7 @@ class Template(Format):
         ctx = {"state": request_state, "state_text": state_text, "questions": questions or [], "fork": fork,
                "question": {"key": qid, "type": kind, "instructions": q.instructions if q is not None else "s",
                             "given": sorted(q.model_fields_set) if q is not None else ["criteria", "instructions", "type"],
-                            "criteria": None if q is None else (_given(q.criteria) if kind == "noul" else q.criteria)},
+                            "criteria": None if q is None else (set_fields(q.criteria) if kind == "noul" else q.criteria)},
                "options": [{"label": lab, "key": k, "description": d, "index": i}
                            for i, (lab, k, d) in enumerate(zip(labels, keys, descs))]}
         if self.prompt is not None:
@@ -297,7 +284,7 @@ class Template(Format):
     def _open(self, ref: Any):
         """A request's image as NextToken opens it, first fitted within images "fit_pixels" when it is over."""
         im = NextToken._open(ref)
-        cap = self.images.get("fit_pixels")
+        cap = (self.images or {}).get("fit_pixels")
         if not cap or im.width * im.height <= cap:
             return im
         with Image.open(io.BytesIO(media_bytes(ref))) as src:
@@ -467,7 +454,7 @@ class Template(Format):
 
     def _question(self, q) -> tuple[str, list[str], list[Any]]:
         if isinstance(q, NoulQuestion):
-            given = _given(q.criteria)
+            given = set_fields(q.criteria)
             return "noul", list(self.noul), [given.get(k) if given.get(k) is not None else self.noul_text.get(k)
                                              for k in self.noul]
         if isinstance(q, ChoiceQuestion):
@@ -496,7 +483,7 @@ class Template(Format):
             questions.append((qid, q, kind, keys, descs, self._labels(kind, len(keys))))
         data = [(qid, kind, keys, [self.row_of[lab] for lab in labels]) for qid, _, kind, keys, _, labels in questions]
         everyone = [{"key": qid, "type": kind, "instructions": q.instructions, "given": sorted(q.model_fields_set),
-                     "criteria": _given(q.criteria) if kind == "noul" else q.criteria}
+                     "criteria": set_fields(q.criteria) if kind == "noul" else q.criteria}
                     for qid, q, kind, _, _, _ in questions]
         budget, floor, slack, tries = self.state_budget if self.state_text is not None else (0, 0, 0, 1)
         for _ in range(tries):
@@ -587,11 +574,8 @@ class Template(Format):
         for (qid, kind, keys, rows), out in zip(plan.data, outputs):
             t = self.temperature[kind]
             t = math.exp(t[0] + t[1] * math.log(len(rows))) if isinstance(t, tuple) else t
-            z = [(_logsumexp([out[0][0][i] for i in r]) if isinstance(r, list) else out[0][0][r]) / t for r in rows]
-            top = max(z)
-            w = [math.exp(x - top) for x in z]
-            s = sum(w)
-            probs = [x / s for x in w]
+            probs = softmax([(logsumexp([out[0][0][i] for i in r]) if isinstance(r, list) else out[0][0][r]) / t
+                             for r in rows])
             if kind == "noul":
                 answers[qid] = make_noul(probs[keys.index("true")])
             elif kind == "choice":

@@ -54,6 +54,11 @@ def test_fit_stays_within_the_cap_and_keeps_the_aspect():
         assert abs(w2 / h2 - w / h) / (w / h) < 0.05 or min(w2, h2) < 20
 
 
+def test_a_family_with_pictures_of_its_own_opens_them_as_they_are():
+    ref = _url(_image(640, 427), "JPEG", quality=90)   # no "images" in its configuration: GLiDE-27B
+    assert np.array_equal(Template._open(SimpleNamespace(images=None), ref), NextToken._open(ref))
+
+
 def test_images_over_the_cap_open_as_the_release_fits_them():
     fmt = SimpleNamespace(images={"min_pixels": 589824, "max_pixels": 1638400, "fit_pixels": 1638400})
     rgba = _image(1800, 1200, "RGBA", 1)

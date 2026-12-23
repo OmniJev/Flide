@@ -14,14 +14,13 @@ label rows through `HeadRows`), the way the release's own inference does.
 from __future__ import annotations
 
 import json
-import math
 import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
+from flide.api.answers import make_choice, make_noul, make_score, softmax
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
 from flide.formats.base import FINAL, Format, Plan, Read
@@ -209,6 +208,7 @@ class SearchJev(Format):
 
     name = "searchjev"
     backbones = ("qwen3_5", "qwen3_5_text")
+    inputs = frozenset()   # it reads text alone
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None, style: str = "auto",
                  language: str = "bilingual", max_length: int = 2048, **_):
@@ -377,11 +377,7 @@ class SearchJev(Format):
         for (name, kind, keys, options), branch in zip(plan.data, outputs):
             logits = branch[0][0]          # the branch's one read, its one row (the position before the label)
             t = self._temperature(kind)
-            z = [logits[i] / t for i in range(len(keys))]
-            top = max(z)
-            w = [math.exp(x - top) for x in z]
-            total = sum(w)
-            probs = [x / total for x in w]
+            probs = softmax([logits[i] / t for i in range(len(keys))])
             if kind == "noul":
                 answers[name] = make_noul(probs[0])
             elif kind == "choice":

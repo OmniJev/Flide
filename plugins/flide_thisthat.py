@@ -14,15 +14,14 @@ release; the temperature default is the one its inference code uses.
 from __future__ import annotations
 
 import json
-import math
 import string
 from typing import Any, Sequence
 
 import transformers
 
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, set_fields, softmax
 from flide.formats.base import Format, Plan, Read
 from flide.formats.next_token import TokenRows
 
@@ -108,14 +107,6 @@ def _legend(lines: Sequence[tuple[str, str | None]], heading: str) -> str:
     return heading + "\n" + "\n".join(f"- {lab}: {desc}" if desc else f"- {lab}" for lab, desc in lines)
 
 
-def _given(model) -> dict:
-    """The fields a request set on a pydantic object, as the request wrote them."""
-    if model is None:
-        return {}
-    return {k: getattr(model, k) for k in (getattr(model, "model_fields_set", None) or ())} | dict(
-        getattr(model, "model_extra", None) or {})
-
-
 def typed(name: str, q) -> tuple[str, list[str], list[str], str]:
     """(question text, labels, options, kind) for one request question, as thisthat/systemone_protocol.py reads it.
 
@@ -123,13 +114,13 @@ def typed(name: str, q) -> tuple[str, list[str], list[str], str]:
     no/yes -- and the criteria's descriptions go into the question text as a legend, which is the release's
     layout.
     """
-    given = _given(q)
+    given = set_fields(q)
     instructions = given.get("instructions") or ""
     if not isinstance(instructions, str):
         raise ValueError(f"question {name!r}: instructions must be a string")
     criteria = given.get("criteria")
     if q.type == "noul":
-        crit = _given(criteria)
+        crit = set_fields(criteria)
         lines = [("no", crit.get("false")), ("yes", crit.get("true"))]
         text = _legend(lines, instructions + "\n\nOptions:") if any(d for _, d in lines) else instructions
         return text, ["no", "yes"], ["no", "yes"], "noul"
@@ -159,6 +150,7 @@ class ThisThat(Format):
 
     name = "thisthat"
     backbones = ("qwen3_5", "qwen3_5_text")
+    inputs = frozenset()   # it reads text alone
 
     def __init__(self, model_dir: str, tokenizer=None, temperature: float | None = None,
                  max_state_tokens: int = DEFAULT_MAX_STATE_TOKENS, layout: str = "state_first", **_):
@@ -210,11 +202,7 @@ class ThisThat(Format):
         rows = _slot_rows(outputs)   # one row per answer slot, in question order
         answers = {}
         for (name, kind, labels, options), logits in zip(plan.data, rows):
-            z = [logits[i] / self.temperature for i in range(len(labels))]
-            top = max(z)
-            w = [math.exp(x - top) for x in z]
-            total = sum(w)
-            probs = [x / total for x in w]
+            probs = softmax([logits[i] / self.temperature for i in range(len(labels))])
             if kind == "noul":
                 answers[name] = make_noul(probs[1])
             elif kind == "choice":
