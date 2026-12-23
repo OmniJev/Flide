@@ -32,9 +32,11 @@ from typing import Any
 
 from PIL import Image
 
+from flide import settings
 from flide.api.schema import SystemOneRequest
 from flide.formats import register
 from flide.formats.base import Plan
+from flide.formats.pictures import capped
 from flide.formats.template import KNOWN, Template
 
 SPEC = KNOWN / "joyindustrial__jdi-decision.json"   # the release's prompt; its "match" is empty, this family claims the checkpoint
@@ -55,33 +57,6 @@ PADDLE_ENV = {"OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THRE
               "FLAGS_initial_gpu_memory_in_mb": "256", "FLAGS_reallocate_gpu_memory_in_mb": "256"}
 INSTALL = ("paddlepaddle-gpu 3.3.0, paddleocr 3.7.0 and paddlex 3.7.2, as "
            "https://huggingface.co/JoyIndustrial/JDI-Decision-V1 describes")
-
-
-def fit(w: int, h: int, max_pixels: int) -> tuple[int, int]:
-    if not max_pixels or w * h <= max_pixels:
-        return w, h
-    s = (max_pixels / (w * h)) ** 0.5
-    w2, h2 = max(1, int(w * s)), max(1, int(h * s))
-    while w2 * h2 > max_pixels:
-        if w2 >= h2:
-            w2 -= 1
-        else:
-            h2 -= 1
-    return w2, h2
-
-
-def capped(raw: bytes, max_pixels: int = MAX_PIXELS) -> bytes:
-    """An image's bytes as the release hands them on: as they are, or downscaled to max_pixels and saved again."""
-    with Image.open(io.BytesIO(raw)) as im:
-        size = fit(im.width, im.height, max_pixels)
-        if size == im.size:
-            return raw
-        fmt = "PNG" if im.format == "PNG" else "JPEG"
-        out = im.convert("RGBA" if fmt == "PNG" and ("A" in im.mode or "transparency" in im.info) else "RGB").resize(
-            size, Image.LANCZOS)
-    buf = io.BytesIO()
-    out.save(buf, format=fmt, **({"quality": 95} if fmt == "JPEG" else {}))
-    return buf.getvalue()
 
 
 def _bytes(ref: Any) -> bytes:
@@ -178,8 +153,7 @@ class JDI(Template):
         if not sources.is_file():
             raise ValueError(f"images: no OCR models in {self.model_dir}/ocr_models and no ocr_sources.json to fetch them")
         src = json.loads(sources.read_text())
-        root = Path(os.environ.get("FLIDE_CACHE", Path.home() / ".cache" / "flide")) / "ocr" / \
-            hashlib.sha256(sources.read_bytes()).hexdigest()[:16]
+        root = settings.cache_home() / "ocr" / hashlib.sha256(sources.read_bytes()).hexdigest()[:16]
         for name, d in DIRS.items():
             if (root / d / "inference.pdiparams").is_file():
                 continue
@@ -222,7 +196,7 @@ class JDI(Template):
         refs = getattr(request, "images", None) or []
         if not refs or not self.reads_ocr:   # images without the OCR step: to the processor as they are
             return super().plan(request, **kw)
-        raw = [capped(_bytes(r)) for r in refs]
+        raw = [capped(_bytes(r), MAX_PIXELS) for r in refs]
         state = augmented_state(request.state, self._texts(raw))
         text = json.dumps([state, {k: q.model_dump() for k, q in request.questions.items()}], ensure_ascii=False)
         if IMAGE_TOKEN in text or VIDEO_TOKEN in text:

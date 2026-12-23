@@ -1,6 +1,7 @@
-"""`flide run` rows without a GPU: a row's request inputs reach the family as the server would pass them, a
-planning worker that cannot load the family stops the run (a pool whose initializer raises would start workers
-forever), and planned rows that hold tensors come back from the workers whole, however many of them are held.
+"""`flide run` rows without a GPU: a row's request inputs reach the family as the server would pass them, the
+planning workers build the family from the folder it runs from, a worker that cannot load it stops the run (a pool whose
+initializer raises would start workers forever), and planned rows that hold tensors come back from the workers whole,
+however many of them are held.
 
     python tests/test_offline_request.py
 """
@@ -8,6 +9,7 @@ import base64
 import io
 import resource
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -33,6 +35,21 @@ class ClipRows(Format):
         return {"clip": torch.full((128, 64), float(request.state))}
 
 
+@formats.register("laid_out")
+class LaidOut(Format):
+    """A family that runs from a folder it lays out: the file it reads as it starts is only there."""
+
+    @classmethod
+    def run_dir(cls, model_dir):
+        return str(Path(model_dir) / "laid_out")
+
+    def __init__(self, model_dir, **options):
+        self.word = (Path(model_dir) / "word.txt").read_text()
+
+    def plan(self, request, **options):
+        return f"{self.word} {request.state}"
+
+
 def _data_url() -> str:
     buf = io.BytesIO()
     Image.new("RGB", (32, 48), (200, 30, 30)).save(buf, format="JPEG")
@@ -56,6 +73,8 @@ def test_other_inputs_reach_the_request():
     assert req.videos == [["f0.jpg"]] and req.video == "v.mp4" and req.assets == {"a": 1}
     req = _request({"audio": ["a.wav", "b.wav"], "audio_roles": ["input", "reference"], "questions": QUESTIONS})
     assert req.audio == ["a.wav", "b.wav"] and req.audio_roles == ["input", "reference"]
+    kwargs = {"decision_attention_layout": "state_sees_own_question"}   # a read's settings (Nemotron Decision's layout)
+    assert _request({"state": "s", "read_kwargs": kwargs, "questions": QUESTIONS}).read_kwargs == kwargs
 
 
 def test_a_false_reaches_the_request_and_a_null_does_not():
@@ -80,6 +99,19 @@ def test_worker_that_cannot_load_stops_the_run():
         offline._worker = None
 
 
+def test_workers_build_the_family_from_the_folder_it_lays_out():
+    """In this process and in processes of their own, planned as the rows are read or all at once."""
+    rows = [{"state": str(i), "questions": QUESTIONS} for i in range(3)]
+    with tempfile.TemporaryDirectory() as d:
+        run_dir = Path(LaidOut.run_dir(d))
+        run_dir.mkdir()
+        (run_dir / "word.txt").write_text("row")
+        for workers in (1, 2):
+            plans, _ = offline.plan_all(rows, "laid_out", d, workers, {}, {}, lambda m: None)
+            assert plans == [plan for _, (_, plan, _) in _streamed(rows, "laid_out", d, workers)] == ["row 0", "row 1", "row 2"]
+    offline._worker = None
+
+
 def _held(plan, n):
     """All n rows planned by two workers and held at once, under an open-file limit well below n."""
     rows = [{"state": str(i), "questions": QUESTIONS} for i in range(n)]
@@ -96,13 +128,14 @@ def _held(plan, n):
     return got
 
 
-def _streamed(rows):
-    it, pool = offline.plan_iter(rows, "clip_rows", "/nowhere", 2, {}, {})
+def _streamed(rows, name="clip_rows", model_dir="/nowhere", workers=2):
+    it, pool = offline.plan_iter(rows, name, model_dir, workers, {}, {})
     try:
         return list(it)
     finally:
-        pool.close()
-        pool.join()
+        if pool is not None:
+            pool.close()
+            pool.join()
 
 
 def test_planned_tensors_past_the_open_file_limit():

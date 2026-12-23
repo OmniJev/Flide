@@ -8,11 +8,12 @@ A family package registers its Format subclass in the `flide.formats` entry poin
 A script can also call `register` directly.
 
 Which family serves a checkpoint, in order: the name given explicitly; the `format_id` in the
-checkpoint's decision_config.json; the first family whose `detect` claims it; the built-in `next_token`
-family, which reads any chat model at the first token of its reply (logged as such). A checkpoint whose
-decision_config.json names a format that is not installed is refused, with the package to install, and so is one that
-no family claims but whose files mark a decision model (DECISION_FILES, or config.json keys that start with one of
-DECISION_KEYS): read as a chat model it would not give its release's answers. `--format next_token` reads it so anyway.
+checkpoint's decision_config.json; the first family whose `detect` claims it, or a family made from that one that
+claims it too; the built-in `next_token` family, which reads any chat model at the first token of its reply (logged as
+such). A checkpoint whose decision_config.json names a format that is not installed is refused, with the package to
+install, and so is one that no family claims but whose files mark a decision model (DECISION_FILES, or config.json keys
+that start with one of DECISION_KEYS): read as a chat model it would not give its release's answers. `--format
+next_token` reads it so anyway.
 """
 from __future__ import annotations
 
@@ -89,17 +90,22 @@ def decision_marks(model_dir: str) -> list[str]:
 
 def detect(model_dir: str, config: Any, name: str | None = None) -> type[Format]:
     """The family that serves a checkpoint: `name` when given, else the one its decision_config.json names by
-    format_id, else the first family whose `detect` claims it, else next_token (a chat model read at the first token
-    of its reply)."""
+    format_id, else the first family whose `detect` claims it (or one made from that family that claims it too), else
+    next_token (a chat model read at the first token of its reply)."""
     if name:
         return get(name)
     load_plugins()
     dc = read_decision_config(model_dir)
     if dc and dc.get("format_id") in _FORMAT_IDS:
         return _FORMATS[_FORMAT_IDS[dc["format_id"]]]
+    found = None
     for cls in _FORMATS.values():
-        if cls.detect(model_dir, config, dc):
-            return cls
+        # the first that claims it, then one made from that family (it comes after it) that claims it too; what a shipped
+        # configuration claims is template's, whichever families are written with it
+        if (found is None or found.name != "template" and issubclass(cls, found)) and cls.detect(model_dir, config, dc):
+            found = cls
+    if found is not None:
+        return found
     if dc:
         msg = f"no installed format serves {model_dir} (decision_config.json format_id {dc.get('format_id')!r}"
         msg += f", install {dc['package']!r})" if dc.get("package") else ")"
