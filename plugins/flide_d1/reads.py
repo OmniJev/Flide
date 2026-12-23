@@ -18,6 +18,7 @@ import torch
 from flide.api.schema import (BoxAnswer, BoxesAnswer, ChoicesAnswer, DateAnswer, EstimateAnswer, NumberAnswer,
                                    TextAnswer)
 from flide.formats.base import Read
+from flide.formats.next_token import readout
 
 TYPED_TYPES = frozenset({"text", "number", "date", "box", "boxes", "multiple"})
 STYLE = "json_only"   # the release's state style, which Flide's state block writes
@@ -157,7 +158,7 @@ def answers(fam, request, plan, outputs) -> dict:
         some = rows[data.asked[pairs[0][0]].seq]
         tokens, idx = table(fam, key, data.asked[pairs[0][0]], pairs[0][1], some.device)
         h = torch.stack([rows[data.asked[i].seq][data.asked[i].rows[j]] for i, j in pairs]).float()
-        best = (h @ fam._head.weight.index_select(0, tokens).float().T)[:, idx].amax(-1)
+        best = readout(h, fam._head.weight.index_select(0, tokens).float())[:, idx].amax(-1)
         if key[0] != "groups":   # a typed slot's probabilities, raw: its table calibrates the answer
             best = torch.softmax(best.double(), -1)
         for pair, s in zip(pairs, best.tolist()):

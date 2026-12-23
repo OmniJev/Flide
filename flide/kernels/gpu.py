@@ -13,6 +13,8 @@ import os
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from .. import settings
+
 AMD = torch.version.hip is not None
 
 # compile options of the kernels whose masked and unmasked loops must give the same bits: ROCm's compiler contracts
@@ -115,6 +117,27 @@ def choose_blas() -> None:
     rocBLAS, at the same speed). NVIDIA builds are left as they are."""
     if AMD:
         torch.backends.cuda.preferred_blas_library("cublas")   # the name stands for rocBLAS on ROCm
+
+
+def loose_sums(device) -> bool:
+    """Whether torch's float32 product of a few rows, a readout's, sums in another order at every run here, so its last
+    digits change: rocBLAS adds such a product up with atomics, which PyTorch lets it do unless all of torch is made
+    deterministic (and then every index copy sorts)."""
+    return AMD and device.type == "cuda"
+
+
+def own_miopen() -> None:
+    """MIOpen, AMD's convolutions, with its databases in this user's own folder, unless the environment names one.
+    PyTorch's builds keep them in /tmp, where another user's files stop every convolution on a shared machine."""
+    if not AMD:
+        return
+    own = settings.cache_home() / "miopen"
+    try:
+        own.mkdir(parents=True, exist_ok=True)
+    except OSError:   # a home that cannot be written: as PyTorch has it
+        return
+    for name in ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR"):
+        os.environ.setdefault(name, str(own))
 
 
 def tower_attention(device):

@@ -22,7 +22,6 @@ probability is its group winner's in that round times its own in its group.
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +29,12 @@ import torch
 import transformers
 from safetensors.torch import load_file
 
-from flide.api.answers import make_choice, make_noul, make_score
 from flide.api.schema import SystemOneRequest, SystemOneResponse, Usage
 from flide.formats import register
+from flide.formats.answers import make_choice, make_noul, make_score, softmax
 from flide.formats.base import Format, Plan, Read
+from flide.formats.next_token import readout
+from flide.formats.tokens import common_start
 
 from . import longinput, prompting, typesafe
 
@@ -49,22 +50,6 @@ def split_groups(n: int, size: int) -> list[list[int]]:
     return [list(range(bounds[i], bounds[i + 1])) for i in range(count)]
 
 
-def _softmax(logits) -> list[float]:
-    m = max(logits)
-    w = [math.exp(x - m) for x in logits]
-    s = sum(w)
-    return [x / s for x in w]
-
-
-def _common(seqs: list[list[int]]) -> int:
-    """Tokens every sequence starts with, leaving at least one token in each."""
-    m = min(len(s) for s in seqs) - 1
-    for i in range(m):
-        if any(s[i] != seqs[0][i] for s in seqs):
-            return i
-    return max(m, 0)
-
-
 class _Head:
     """The decision head on the backbone's device, float32: logits [rows, 16] from final-norm hidden rows."""
 
@@ -76,10 +61,10 @@ class _Head:
 
     def __call__(self, h):
         h = h.to(torch.bfloat16).float()   # bfloat16 h, as the release evaluates (jeff.model.Decider.first)
-        z = h @ self.w0.T
+        z = readout(h, self.w0)
         if self.softcap is not None:
             z = self.softcap * torch.tanh(z / self.softcap)
-        return z + (h - self.mu) / self.sigma @ self.a.T + self.b
+        return z + readout((h - self.mu) / self.sigma, self.a) + self.b
 
 
 @register("jeff")
@@ -137,7 +122,7 @@ class Jeff(Format):
     def _plan(self, seqs: list[list[int]], data: dict) -> Plan:
         if self.attention == "blocks":   # every prompt read whole, both ways: sequences of their own
             return Plan([], seqs, (READ,), data, attention="blocks")
-        m = _common(seqs)
+        m = common_start(seqs)
         return Plan(seqs[0][:m], [s[m:] for s in seqs], (READ,), data)
 
     def plan(self, request: SystemOneRequest, **_) -> Plan:
@@ -167,7 +152,7 @@ class Jeff(Format):
     def _probs(out, k: int) -> list[float]:
         logits = out[0][0]
         logits = logits.tolist() if hasattr(logits, "tolist") else logits
-        return _softmax(logits[:k])
+        return softmax(logits[:k])
 
     def follow_up(self, request: SystemOneRequest, plan: Plan, outputs, **_) -> Plan | None:
         d = plan.data
