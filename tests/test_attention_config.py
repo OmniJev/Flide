@@ -35,6 +35,13 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} {name}: {got}")
 
+    for dim in (128, 256):
+        check(f"T4, 64 KB, fp16, {dim}-dim fits the shared memory limit", config(64 * 1024, (7, 5), torch.float16, dim),
+              {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 8, "num_stages": 1})
+    check("96 KB fits the original tile", config(96 * 1024, (7, 5), torch.float16, 256),
+          {"BLOCK_M": 64, "BLOCK_N": 32, "num_warps": 8, "num_stages": 1})
+    check("T4, 512-dim keeps its smaller tile", config(64 * 1024, (7, 5), torch.float16, 512),
+          {"BLOCK_M": 16, "BLOCK_N": 32, "num_warps": 8, "num_stages": 1})
     # 256-dim heads on a 99 KB card: 32-query tiles with four warps on Blackwell, the older tile elsewhere
     check("blackwell, 99 KB, bf16, 256-dim gets four warps on the same tile", config(99 * 1024, (12, 0), torch.bfloat16, 256),
           {"BLOCK_M": 64, "BLOCK_N": 32, "num_warps": 4, "num_stages": 2})

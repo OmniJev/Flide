@@ -193,6 +193,9 @@ def _config(device, dtype, head_dim: int) -> dict:
     if dtype == torch.float32:
         return {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 4, "num_stages": 1}
     if not big:
+        # The default tile can require 96 KiB per block, more than the T4 allows.
+        if gpu.smem(device) < 96 * 1024:
+            return {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 8, "num_stages": 1}
         if dp > 128:
             # A 256-dim head fills a 64x256 accumulator on its own, so eight warps leave each thread too few registers
             # on Blackwell: four warps measured 1.2x at 4k tokens and 1.5x at 8k. BLOCK_M stays: the query tile is what
