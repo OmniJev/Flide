@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 batch_invariant = False
+l4_fast_accum = os.environ.get("FLIDE_L4_FAST_ACCUM") == "1"
 max_media_bytes = int(float(os.environ.get("FLIDE_MAX_MEDIA_MB", "64")) * 2 ** 20)
 
 
