@@ -234,7 +234,7 @@ def _chunk_o(q, k, g, o, HS, VN, cu, chunks, COFF, scale, H: tl.constexpr, HV: t
 
 
 def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=None, chunk_size: int = 64,
-           taken=None, split=None) -> None:
+           taken=None, split=None, cfg=None) -> None:
     """Outputs o and final states ht of the slots cu[:-1] (but those marked in `taken`, when given) from the solved
     matrices of `solve` and the values themselves (`_slot_x`); a slot starts from h0[h0_idx[slot]] when h0 is given,
     else from zero. `split` (HS, VN, COFF of these slots): the final states only, with what `chunk_o` needs for the
@@ -244,7 +244,7 @@ def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=No
     if K > 128:
         raise ValueError(f"key head dim {K} > 128")
     N = cu.shape[0] - 1
-    cfg = _config_o(HV)
+    cfg = cfg or _config_o(HV)
     hs, vn, coff = split or (None, None, None)
     _fwd_xo[(triton.cdiv(V, cfg["BV"]), N * HV)](
         q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, T, H=H, HV=HV, K=K, V=V, BT=chunk_size, TAKEN=taken,
@@ -374,6 +374,14 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
     o = torch.empty_like(v)
     ht = torch.empty(sum(levels), HV, K, V, device=k.device, dtype=torch.float32)
     P0 = levels[0]
+    cfg = None
+    # Bound the extra chunk states by the padded grid, without reading device lengths during capture.
+    if (os.environ.get("FLIDE_GDN") == "t4" and not gpu.AMD and q.is_cuda and gpu._cap(q.device) == (7, 5)
+            and q.dtype == k.dtype == v.dtype == torch.float16 and (k.shape[2], HV, K, V) == (4, 16, 128, 128)
+            and T in (512, 1024, 2048, 4096) and chunk_size == 64 and chunks.shape[0] == T // 64
+            and P0 == 1 and len(levels) == 1 and cu.numel() == 3 and resume is None):
+        split = True
+        cfg = dict(BV=32, num_warps=8, num_stages=1)
     sm90 = None if split else _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
     sm90 = sm90 if sm90 is not None and T >= LONG_SLOT and sm90.usable(q, k, v, A, chunk_size) else None
     if split:   # per slot, the row of its first chunk among the chunk states
@@ -393,7 +401,8 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         for s in range(0, max(c.shape[0] - 1, 1), step):
             part = [None if x is None else x[s: s + step] for x in (idx, last, taken)]
             fwd_xo(q, k, v, A, beta, g, o, c[s: s + step + 1], K ** -0.5, h0=h0, h0_idx=part[0], ht=part[1],
-                   chunk_size=chunk_size, taken=part[2], split=(hs, vn, coff[at + s:]) if split else None)
+                   chunk_size=chunk_size, taken=part[2], cfg=cfg,
+                   split=(hs, vn, coff[at + s:]) if split else None)
 
     xo(cu[: P0 + 1], resume, resume_idx, ht[:P0], 0)
     at = P0
@@ -402,16 +411,16 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         at += n
     xo(cu[at:], ht, h0_idx[at - P0:], None, at)
     if split:
-        chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, K ** -0.5, chunk_size)
+        chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, K ** -0.5, chunk_size, cfg=cfg)
     return o, ht
 
 
-def chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, scale: float, chunk_size: int = 64) -> None:
+def chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, scale: float, chunk_size: int = 64, cfg=None) -> None:
     """Outputs o of every chunk in the list from the chunk states hs and corrected values vn of a split recurrence
     (`fwd_xo(..., split=...)`); chunks of empty slots are skipped."""
     _, _, H, K = k.shape
     HV, V = o.shape[2], o.shape[3]
-    cfg = _config_o(HV)
+    cfg = cfg or _config_o(HV)
     _chunk_o[(triton.cdiv(V, cfg["BV"]), chunks.shape[0], HV)](q, k, g, o, hs, vn, cu, chunks, coff, scale, H=H, HV=HV,
                                                               K=K, V=V, BT=chunk_size, **cfg)
 
