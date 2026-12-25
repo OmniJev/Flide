@@ -193,9 +193,6 @@ def _config(device, dtype, head_dim: int) -> dict:
     if dtype == torch.float32:
         return {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 4, "num_stages": 1}
     if not big:
-        # The default tile can require 96 KiB per block, more than the T4 allows.
-        if gpu.smem(device) < 96 * 1024:
-            return {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 8, "num_stages": 1}
         if dp > 128:
             # A 256-dim head fills a 64x256 accumulator on its own, so eight warps leave each thread too few registers
             # on Blackwell: four warps measured 1.2x at 4k tokens and 1.5x at 8k. BLOCK_M stays: the query tile is what
@@ -487,6 +484,11 @@ def config(device, dtype, head_dim: int) -> dict:
     exact ranges: their tile rows are its, and its 32-key blocks divide the tile's key blocks, so the ranges block_ranges
     makes for the tile serve it; every other call runs the Triton kernel at the same tile as before. GL120 on top, at
     head dim 256 on SM12x (RTX 50, RTX PRO 6000, DGX Spark): attention_gl120.py, the same bits in fewer registers."""
+    if (not gpu.AMD and dtype != torch.float32 and triton.next_power_of_2(head_dim) <= 256
+            and gpu.smem(device) < 96 * 1024):
+        # _config's 16-bit tiles ask up to 96 KB a block, more than a Tesla T4 has (64). Here rather than in _config,
+        # above kernels whose lines key the kernel bundles.
+        return {"BLOCK_M": 32, "BLOCK_N": 32, "num_warps": 8, "num_stages": 1}
     cfg = _config(device, dtype, head_dim)
     if _gluon_ok(device, dtype, head_dim) and cfg["BLOCK_M"] == 64 and cfg["BLOCK_N"] % 32 == 0 and "SPLIT" not in cfg:
         cfg = {**cfg, "GLUON": True}
