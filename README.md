@@ -10,7 +10,7 @@
   <a href="https://hub.docker.com/r/omnijev/flide"><img alt="Docker" src="https://img.shields.io/docker/pulls/omnijev/flide?style=flat-square&logo=docker&logoColor=white&color=2496ED"></a>
   <a href="https://flide.org"><img alt="Website" src="https://img.shields.io/badge/Website-flide.org-00A890?style=flat-square&logo=googlechrome&logoColor=white"></a>
   <a href="https://docs.flide.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-latest-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white"></a>
+  <a href="https://www.reddit.com/r/FlideCommunity/"><img alt="Reddit" src="https://img.shields.io/badge/Reddit-r%2FFlideCommunity-FF4500?style=flat-square&logo=reddit&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -19,9 +19,10 @@
   <a href="https://docs.flide.org/install/#macs"><img alt="Apple silicon" src="https://img.shields.io/badge/Apple_silicon-MLX-000000?style=flat-square&logo=apple&logoColor=white"></a>
   <a href="https://www.python.org"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-F28E2B?style=flat-square&logo=python&logoColor=white"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.14%20%7C%202.15-5B6680?style=flat-square&logo=pytorch&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-EF476F?style=flat-square&logo=apache&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#-news">News</a> · <a href="#quick-start">Quick start</a> · <a href="#models">Models</a> · <a href="#options">Options</a></p>
+<p align="center"><a href="#-news">News</a> · <a href="#quick-start">Quick start</a> · <a href="#models">Models</a> · <a href="#options">Options</a> · <a href="#-community">Community</a></p>
 
 [Flide](https://docs.flide.org) is fast inference infrastructure for Jev-style decision models. With exact state forking it is up to 9.5 times faster than vLLM and SGLang, and every answer is the one the model gives the question alone. It serves the Jev `/v1/systemone` API.
 
@@ -176,6 +177,15 @@ The last three columns say how much faster Flide answers one request than the en
 | `--quantize fp8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in FP8 on NVIDIA Ada, Hopper and Blackwell GPUs |
 | `--quantize int8` | Qwen2.5, Qwen3, Qwen3.5 and Gemma 4 in int8 on NVIDIA Ampere and later GPUs and on AMD Instinct GPUs, with `--batch-invariant` the same bits at any load |
 | `--frontends 2` | HTTP, rendering and tokenizing in two processes of their own, for many clients |
+
+## 💬 Community
+
+| Where | What it is for |
+| --- | --- |
+| <a href="https://www.reddit.com/r/FlideCommunity/"><img alt="Reddit" src="https://img.shields.io/badge/Reddit-r%2FFlideCommunity-FF4500?style=flat-square&logo=reddit&logoColor=white"></a> | Ask questions, post speed numbers from your GPU and show what you built with Flide |
+| <a href="https://github.com/OmniJev/Flide/issues"><img alt="Issues" src="https://img.shields.io/badge/GitHub-Issues-24292F?style=flat-square&logo=github&logoColor=white"></a> | Report bugs and request features |
+| <a href="https://github.com/OmniJev/Flide/pulls"><img alt="Pull requests" src="https://img.shields.io/badge/GitHub-Pull_requests-8250DF?style=flat-square&logo=github&logoColor=white"></a> | Send new models, kernels and fixes. PRs welcome. |
+| <a href="https://docs.flide.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-docs.flide.org-1F5FD1?style=flat-square&logo=materialformkdocs&logoColor=white"></a> | Every model, the API and all options |
 
 ## License
 
