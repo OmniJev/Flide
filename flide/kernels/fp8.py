@@ -103,8 +103,7 @@ class Fp8Weight:
         self.scale = scale.reshape(1, -1).contiguous()
         self.tail = tail
         self.out_dtype = out_dtype
-        self.fast_accum = (settings.l4_fast_accum and q.is_cuda and
-                           torch.cuda.get_device_name(q.device) == "NVIDIA L4")
+        self.fast_accum = settings.fp8_fast_accum and q.is_cuda and gpu.sm89(q.device)
         self.shape = (q.shape[0] + (0 if tail is None else tail.shape[0]), q.shape[1])
 
     @classmethod

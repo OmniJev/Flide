@@ -38,6 +38,11 @@ def sms(device=None) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+def memory(device=None) -> int:
+    """The part's memory in bytes."""
+    return torch.cuda.get_device_properties(device).total_memory
+
+
 def big_smem(device=None) -> bool:
     """The shared memory of H100, H200 and B200 (about 227 KB), which the widest tiles need."""
     return smem(device) >= 160 * 1024
@@ -90,6 +95,21 @@ def fp8(device=None) -> bool:
     if _off(device):
         return _interpreted()
     return torch.cuda.is_available() and not AMD and _cap(device) >= (8, 9)
+
+
+def sm75(device=None) -> bool:
+    """Turing (Tesla T4, RTX 20: sm_75)."""
+    return not AMD and _cap(device) == (7, 5)
+
+
+def sm86(device=None) -> bool:
+    """Ampere's sm_86 (A40, A10, A6000, RTX 30)."""
+    return not AMD and _cap(device) == (8, 6)
+
+
+def sm89(device=None) -> bool:
+    """Ada itself (RTX 40, L4, L40S: sm_89)."""
+    return not AMD and _cap(device) == (8, 9)
 
 
 def int8(device=None) -> bool:
