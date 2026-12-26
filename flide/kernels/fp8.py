@@ -103,6 +103,7 @@ class Fp8Weight:
         self.scale = scale.reshape(1, -1).contiguous()
         self.tail = tail
         self.out_dtype = out_dtype
+        self.fast_accum = settings.fp8_fast_accum and q.is_cuda and gpu.sm89(q.device)
         self.shape = (q.shape[0] + (0 if tail is None else tail.shape[0]), q.shape[1])
 
     @classmethod
@@ -134,7 +135,8 @@ class Fp8Weight:
             from .fp8_invariant import mm_scaled
 
             return mm_scaled(xq, sx, self.q, self.scale, self.out_dtype)
-        return torch._scaled_mm(xq, self.q.t(), scale_a=sx, scale_b=self.scale, out_dtype=self.out_dtype)
+        return torch._scaled_mm(xq, self.q.t(), scale_a=sx, scale_b=self.scale,
+                                out_dtype=self.out_dtype, use_fast_accum=self.fast_accum)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if x.stride(-1) != 1:
