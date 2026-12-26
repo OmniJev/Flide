@@ -234,7 +234,7 @@ def _chunk_o(q, k, g, o, HS, VN, cu, chunks, COFF, scale, H: tl.constexpr, HV: t
 
 
 def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=None, chunk_size: int = 64,
-           taken=None, split=None) -> None:
+           taken=None, split=None, cfg=None) -> None:
     """Outputs o and final states ht of the slots cu[:-1] (but those marked in `taken`, when given) from the solved
     matrices of `solve` and the values themselves (`_slot_x`); a slot starts from h0[h0_idx[slot]] when h0 is given,
     else from zero. `split` (HS, VN, COFF of these slots): the final states only, with what `chunk_o` needs for the
@@ -244,12 +244,12 @@ def fwd_xo(q, k, v, A, beta, g, o, cu, scale: float, h0=None, h0_idx=None, ht=No
     if K > 128:
         raise ValueError(f"key head dim {K} > 128")
     N = cu.shape[0] - 1
-    cfg = _config_o(HV)
+    cfg = cfg or _config_o(HV)
     hs, vn, coff = split or (None, None, None)
     _fwd_xo[(triton.cdiv(V, cfg["BV"]), N * HV)](
         q, k, v, A, beta, g, o, h0, h0_idx, ht, cu, scale, T, H=H, HV=HV, K=K, V=V, BT=chunk_size, TAKEN=taken,
         USE_H0=h0 is not None, STORE_HT=ht is not None, H0_SK=V, H0_SV=1, HS=hs, VN=vn, COFF=coff,
-        SPLIT=split is not None, **cfg)
+        SPLIT=split is not None, **cfg, **gpu.SAME_BITS)
 
 
 @triton.jit
@@ -327,6 +327,18 @@ from . import gpu   # below the kernels: Triton keys a compiled kernel by the li
 
 LONG_SLOT = 1024   # tokens: on Hopper, slots this long run in kernels/gdn_sm90.py (the same bits)
 GRID_Y = 65535   # CUDA's limit on a launch grid's second dimension
+# Where the fused recurrence, whose programs each walk a slot's chunks in turn, leaves part of the card idle, a round
+# takes the split path (the states first, then every chunk's outputs at once, the same bits), each card by its own
+# timings of rounds laid out as a flat graph lays them out (slots and chunk list padded to the graph's fixed sizes, the
+# rest of the stream one padding slot), so by the stream's length T, all a graph knows of the rounds it will replay:
+# Turing (Tesla T4) from TURING_SPLIT_T tokens, with eight warps a block (TURING_O); sm_86 from SM86_SPLIT_T tokens at
+# its own launch configuration, by value heads (the first entry whose heads are at most the round's); both while the
+# chunk states it keeps take a SPLIT_SHARE-th of the card's memory at most (they come from the graphs' memory pool,
+# which the session cache is sized after).
+TURING_SPLIT_T = 512
+TURING_O = dict(BV=32, num_warps=8, num_stages=1)
+SM86_SPLIT_T = ((32, 128), (16, 256))
+SPLIT_SHARE = 32
 
 
 @functools.lru_cache(maxsize=None)
@@ -354,6 +366,18 @@ def gates(p, nv: int):
     return a, beta
 
 
+def split_rule(device, T: int, n: int, HV: int, K: int, V: int, size: int) -> tuple[bool, dict | None]:
+    """Whether a round of a T-token stream with a chunk list of n entries takes the split path by this card's rule,
+    and the launch configuration the split path runs at here (None: the card's own). `size`: bytes a value of the
+    chunk states."""
+    fits = n * HV * K * V * size <= gpu.memory(device) // SPLIT_SHARE
+    if gpu.sm75(device):
+        return fits and T >= TURING_SPLIT_T, TURING_O
+    if gpu.sm86(device):
+        return fits and T >= next((t for heads, t in SM86_SPLIT_T if HV >= heads), SM86_SPLIT_T[-1][1]), None
+    return False, None
+
+
 def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=None, resume_idx=None,
          chunk_size: int = 64, split: bool = False):
     """Gated DeltaNet over a flat stream: (output [1, T, HV, V], final states [sum(levels), HV, K, V] float32 of the
@@ -374,6 +398,9 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
     o = torch.empty_like(v)
     ht = torch.empty(sum(levels), HV, K, V, device=k.device, dtype=torch.float32)
     P0 = levels[0]
+    by_rule, cfg = split_rule(k.device, T, chunks.shape[0], HV, K, V, k.element_size()) if k.is_cuda else (False, None)
+    split = split or by_rule
+    cfg = cfg if split else None
     sm90 = None if split else _gluon()   # (a stream shorter than LONG_SLOT has no slot it would take)
     sm90 = sm90 if sm90 is not None and T >= LONG_SLOT and sm90.usable(q, k, v, A, chunk_size) else None
     if split:   # per slot, the row of its first chunk among the chunk states
@@ -393,7 +420,7 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         for s in range(0, max(c.shape[0] - 1, 1), step):
             part = [None if x is None else x[s: s + step] for x in (idx, last, taken)]
             fwd_xo(q, k, v, A, beta, g, o, c[s: s + step + 1], K ** -0.5, h0=h0, h0_idx=part[0], ht=part[1],
-                   chunk_size=chunk_size, taken=part[2], split=(hs, vn, coff[at + s:]) if split else None)
+                   chunk_size=chunk_size, taken=part[2], split=(hs, vn, coff[at + s:]) if split else None, cfg=cfg)
 
     xo(cu[: P0 + 1], resume, resume_idx, ht[:P0], 0)
     at = P0
@@ -402,17 +429,17 @@ def flat(q, k, v, a, beta, A_log, dt_bias, cu, chunks, levels, h0_idx, resume=No
         at += n
     xo(cu[at:], ht, h0_idx[at - P0:], None, at)
     if split:
-        chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, K ** -0.5, chunk_size)
+        chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, K ** -0.5, chunk_size, cfg)
     return o, ht
 
 
-def chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, scale: float, chunk_size: int = 64) -> None:
+def chunk_o(q, k, g, o, hs, vn, cu, chunks, coff, scale: float, chunk_size: int = 64, cfg=None) -> None:
     """Outputs o of every chunk in the list from the chunk states hs and corrected values vn of a split recurrence
     (`fwd_xo(..., split=...)`); chunks of empty slots are skipped."""
     _, _, H, K = k.shape
     HV, V = o.shape[2], o.shape[3]
-    cfg = _config_o(HV)
+    cfg = cfg or _config_o(HV)
     _chunk_o[(triton.cdiv(V, cfg["BV"]), chunks.shape[0], HV)](q, k, g, o, hs, vn, cu, chunks, coff, scale, H=H, HV=HV,
-                                                              K=K, V=V, BT=chunk_size, **cfg)
+                                                              K=K, V=V, BT=chunk_size, **cfg, **gpu.SAME_BITS)
 
 # SPDX-License-Identifier: Apache-2.0 AND MIT
