@@ -5,7 +5,11 @@ whatever else shares its round, so a request gets the same bits at any load (`En
 `--batch-invariant`; slower).
 
 `max_media_bytes`: the largest image or video a request may carry, once decoded (`--max-media-mb`, 64 by default); read
-from FLIDE_MAX_MEDIA_MB, so the planning processes of `serve --frontends` hold the same."""
+from FLIDE_MAX_MEDIA_MB, so the planning processes of `serve --frontends` hold the same.
+
+`fp8_fast_accum`: on Ada (RTX 40, L4, L40S) the FP8 products use cuBLAS's fast accumulation, faster with less
+precise sums (on an RTX 4090 1.7 to 2.6 times exact sums, as many answers right); FLIDE_FP8_FAST_ACCUM=0 before the
+import turns it off."""
 import hashlib
 import os
 import shutil
@@ -13,6 +17,7 @@ import uuid
 from pathlib import Path
 
 batch_invariant = False
+fp8_fast_accum = os.environ.get("FLIDE_FP8_FAST_ACCUM", "1") != "0"
 max_media_bytes = int(float(os.environ.get("FLIDE_MAX_MEDIA_MB", "64")) * 2 ** 20)
 
 
