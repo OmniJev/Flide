@@ -252,6 +252,11 @@ vela3_span.py, span_decode_v2.py, vela3_adapters.py. Its word splitting follows 
 plugins/decision2: vllm-sr/Decision-2.0-Kai-0.6B (https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B, revision
 cc7f30cd): decision2/_vendor/dev2model/decision_model.py, decision2/api.py.
 
+plugins/fish_atd: fishaudio/realtime1-mini-atd (https://huggingface.co/fishaudio/realtime1-mini-atd, revision
+b7cab5a6): streaming_engine.py, audio_mel.py, decode_chain.py, audio_encoder_fish_atd.py, modeling_fish_atd.py.
+Copyright 39 AI, Inc. (Fish Audio). Its audio encoder derives, as the release's NOTICE says, from the Qwen3-Omni audio
+encoder (Alibaba Cloud, Qwen Team, Apache License, Version 2.0).
+
 plugins/knowline: PelaAI/KnowLine-26B-A4B-Gen2.5 (https://huggingface.co/PelaAI/KnowLine-26B-A4B-Gen2.5, revision
 8a7cbe58): knowline_server.py, knowline_layout.py.
 
