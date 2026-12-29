@@ -422,6 +422,24 @@ from ..ranges import runs  # noqa: E402,F401  (host side, Triton-free; the backb
 _AMD_NO_RUNS = gpu.AMD and tuple(int(x) for x in triton.__version__.split(".")[:2]) >= (3, 9)
 
 
+def _sdpa(q, k1, v1, k2, v2, qranges, scale, out):
+    # Keep each source's indices local, even when both point at the packed stream.
+    masks = []
+    for k, (lo, hi) in zip((k1, k2), qranges.chunk(2)):
+        pos = torch.arange(len(k), device=q.device)
+        masks.append((lo[:, None] <= pos) & (pos < hi[:, None]))
+    mask = torch.cat(masks, dim=1)
+    groups = q.shape[1] // k2.shape[1]
+
+    def kv(a, b):
+        x = torch.cat((a, b)).transpose(0, 1)
+        return (x if groups == 1 else x.repeat_interleave(groups, dim=0)).unsqueeze(0)
+
+    result = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(0, 1).unsqueeze(0), kv(k1, k2), kv(v1, v2), attn_mask=mask, scale=scale)
+    return out.copy_(result.squeeze(0).transpose(0, 1))
+
+
 def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,
               cfg: dict | None = None, out=None, qranges=None, q_scale=None):
     """q [Tq, H, D]; k*, v* [T*, Hkv, D] (last dim contiguous); *_meta = (job, branch, position[, block]) int32 [T*]
@@ -454,6 +472,13 @@ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float,
     blocks = len(q_meta) == 4
     if blocks != (len(k1_meta) == 4) or blocks != (len(k2_meta) == 4):
         raise ValueError("block numbers on every metadata or on none")
+    # Opt in: dense SDPA changes rounding and is quadratic in the packed lengths.
+    if (qranges is not None and not blocks and not window and not settings.batch_invariant
+            and q.dtype == torch.float16 and D in (64, 128) and 0 < Tq <= 4096
+            and 0 < len(k1) + len(k2) <= 8192 and (len(k1) + len(k2)) % 8 == 0
+            and H <= 32 and os.environ.get("FLIDE_ATTENTION") == "sdpa"
+            and not gpu.AMD and torch.cuda.get_device_capability(q.device) == (7, 5)):
+        return _sdpa(q, k1, v1, k2, v2, qranges, scale, out)
     x = lambda m: m[3] if blocks else m[0]
     if _AMD_NO_RUNS and blocks and D != triton.next_power_of_2(D):
         ranges = ranges.clone()
