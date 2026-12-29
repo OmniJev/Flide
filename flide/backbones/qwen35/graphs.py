@@ -51,7 +51,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from ...kernels import attention as attn_kernel, context, gdn, gpu
+from ...kernels import attention as attn_kernel, context, gdn, gpu, saves
 from ...kernels.fp8 import mm
 from ..parallel import capture_mode, capturing
 from ... import settings
@@ -401,12 +401,13 @@ class RequestGraphs:
     def _session_buffers(self) -> dict:
         """Per layer, what session flat graphs read and leave besides the stream: saved states of the resumed requests
         (a last row of zeros for the others), their saved convolution windows (rows 1, 2, 3 back from the resume point;
-        a last row of zeros), the states and convolution inputs at the save points, and a context buffer holding every
-        request's prefix keys and values (saved ones first)."""
+        a last row of zeros), the states and convolution windows at the save points (a replay writes the slots that save
+        alone; the rest keep what they held), and a context buffer holding every request's prefix keys and values (saved
+        ones first)."""
         if self.sess is None:
             bb, dev, dt, R = self.bb, self.device, self.dtype, SESSION_REQUESTS
-            sb = {"S": {}, "conv": {}, "snapS": {}, "snapconv": {}, "snapconvT": {}, "snapS2": {}, "snapconv2": {},
-                  "snapconvT2": {}, "convT": {}, "K": {}, "V": {}}
+            sb = {"S": {}, "conv": {}, "snapS": {}, "snapconvT": {}, "snapS2": {}, "snapconvT2": {}, "convT": {}, "K": {},
+                  "V": {}}
             for i, layer in enumerate(bb.layers):
                 if bb.layer_types[i] == "linear_attention":
                     m = layer.linear_attn
@@ -415,12 +416,10 @@ class RequestGraphs:
                                              dtype=torch.float32)
                     sb["conv"][i] = torch.zeros(3 * R + 1, cd, device=dev, dtype=dt)
                     sb["snapS"][i] = torch.zeros(R, *sb["S"][i].shape[1:], device=dev, dtype=torch.float32)
-                    sb["snapconv"][i] = torch.zeros(4 * R, cd, device=dev, dtype=dt)
                     # the save points' windows and the resumed ones in the Entry layout ([cd, 4], oldest input first),
                     # so a round's saves and restores are contiguous copies grouped by dtype
                     sb["snapconvT"][i] = torch.zeros(R, cd, 4, device=dev, dtype=dt)
                     sb["snapS2"][i] = torch.zeros(R, *sb["S"][i].shape[1:], device=dev, dtype=torch.float32)
-                    sb["snapconv2"][i] = torch.zeros(4 * R, cd, device=dev, dtype=dt)
                     sb["snapconvT2"][i] = torch.zeros(R, cd, 4, device=dev, dtype=dt)
                     sb["convT"][i] = torch.zeros(R, cd, 4, device=dev, dtype=dt)
                 else:
@@ -516,15 +515,13 @@ class RequestGraphs:
                          v.view(1, T, nv, m.head_v_dim), a, beta, m.A_log, m.dt_bias, cu, chunks, levels, h0,
                          resume=None if sb is None else sb["S"][i],
                          resume_idx=None if sb is None else sess["resume"], split=split)
-        if sb is not None:   # the state and the last four convolution inputs at both save points
+        if sb is not None:   # the state and the last four convolution inputs at both save points, only for the slots
+            # that save there (index -1 at the others): one stream's round copies one state, not SESSION_REQUESTS of them
             for key, conv_key, convt_key, state_key in (("snap", "snapconv", "snapconvT", "snapS"),
                                                          ("snap2", "snapconv2", "snapconvT2", "snapS2")):
-                sb[state_key][i].copy_(ht.index_select(0, sess[key]))
-                idx = sess[conv_key]   # rows of p (< T) or of the resumed windows (T + row)
-                rows = torch.where((idx < T)[:, None], p[:, :cd].index_select(0, idx.clamp(max=T - 1)),
-                                   sb["conv"][i].index_select(0, (idx - T).clamp(min=0)))
-                sb[conv_key][i].copy_(rows)
-                sb[convt_key][i].copy_(rows.view(SESSION_REQUESTS, 4, cd).flip(1).transpose(1, 2))
+                saves.take_rows(sb[state_key][i], ht, sess[key])
+                # rows of p (< T) or of the resumed windows (T + row), into the Entry layout
+                saves.take_windows(sb[convt_key][i], p, sb["conv"][i], sess[conv_key], cd)
         y = self.bb._gdn_out(o.reshape(T, nv, m.head_v_dim), z, m)
         return mm(y, w["out"])
 

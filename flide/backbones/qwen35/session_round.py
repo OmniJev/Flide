@@ -174,7 +174,8 @@ class SessionRound:
         position, rotary position, request and branch, key ranges (its prefix in the context buffer, its branch in the
         stream), context row and the three predecessors its convolution reads; per slot its length, chunks and the slot
         its state comes from; the reads, the last token of every branch (`spots[j]`: positions of request j's sequence
-        in place of its last token, or None); the save points; the copies of shared starts."""
+        in place of its last token, or None); the save points (-1 at the slots that save nothing); the copies of shared
+        starts."""
         R = SESSION_REQUESTS
         P, B, C = session_dims(T)
         ids, pos, job, br, ctx, reads = (col[k] for k in ("ids", "pos", "job", "branch", "ctx", "reads"))
@@ -252,7 +253,8 @@ class SessionRound:
 
         h0[: 2 * R] = np.concatenate([np.arange(R), np.arange(R)])
         zero = T + 3 * R   # the row of zeros behind the saved convolution windows
-        for name, fill in (("resume", R), ("snap", 0), ("snap2", 0), ("snapconv", zero), ("snapconv2", zero)):
+        # -1 at a save slot no request uses: the graph saves nothing there (kernels/saves.py)
+        for name, fill in (("resume", R), ("snap", -1), ("snap2", -1), ("snapconv", -1), ("snapconv2", -1)):
             col[name][:] = fill
         for j, it in enumerate(self.items):
             start, one, two, end = self.cuts[j]

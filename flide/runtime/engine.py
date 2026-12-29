@@ -1042,14 +1042,51 @@ class Engine:
         return self._graphs().run_live([part["graph"] for part in parts])
 
     @_giving_way
-    def _stream_reads(self, part: dict, res) -> tuple:
+    def _stream_reads(self, part: dict, res, y=None) -> tuple:
         """What `_stream_packed` gives of a part, from the graphs' `res` (hidden states at its reads, the state at its
-        mark), or packed when None. The stream does not hold the part yet, so it may run again."""
+        mark), or packed when None. `y`: its head's outputs when that head ran once over its whole replay (`_together`).
+        The stream does not hold the part yet, so it may run again."""
         if res is None:
             return self._stream_packed(part)
         (hidden, saved), read = res, part["reads"][0]
-        y = self.heads[read.head](hidden) if read.head is not None else hidden
+        if y is None:
+            y = self.heads[read.head](hidden) if read.head is not None else hidden
         return [([(0, 0, len(read.positions))], self._host(y, read.head))], saved
+
+    def _together(self, parts: list, got) -> list:
+        """Per part of one replay (`_run_live`'s `got`, None when the round did not fit), its head's outputs when that
+        head takes the replay's rows in one call, else None. A head whose `rows_together` is True promises that the
+        bits of each output row depend on its own input row alone, however many rows come with it: it is called once
+        on the hidden rows of every part that reads with it, in part order, and each part gets its own rows of the
+        output back. When that call fails, or does not give one row per input row, those parts run their head on
+        their own (`_stream_reads`), so a part that fails fails alone. Other heads run once per part."""
+        ys: list = [None] * len(parts)
+        if got is None:
+            return ys
+        by_head: dict = {}
+        for k, part in enumerate(parts):
+            head = part["reads"][0].head
+            if head is not None and getattr(self.heads.get(head), "rows_together", False) is True:   # (missing: per part)
+                by_head.setdefault(head, []).append(k)
+        for head, ks in by_head.items():
+            sizes = [got[k][0].shape[0] for k in ks]
+            try:
+                y = self._rows_together(head, [got[k][0] for k in ks])
+                if y.shape[0] != sum(sizes):
+                    raise ValueError(f"head {head!r} gave {y.shape[0]} rows for {sum(sizes)}")
+            except Exception as exc:   # each part on its own then
+                _logged(exc, "a head over a replay of live streams' parts failed; its parts run it one at a time")
+                continue
+            at = 0
+            for k, n in zip(ks, sizes):
+                ys[k], at = y[at: at + n], at + n
+        return ys
+
+    @_giving_way
+    def _rows_together(self, head, rows: list):
+        """The head `head` over `rows` (hidden states [n, hidden] of parts in order) in one call: a part alone in its
+        replay hands the head its own rows, as `_stream_reads` would."""
+        return self.heads[head](rows[0] if len(rows) == 1 else torch.cat(rows))
 
     def _stream_done(self, part: dict, outs, saved) -> list:
         """A part's reads on the host, its stream held on or ended: the branch's reads and then the tokens the stream
@@ -1109,15 +1146,17 @@ class Engine:
                         for i, _ in r:
                             out[i] = (exc, "graph")
                         continue
-                    for (i, part), res in zip(r, got if got is not None else [None] * len(r)):
-                        out[i] = self._stream_one(part, res)
+                    ys = self._together([q for _, q in r], got)
+                    for (i, part), res, y in zip(r, got if got is not None else [None] * len(r), ys):
+                        out[i] = self._stream_one(part, res, y)
         return out
 
-    def _stream_one(self, part: dict, res) -> tuple:
-        """A part's output from the graphs' `res`, or packed when None (`_stream_reads`): (output or error, path)."""
+    def _stream_one(self, part: dict, res, y=None) -> tuple:
+        """A part's output from the graphs' `res` (with `y`, its head's outputs from `_together`), or packed when None
+        (`_stream_reads`): (output or error, path)."""
         way = "packed" if res is None else "graph"
         try:
-            outs, saved = self._stream_reads(part, res)
+            outs, saved = self._stream_reads(part, res, y)
             self.live_paths[way] += 1
             done = copies_done(self.backbone.device)
             if done is not None:
