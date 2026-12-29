@@ -37,12 +37,13 @@
 
 ## 🔥 뉴스
 
+- 🧩 **2026-12-28** Flide 0.2.6.post1에서 Fish Audio의 실시간 발화 종료 감지 모델 [Fish ATD](https://docs.flide.org/models/fish_atd/)(32개 스트림 동시 처리 시 릴리스보다 19배 빠름)를 추가했습니다.
 - 🧩 **2026-12-24** Flide 0.2.6에서 정보 추출 모델 [Vela 3](https://docs.flide.org/models/vela3/)(릴리스보다 최대 10.3배 빠름)와 NVIDIA의 [Nemotron 3.5 Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)을 지원합니다.
 - ⚡ **2026-12-18** Flide 0.2.5에서 [d3 v3.1](https://huggingface.co/vllm-sr/d3), [APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2), [Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B), [oenogarum](https://huggingface.co/plantwaterer/oenogarum), [munku](https://huggingface.co/plantwaterer/munku), [PKU-KCL-Meteor](https://docs.flide.org/models/meteor/), [Stealth Sheep](https://docs.flide.org/models/stealth_sheep/)와 더 빨라진 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 라이브 스트림을 지원해 각 릴리스보다 최대 8.5배 빠릅니다.
-- 🧩 **2026-12-10** Flide 0.2.4에서 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4), [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)를 지원해 각 릴리스보다 최대 9.4배 빠르고, [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)는 vLLM보다 최대 7.4배 빠릅니다.
 
 <details><summary>이전 뉴스</summary>
 
+- 🧩 **2026-12-10** Flide 0.2.4에서 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d), [cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304), [Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4), [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)를 지원해 각 릴리스보다 최대 9.4배 빠르고, [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)는 vLLM보다 최대 7.4배 빠릅니다.
 - 🧩 **2026-12-07** Flide 0.2.3에서 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb)와 FunAudioLLM의 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)를 지원해 vLLM보다 각각 최대 7.2배, 5.5배 빠릅니다.
 - 🎧 **2026-12-01** Flide 0.2.2에서 오디오를 지원해 LiquidAI의 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)와 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M), 그리고 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 모델을 쓸 수 있습니다.
 - 🍎 **2026-11-29** Flide 0.2.1에서 Apple 실리콘 [Mac](https://docs.flide.org/install/#macs)을 MLX로 지원합니다.
@@ -103,7 +104,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 
 ## 모델
 
-마지막 세 열은 Flide가 각 모델의 릴리스에 포함된 엔진보다 한 요청에 몇 배 빨리 답하는지를 보여 줍니다. H200 한 장에서 각 워크로드 요청들의 중앙값 지연 시간으로 측정했으며, DI는 Decision Index입니다. 채팅 모델과 Nemotron Decision은 vLLM과 SGLang 중 더 빠른 쪽과(vLLM이 받지 않는 Qwen2.5는 SGLang과, Qwen4는 vLLM과), OneJev는 Flide 이전에 쓰던 엔진인 qev와 비교했습니다. KnowLine 4B, KnowLine 35B와 Turion은 릴리스가 FP8로 서빙하므로 `--quantize fp8`로 실행했습니다. T-Decision은 FP8 체크포인트로 측정했고, cerno v1은 A40에서 측정해 속도는 해당 문서 페이지에 있습니다. GLiDE, Nimble-v4-max와 d1의 타입 질문은 `uv pip install flide-contrib`로 설치합니다. ~가 붙은 값은 테스트한 크기들의 평균입니다. Qwen-Audio-Jev는 오디오만 받으며, 공식 테스트 세트와 FLEURS에서 Flide가 vLLM 백엔드보다 3.8배에서 5.5배 빠르게 답합니다. Vela 3는 추출을 하며, 이런 질문에서 Flide가 해당 릴리스보다 2.2~10.3배 빠릅니다.
+마지막 세 열은 Flide가 각 모델의 릴리스에 포함된 엔진보다 한 요청에 몇 배 빨리 답하는지를 보여 줍니다. H200 한 장에서 각 워크로드 요청들의 중앙값 지연 시간으로 측정했으며, DI는 Decision Index입니다. 채팅 모델과 Nemotron Decision은 vLLM과 SGLang 중 더 빠른 쪽과(vLLM이 받지 않는 Qwen2.5는 SGLang과, Qwen4는 vLLM과), OneJev는 Flide 이전에 쓰던 엔진인 qev와 비교했습니다. KnowLine 4B, KnowLine 35B와 Turion은 릴리스가 FP8로 서빙하므로 `--quantize fp8`로 실행했습니다. T-Decision은 FP8 체크포인트로 측정했고, cerno v1은 A40에서 측정해 속도는 해당 문서 페이지에 있습니다. GLiDE, Nimble-v4-max와 d1의 타입 질문은 `uv pip install flide-contrib`로 설치합니다. ~가 붙은 값은 테스트한 크기들의 평균입니다. Qwen-Audio-Jev는 오디오만 받으며, 공식 테스트 세트와 FLEURS에서 Flide가 vLLM 백엔드보다 3.8배에서 5.5배 빠르게 답합니다. Vela 3는 추출을 하며, 이런 질문에서 Flide가 해당 릴리스보다 2.2~10.3배 빠릅니다. Fish ATD는 실시간 오디오를 받으며, H200 한 장으로 약 88개 스트림을 실시간으로 처리합니다(릴리스는 약 5개).
 
 | 모델 | 입력 | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -121,6 +122,7 @@ H200 한 장과 OneJev1.6-0.8B로 Flide는 이메일 한 통을 10.0 ms에, 10,0
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | 텍스트 | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | 텍스트 | 4.5× | 5.9× | 2.8× |
 | [Drex](https://huggingface.co/nace-ai/drex-v2.0) | 텍스트, 이미지 | ~2.8× | ~6.2× | ~1.5× |
+| [Fish ATD](https://huggingface.co/fishaudio/realtime1-mini-atd) | 실시간 오디오 | | | |
 | [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | 텍스트 | ~1.2× | ~1.6× | ~1.9× |
 | [Gemma 4](https://huggingface.co/collections/google/gemma-4-69ce8ad93186d46744cb42f1) | 텍스트, 이미지 | ~1.3× | ~1.7× | ~1.0× |
 | [GLiDE](https://huggingface.co/collections/fastino/glide-6ada5467fb7eb6ac014fcc4b) | 텍스트, 이미지 | ~4.1× | ~1.6× | ~1.6× |

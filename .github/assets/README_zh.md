@@ -37,12 +37,13 @@
 
 ## 🔥 动态
 
+- 🧩 **2026-12-28** Flide 0.2.6.post1 新增 Fish Audio 的实时说话结束检测模型 [Fish ATD](https://docs.flide.org/models/fish_atd/)（32 路同时跑时比它的发布版快 19 倍）。
 - 🧩 **2026-12-24** Flide 0.2.6 新增信息抽取模型 [Vela 3](https://docs.flide.org/models/vela3/)（最高比它的发布版快 10.3 倍）和 NVIDIA 的 [Nemotron 3.5 Decision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)。
 - ⚡ **2026-12-18** Flide 0.2.5 新增 [d3 v3.1](https://huggingface.co/vllm-sr/d3)、[APUS Reflex 2.2](https://huggingface.co/apus-ailab/APUS_Reflex2.2)、[Piccolo-27B](https://huggingface.co/agentscope-ai/Piccolo-27B)、[oenogarum](https://huggingface.co/plantwaterer/oenogarum)、[munku](https://huggingface.co/plantwaterer/munku)、[PKU-KCL-Meteor](https://docs.flide.org/models/meteor/)、[Stealth Sheep](https://docs.flide.org/models/stealth_sheep/) 和更快的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/) 实时流，最高比它们的发布版快 8.5 倍。
-- 🧩 **2026-12-10** Flide 0.2.4 新增 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d)、[cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304)、[Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4) 和 [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)，最高比它们的发布版快 9.4 倍；[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) 最高比 vLLM 快 7.4 倍。
 
 <details><summary>更早的动态</summary>
 
+- 🧩 **2026-12-10** Flide 0.2.4 新增 [T-Decision](https://huggingface.co/collections/t-tech/t-decision-1-6b0d37e26c0e0ca9e300205d)、[cerno v1](https://huggingface.co/collections/apertixai/cerno-text-and-multimodal-decision-models-6b12fdb306547e3f4c09d304)、[Sieve-31B-v4](https://huggingface.co/sthanika-ai/Sieve-31B-v4) 和 [Sieve-9B-v3](https://huggingface.co/sthanika-ai/Sieve-9B-v3)，最高比它们的发布版快 9.4 倍；[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) 最高比 vLLM 快 7.4 倍。
 - 🧩 **2026-12-07** Flide 0.2.3 新增 [Qwen4](https://huggingface.co/collections/Qwen/qwen4-6b121ec39986b528addf76fb) 和 FunAudioLLM 的 [Qwen-Audio-Jev](https://docs.flide.org/models/qwen_audio_jev/)，最高分别比 vLLM 快 7.2 倍和 5.5 倍。
 - 🎧 **2026-12-01** Flide 0.2.2 支持音频，新增 LiquidAI 的 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) 和 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M)，以及 [Jeff](https://huggingface.co/collections/jgeuter/jeff-11-6ada6708f3ed49beaf0f97ae) 模型。
 - 🍎 **2026-11-29** Flide 0.2.1 支持 Apple 芯片的 [Mac](https://docs.flide.org/install/#macs)（通过 MLX）。
@@ -103,7 +104,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 
 ## 模型
 
-后三列是 Flide 回答单个请求比该模型发布版自带的引擎快多少倍，取每个数据集上请求的中位延迟，在一张 H200 上测，DI 指 Decision Index。聊天模型和 Nemotron Decision 对比的是 vLLM 和 SGLang 中更快的那个（vLLM 不接 Qwen2.5，它只和 SGLang 比；Qwen4 只和 vLLM 比），OneJev 对比的是它换用 Flide 之前的 qev，KnowLine 4B、KnowLine 35B 与 Turion 和各自的发布版一样用 FP8 跑（`--quantize fp8`）。T-Decision 测的是它的 FP8 检查点；cerno v1 是在 A40 上测的，速度见它的文档页。GLiDE、Nimble-v4-max 和 d1 的类型化问题要另装 `uv pip install flide-contrib`。带 ~ 的是测过的几个尺寸的平均值。Qwen-Audio-Jev 只收音频，在它的官方测试集和 FLEURS 上，Flide 比它的 vLLM 后端快 3.8 到 5.5 倍。Vela 3 做的是抽取，在这类问题上 Flide 比它的发布版快 2.2 到 10.3 倍。
+后三列是 Flide 回答单个请求比该模型发布版自带的引擎快多少倍，取每个数据集上请求的中位延迟，在一张 H200 上测，DI 指 Decision Index。聊天模型和 Nemotron Decision 对比的是 vLLM 和 SGLang 中更快的那个（vLLM 不接 Qwen2.5，它只和 SGLang 比；Qwen4 只和 vLLM 比），OneJev 对比的是它换用 Flide 之前的 qev，KnowLine 4B、KnowLine 35B 与 Turion 和各自的发布版一样用 FP8 跑（`--quantize fp8`）。T-Decision 测的是它的 FP8 检查点；cerno v1 是在 A40 上测的，速度见它的文档页。GLiDE、Nimble-v4-max 和 d1 的类型化问题要另装 `uv pip install flide-contrib`。带 ~ 的是测过的几个尺寸的平均值。Qwen-Audio-Jev 只收音频，在它的官方测试集和 FLEURS 上，Flide 比它的 vLLM 后端快 3.8 到 5.5 倍。Vela 3 做的是抽取，在这类问题上 Flide 比它的发布版快 2.2 到 10.3 倍。Fish ATD 收的是实时音频，一张 H200 能实时撑住它的大约 88 路，它的发布版大约 5 路。
 
 | 模型 | 输入 | DI | MultiRC | QuALITY |
 |---|---|---:|---:|---:|
@@ -121,6 +122,7 @@ Flide 给 1 万封邮件各回答 8 个问题，只花费28s。[邮件分拣示�
 | [Darwin](https://huggingface.co/collections/FINAL-Bench/ztc-models-jev-ecosystems-6aafa630afd69b39ead55aa8) | 文本 | ~1.4× | ~4.2× | ~1.2× |
 | [Decision 2.0](https://huggingface.co/vllm-sr/Decision-2.0-Kai-0.6B) | 文本 | 4.5× | 5.9× | 2.8× |
 | [Drex](https://huggingface.co/nace-ai/drex-v2.0) | 文本、图片 | ~2.8× | ~6.2× | ~1.5× |
+| [Fish ATD](https://huggingface.co/fishaudio/realtime1-mini-atd) | 实时音频 | | | |
 | [FlexDM](https://huggingface.co/1000luca/FlexDM-LoRA-v2.1) | 文本 | ~1.2× | ~1.6× | ~1.9× |
 | [Gemma 4](https://huggingface.co/collections/google/gemma-4-69ce8ad93186d46744cb42f1) | 文本、图片 | ~1.3× | ~1.7× | ~1.0× |
 | [GLiDE](https://huggingface.co/collections/fastino/glide-6ada5467fb7eb6ac014fcc4b) | 文本、图片 | ~4.1× | ~1.6× | ~1.6× |

@@ -2,7 +2,7 @@
 says, never generate."""
 from __future__ import annotations
 
-__version__ = "0.2.6"
+__version__ = "0.2.6.post1"
 
 
 def __getattr__(name):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flide"
-version = "0.2.6"
+version = "0.2.6.post1"
 description = "Accelerating decision inference with exact state forking"
 readme = "README.md"
 license = "Apache-2.0 AND MIT AND BSD-3-Clause"
@@ -68,10 +68,12 @@ qwen_audio_jev = "flide_qwen_audio_jev:QwenAudioJev"
 tdecision = "flide_tdecision:TDecision"
 nemotron = "flide_nemotron:Nemotron"
 vela3 = "flide_vela3:Vela3"
+fish_atd = "flide_fish_atd:FishAtd"
 
 [project.entry-points."flide.backbones"]   # a family's own backbone, loaded when a backbone is looked up
 d1_omni = "flide_d1.omni:D1OmniTrunk"
 qwen_audio_jev = "flide_qwen_audio_jev.trunk:QwenAudioJevTrunk"
+fish_atd = "flide_fish_atd.trunk:FishAtdTrunk"
 
 [project.entry-points."flide.apple.backbones"]   # a family's own decoder on a Mac (flide.apple)
 qwen_audio_jev = "flide_qwen_audio_jev.apple"
@@ -85,4 +87,4 @@ flide = ["api/playground/*.html", "kernels/prebuilt/cuda_utils/*/*", "kernels/pr
 
 [tool.setuptools.packages.find]
 where = [".", "plugins"]
-include = ["flide", "flide.*", "flide_cerno*", "flide_d1*", "flide_jeff*", "flide_onejev*", "flide_open_jev*", "flide_qwen_audio_jev*", "flide_vela3*"]
+include = ["flide", "flide.*", "flide_cerno*", "flide_d1*", "flide_fish_atd*", "flide_jeff*", "flide_onejev*", "flide_open_jev*", "flide_qwen_audio_jev*", "flide_vela3*"]
